@@ -1,7 +1,9 @@
 add_executable(remote_server
     server.cc
+    server_config.cc
     server_logging.cc
     remote_service_implement.cc
+    workspace_manager.cc
     task_executor.cc
     task_runtime_control.cc
 )
@@ -10,8 +12,10 @@ target_link_libraries(remote_server
     PRIVATE
         project_options
         project_paths
-        remote_grpc_proto
+        remote_service_proto
         spdlog::spdlog_header_only
+        ${BRPC_LIB}
+        ${BRPC_DEPS}
         ${ABSL_LIBRARIES}
         util
 )

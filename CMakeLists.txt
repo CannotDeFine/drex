@@ -14,6 +14,16 @@ target_include_directories(project_paths SYSTEM INTERFACE
     "${RPC_THIRD_PARTY_PREFIX}/include"
 )
 
+set(BRPC_DEPS
+    ${CMAKE_THREAD_LIBS_INIT}
+    ${GFLAGS_LIBRARY}
+    ${PROTOBUF_LIB_TARGET}
+    ${LEVELDB_LIB}
+    ${OPENSSL_CRYPTO_LIBRARY}
+    ${OPENSSL_SSL_LIBRARY}
+    dl
+)
+
 add_subdirectory(proto)
 add_subdirectory(server)
 add_subdirectory(client)

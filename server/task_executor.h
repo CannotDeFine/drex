@@ -3,10 +3,10 @@
 #define TASK_EXECUTE_H
 
 #include <filesystem>
+#include <functional>
 #include <string>
 
-#include <grpcpp/grpcpp.h>
-#include <remote_service.grpc.pb.h>
+#include <remote_service.pb.h>
 
 struct ChildProcess {
     pid_t pid = -1;
@@ -16,24 +16,29 @@ struct ChildProcess {
 
 class TaskExecutor {
   public:
-    TaskExecutor(grpc::ServerContext *context, const remote_service::TaskConfig &config, const std::filesystem::path &workspace_root,
-                 grpc::ServerReaderWriter<remote_service::TaskResponse, remote_service::TaskRequest> *stream);
+    struct Status {
+        bool ok = true;
+        std::string message;
+    };
 
-    grpc::Status Execute(remote_service::TaskResult *result) const;
+    using LogCallback = std::function<void(const std::string &)>;
+
+    TaskExecutor(const remote_service::TaskConfig &config, const std::filesystem::path &workspace_root, LogCallback log_callback = nullptr);
+
+    Status Execute(remote_service::TaskResult *result) const;
 
   private:
     void LogExecutionContext(const std::filesystem::path &run_dir) const;
-    grpc::Status StartChildProcess(ChildProcess *child) const;
-    grpc::Status MonitorChildProcess(const ChildProcess &child, std::string *combined_output) const;
-    grpc::Status RunCommand(std::string *combined_output) const;
-    grpc::Status WriteTerminalOutput(const std::string &output, std::filesystem::path *output_dir) const;
-    grpc::Status CreateOutputArchive(const std::filesystem::path &output_dir, std::string *archive_data) const;
+    Status StartChildProcess(ChildProcess *child) const;
+    Status MonitorChildProcess(const ChildProcess &child, std::string *combined_output) const;
+    Status RunCommand(std::string *combined_output) const;
+    Status WriteTerminalOutput(const std::string &output, std::filesystem::path *output_dir) const;
+    Status CreateOutputArchive(const std::filesystem::path &output_dir, std::string *archive_data) const;
     void EmitLogChunk(const std::string &chunk) const;
 
-    grpc::ServerContext *context_ = nullptr;
     remote_service::TaskConfig config_;
     std::filesystem::path workspace_root_;
-    grpc::ServerReaderWriter<remote_service::TaskResponse, remote_service::TaskRequest> *stream_;
+    LogCallback log_callback_;
 };
 
 #endif

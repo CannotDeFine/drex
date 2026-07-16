@@ -28,7 +28,6 @@ find_package(Protobuf CONFIG QUIET)
 if(NOT Protobuf_FOUND)
     find_package(Protobuf REQUIRED)
 endif()
-find_package(gRPC CONFIG REQUIRED)
 find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(absl CONFIG REQUIRED)
@@ -51,7 +50,6 @@ find_library(GFLAGS_LIBRARY NAMES gflags libgflags HINTS ${_THIRD_PARTY_LIBRARY_
 find_path(LEVELDB_INCLUDE_PATH NAMES leveldb/db.h HINTS ${_THIRD_PARTY_INCLUDE_HINTS})
 find_library(LEVELDB_LIB NAMES leveldb HINTS ${_THIRD_PARTY_LIBRARY_HINTS})
 
-find_program(_GRPC_CPP_PLUGIN_EXECUTABLE grpc_cpp_plugin HINTS "${RPC_THIRD_PARTY_PREFIX}/bin")
 find_program(_PROTOBUF_PROTOC protoc HINTS "${RPC_THIRD_PARTY_PREFIX}/bin")
 
 if(NOT BRPC_INCLUDE_PATH OR NOT BRPC_LIB)
@@ -64,10 +62,6 @@ endif()
 
 if(NOT LEVELDB_INCLUDE_PATH OR NOT LEVELDB_LIB)
     message(FATAL_ERROR "leveldb was not found. Install it system-wide or into ${RPC_THIRD_PARTY_PREFIX}.")
-endif()
-
-if(NOT _GRPC_CPP_PLUGIN_EXECUTABLE)
-    message(FATAL_ERROR "grpc_cpp_plugin was not found. Build dependencies with ./scripts/build_deps.sh.")
 endif()
 
 if(NOT _PROTOBUF_PROTOC)

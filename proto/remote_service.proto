@@ -1,68 +1,122 @@
-syntax = "proto3";
+syntax = "proto2";
 
 package remote_service;
+option cc_generic_services = true;
 
 enum TaskStatus {
     kSuccess = 0;
     kFailed  = 1;
+    kRunning = 2;
+}
+
+message Status {
+    required int32 errcode = 1;
+    optional string errmsg = 2;
 }
 
 message TaskConfig {
-    string workspace_subdir = 1;
-    string command = 2;
-    string output_subdir = 3;
-    bool enable_pty = 4;
-    bool xsched_enabled = 5;
-    string xsched_policy = 6;
-    int32 xsched_utilization = 7;
-    int64 xsched_timeslice_us = 8;
+    optional string workspace_subdir = 1;
+    optional string command = 2;
+    optional string output_subdir = 3;
+    optional bool enable_pty = 4;
+    optional bool xsched_enabled = 5;
+    optional string xsched_policy = 6;
+    optional int32 xsched_utilization = 7 [default = -1];
+    optional int64 xsched_timeslice_us = 8;
 }
 
 message TaskFileChunk {
-    bytes data = 1;
-    string relative_path = 2;
-    bool file_start = 3;
-    bool file_end = 4;
-    int64 file_size = 5;
-}
-
-message TaskRequest {
-    oneof payload {
-        TaskConfig config = 1;
-        TaskFileChunk file_chunk = 2;
-    }
+    optional bytes data = 1;
+    optional string relative_path = 2;
+    optional bool file_start = 3;
+    optional bool file_end = 4;
+    optional int64 file_size = 5;
 }
 
 message TaskResult {
-    TaskStatus status = 1;
-    string message = 2;
-    bytes output_archive = 3;
-    int64 archive_size = 4;
+    optional TaskStatus status = 1 [default = kFailed];
+    optional string message = 2;
+    optional bytes output_archive = 3;
+    optional int64 archive_size = 4;
+    optional string terminal_output = 5;
 }
 
-message TaskLogChunk {
-    bytes data = 1;
+message PrepareTaskRequest {
+    required TaskConfig config = 1;
+}
+
+message PrepareTaskResponse {
+    required Status status = 1;
+    optional string workspace_subdir = 2;
+    optional string output_subdir = 3;
+}
+
+message UploadFileChunkRequest {
+    required string workspace_subdir = 1;
+    required TaskFileChunk file_chunk = 2;
+}
+
+message UploadFileChunkResponse {
+    required Status status = 1;
+}
+
+message StartTaskRequest {
+    required string workspace_subdir = 1;
+}
+
+message StartTaskResponse {
+    required Status status = 1;
+    optional TaskResult result = 2;
+}
+
+message FetchTaskLogsRequest {
+    required string workspace_subdir = 1;
+    optional int64 offset = 2 [default = 0];
+    optional int32 max_bytes = 3 [default = 65536];
+}
+
+message FetchTaskLogsResponse {
+    required Status status = 1;
+    optional bytes data = 2;
+    optional int64 next_offset = 3;
+    optional bool finished = 4;
+}
+
+message QueryTaskStatusRequest {
+    required string workspace_subdir = 1;
+}
+
+message QueryTaskStatusResponse {
+    required Status status = 1;
+    optional TaskStatus task_status = 2 [default = kFailed];
+    optional string message = 3;
+    optional TaskResult result = 4;
 }
 
 message UpdateUtilizationRequest {
-    string workspace_subdir = 1;
-    int32 utilization = 2;
+    required string workspace_subdir = 1;
+    required int32 utilization = 2;
 }
 
 message UpdateUtilizationResponse {
-    bool success = 1;
-    string message = 2;
-    repeated int32 pids = 3;
+    required Status status = 1;
+    repeated int32 pids = 2;
 }
 
-message TaskResponse {
-    oneof payload {
-        TaskLogChunk log_chunk = 1;
-        TaskResult result = 2;
-    }
+message CancelTaskRequest {
+    required string workspace_subdir = 1;
+}
+
+message CancelTaskResponse {
+    required Status status = 1;
 }
 
 service TaskManage {
-    rpc TaskSubmission(stream TaskRequest) returns(stream TaskResponse) {}
-    rpc UpdateUtilization(UpdateUtilizationRequest) returns(UpdateUtilizationResponse) {}
+    rpc prepare_task(PrepareTaskRequest) returns (PrepareTaskResponse);
+    rpc upload_file_chunk(UploadFileChunkRequest) returns (UploadFileChunkResponse);
+    rpc start_task(StartTaskRequest) returns (StartTaskResponse);
+    rpc fetch_task_logs(FetchTaskLogsRequest) returns (FetchTaskLogsResponse);
+    rpc query_task_status(QueryTaskStatusRequest) returns (QueryTaskStatusResponse);
+    rpc update_utilization(UpdateUtilizationRequest) returns (UpdateUtilizationResponse);
+    rpc cancel_task(CancelTaskRequest) returns (CancelTaskResponse);
 }

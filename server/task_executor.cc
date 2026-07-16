@@ -177,23 +177,22 @@ void ConfigureXSchedEnvironment(const remote_service::TaskConfig &config) {
 
 } // namespace
 
-TaskExecutor::TaskExecutor(grpc::ServerContext *context, const remote_service::TaskConfig &config, const fs::path &workspace_root,
-                           grpc::ServerReaderWriter<remote_service::TaskResponse, remote_service::TaskRequest> *stream)
-    : context_(context), config_(config), workspace_root_(workspace_root), stream_(stream) {}
+TaskExecutor::TaskExecutor(const remote_service::TaskConfig &config, const fs::path &workspace_root, LogCallback log_callback)
+    : config_(config), workspace_root_(workspace_root), log_callback_(std::move(log_callback)) {}
 
-grpc::Status TaskExecutor::Execute(remote_service::TaskResult *result) const {
+TaskExecutor::Status TaskExecutor::Execute(remote_service::TaskResult *result) const {
     if (config_.command().empty()) {
-        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Command must not be empty!");
+        return TaskExecutor::Status{false, "Command must not be empty!"};
     }
 
     fs::path run_dir = (workspace_root_ / config_.workspace_subdir()).lexically_normal();
-    // The current server model only streams terminal output; it does not
+    // The current server model returns terminal output; it does not
     // archive task artifacts back to the client.
 
     std::error_code ec;
     fs::create_directories(run_dir, ec);
     if (ec) {
-        return grpc::Status(grpc::StatusCode::INTERNAL, "Failed to prepare workspace directory for execution!");
+        return TaskExecutor::Status{false, "Failed to prepare workspace directory for execution!"};
     }
     ConfigureDrexRuntimeEnvironment(config_, run_dir);
 
@@ -202,9 +201,9 @@ grpc::Status TaskExecutor::Execute(remote_service::TaskResult *result) const {
     LogExecutionContext(run_dir);
 
     std::string combined_output;
-    grpc::Status run_status = RunCommand(&combined_output);
-    if (!run_status.ok()) {
-        LogServerWarn("command failed in '" + run_dir.string() + "': " + run_status.error_message());
+    TaskExecutor::Status run_status = RunCommand(&combined_output);
+    if (!run_status.ok) {
+        LogServerWarn("command failed in '" + run_dir.string() + "': " + run_status.message);
         return run_status;
     }
 
@@ -218,12 +217,12 @@ grpc::Status TaskExecutor::Execute(remote_service::TaskResult *result) const {
     LogServerInfo("command finished successfully");
     LogServerDebug("command finished successfully in '" + run_dir.string() + "'");
 
-    return grpc::Status::OK;
+    return TaskExecutor::Status{};
 }
 
-grpc::Status TaskExecutor::StartChildProcess(ChildProcess *child) const {
+TaskExecutor::Status TaskExecutor::StartChildProcess(ChildProcess *child) const {
     if (child == nullptr) {
-        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "ChildProcess pointer must not be null!");
+        return TaskExecutor::Status{false, "ChildProcess pointer must not be null!"};
     }
 
     const bool want_pty = config_.enable_pty() && getenv("RPC_WORK_DISABLE_PTY") == nullptr;
@@ -232,7 +231,7 @@ grpc::Status TaskExecutor::StartChildProcess(ChildProcess *child) const {
         int master_fd = -1;
         const pid_t pid = forkpty(&master_fd, nullptr, nullptr, nullptr);
         if (pid < 0) {
-            return grpc::Status(grpc::StatusCode::INTERNAL, std::string("forkpty failed: ") + std::strerror(errno));
+            return TaskExecutor::Status{false, std::string("forkpty failed: ") + std::strerror(errno)};
         }
         if (pid == 0) {
             (void)setpgid(0, 0);
@@ -255,21 +254,21 @@ grpc::Status TaskExecutor::StartChildProcess(ChildProcess *child) const {
             close(child->read_fd);
             kill(pid, SIGKILL);
             (void)waitpid(pid, nullptr, 0);
-            return grpc::Status(grpc::StatusCode::INTERNAL, std::string("Failed to configure PTY fd: ") + std::strerror(errno));
+            return TaskExecutor::Status{false, std::string("Failed to configure PTY fd: ") + std::strerror(errno)};
         }
-        return grpc::Status::OK;
+        return TaskExecutor::Status{};
     }
 
     int pipefd[2];
     if (pipe(pipefd) != 0) {
-        return grpc::Status(grpc::StatusCode::INTERNAL, std::string("Failed to create pipe: ") + std::strerror(errno));
+        return TaskExecutor::Status{false, std::string("Failed to create pipe: ") + std::strerror(errno)};
     }
 
     const pid_t pid = fork();
     if (pid < 0) {
         close(pipefd[0]);
         close(pipefd[1]);
-        return grpc::Status(grpc::StatusCode::INTERNAL, std::string("Fork failed: ") + std::strerror(errno));
+        return TaskExecutor::Status{false, std::string("Fork failed: ") + std::strerror(errno)};
     }
     if (pid == 0) {
         (void)setpgid(0, 0);
@@ -299,12 +298,12 @@ grpc::Status TaskExecutor::StartChildProcess(ChildProcess *child) const {
         close(child->read_fd);
         kill(pid, SIGKILL);
         (void)waitpid(pid, nullptr, 0);
-        return grpc::Status(grpc::StatusCode::INTERNAL, std::string("Failed to configure pipe fd: ") + std::strerror(errno));
+        return TaskExecutor::Status{false, std::string("Failed to configure pipe fd: ") + std::strerror(errno)};
     }
-    return grpc::Status::OK;
+    return TaskExecutor::Status{};
 }
 
-grpc::Status TaskExecutor::MonitorChildProcess(const ChildProcess &child, std::string *combined_output) const {
+TaskExecutor::Status TaskExecutor::MonitorChildProcess(const ChildProcess &child, std::string *combined_output) const {
     constexpr int kPtyPollTimeoutMs = 30;
     constexpr int kPipePollTimeoutMs = 200;
     constexpr size_t kPtyReadSize = 1024;
@@ -312,37 +311,14 @@ grpc::Status TaskExecutor::MonitorChildProcess(const ChildProcess &child, std::s
 
     std::vector<char> buffer(child.use_pty ? kPtyReadSize : kPipeReadSize);
     int status = 0;
-    std::atomic<bool> cancelled{false};
-
     const int idle_timeout_ms = ParseEnvMillis("RPC_WORK_IDLE_TIMEOUT_MS", -1);
     auto last_output_tp = std::chrono::steady_clock::now();
-    bool saw_remote_output = false;
 
     EmitLogChunk("[From server] Command started, waiting for output...\n");
 
     auto kill_child_group = [&](int sig) {
         (void)killpg(child.pid, sig);
     };
-
-    std::atomic<bool> stop_cancel_thread{false};
-    std::thread cancel_thread;
-    if (context_ != nullptr) {
-        cancel_thread = std::thread([&]() {
-            while (!stop_cancel_thread.load(std::memory_order_relaxed) && !context_->IsCancelled()) {
-                usleep(1000);
-            }
-
-            if (stop_cancel_thread.load(std::memory_order_relaxed)) {
-                return;
-            }
-            // gRPC cancellation only aborts the RPC. The subprocess must be
-            // stopped explicitly on the server side.
-            cancelled.store(true, std::memory_order_relaxed);
-            kill_child_group(SIGTERM);
-            usleep(2000 * 1000);
-            kill_child_group(SIGKILL);
-        });
-    }
 
     bool child_exited = false;
     int wait_status = 0;
@@ -367,11 +343,7 @@ grpc::Status TaskExecutor::MonitorChildProcess(const ChildProcess &child, std::s
                 continue;
             }
             close(child.read_fd);
-            stop_cancel_thread.store(true, std::memory_order_relaxed);
-            if (cancel_thread.joinable()) {
-                cancel_thread.join();
-            }
-            return grpc::Status(grpc::StatusCode::INTERNAL, std::string("poll() failed: ") + std::strerror(errno));
+            return TaskExecutor::Status{false, std::string("poll() failed: ") + std::strerror(errno)};
         }
 
         if (prc == 0) {
@@ -384,14 +356,10 @@ grpc::Status TaskExecutor::MonitorChildProcess(const ChildProcess &child, std::s
                     kill_child_group(SIGTERM);
                     usleep(2000 * 1000);
                     kill_child_group(SIGKILL);
-                    stop_cancel_thread.store(true, std::memory_order_relaxed);
-                    if (cancel_thread.joinable()) {
-                        cancel_thread.join();
-                    }
                     (void)waitpid(child.pid, &status, 0);
-                    return grpc::Status(grpc::StatusCode::DEADLINE_EXCEEDED,
-                                        "Task timed out due to inactivity (no terminal output).\n"
-                                        "Hint: set RPC_WORK_IDLE_TIMEOUT_MS=-1 to disable, or increase it.");
+                    return TaskExecutor::Status{false,
+                                                "Task timed out due to inactivity (no terminal output).\n"
+                                                "Hint: set RPC_WORK_IDLE_TIMEOUT_MS=-1 to disable, or increase it."};
                 }
 
             } else {
@@ -412,7 +380,6 @@ grpc::Status TaskExecutor::MonitorChildProcess(const ChildProcess &child, std::s
                     combined_output->append(buffer.data(), static_cast<size_t>(bytes_read));
                     EmitLogChunk(std::string(buffer.data(), static_cast<size_t>(bytes_read)));
                     last_output_tp = std::chrono::steady_clock::now();
-                    saw_remote_output = true;
                     continue;
                 }
                 if (bytes_read == 0) {
@@ -431,11 +398,7 @@ grpc::Status TaskExecutor::MonitorChildProcess(const ChildProcess &child, std::s
                     break;
                 }
                 close(child.read_fd);
-                stop_cancel_thread.store(true, std::memory_order_relaxed);
-                if (cancel_thread.joinable()) {
-                    cancel_thread.join();
-                }
-                return grpc::Status(grpc::StatusCode::INTERNAL, std::string("Failed to read task output: ") + std::strerror(errno));
+                return TaskExecutor::Status{false, std::string("Failed to read task output: ") + std::strerror(errno)};
             }
 
             if (reached_end_of_stream) {
@@ -446,22 +409,15 @@ grpc::Status TaskExecutor::MonitorChildProcess(const ChildProcess &child, std::s
     }
 
     close(child.read_fd);
-    stop_cancel_thread.store(true, std::memory_order_relaxed);
-    if (cancel_thread.joinable()) {
-        cancel_thread.join();
-    }
 
     if (!child_exited) {
         if (waitpid(child.pid, &status, 0) < 0) {
-            return grpc::Status(grpc::StatusCode::INTERNAL, "Failed to wait for task process!");
+            return TaskExecutor::Status{false, "Failed to wait for task process!"};
         }
     } else {
         status = wait_status;
     }
 
-    if (cancelled.load(std::memory_order_relaxed)) {
-        return grpc::Status(grpc::StatusCode::CANCELLED, "Client cancelled request.");
-    }
     if (WIFEXITED(status)) {
         const int exit_code = WEXITSTATUS(status);
         if (exit_code != 0) {
@@ -472,31 +428,31 @@ grpc::Status TaskExecutor::MonitorChildProcess(const ChildProcess &child, std::s
                 message += "\n--- remote output tail ---\n";
                 message.append(combined_output->data() + start, combined_output->size() - start);
             }
-            return grpc::Status(grpc::StatusCode::INTERNAL, message);
+            return TaskExecutor::Status{false, message};
         }
-        return grpc::Status::OK;
+        return TaskExecutor::Status{};
     }
     if (WIFSIGNALED(status)) {
-        return grpc::Status(grpc::StatusCode::INTERNAL, "Task terminated by signal: " + std::to_string(WTERMSIG(status)));
+        return TaskExecutor::Status{false, "Task terminated by signal: " + std::to_string(WTERMSIG(status))};
     }
-    return grpc::Status(grpc::StatusCode::INTERNAL, "Task ended abnormally!");
+    return TaskExecutor::Status{false, "Task ended abnormally!"};
 }
 
-grpc::Status TaskExecutor::RunCommand(std::string *combined_output) const {
+TaskExecutor::Status TaskExecutor::RunCommand(std::string *combined_output) const {
     if (combined_output == nullptr) {
-        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Output buffer must not be null!");
+        return TaskExecutor::Status{false, "Output buffer must not be null!"};
     }
     combined_output->clear();
     ChildProcess child;
-    grpc::Status start_status = StartChildProcess(&child);
-    if (!start_status.ok()) {
+    TaskExecutor::Status start_status = StartChildProcess(&child);
+    if (!start_status.ok) {
         return start_status;
     }
 
     // Best-effort ensure a dedicated process group exists even if setpgid in child raced.
     (void)setpgid(child.pid, child.pid);
     RegisterTaskProcessGroup(config_.workspace_subdir(), child.pid);
-    grpc::Status status = MonitorChildProcess(child, combined_output);
+    TaskExecutor::Status status = MonitorChildProcess(child, combined_output);
     UnregisterTaskProcessGroup(config_.workspace_subdir(), child.pid);
     return status;
 }
@@ -537,39 +493,39 @@ void TaskExecutor::LogExecutionContext(const fs::path &run_dir) const {
     LogServerDebug(script_oss.str());
 }
 
-grpc::Status TaskExecutor::WriteTerminalOutput(const std::string &output, fs::path *output_dir) const {
+TaskExecutor::Status TaskExecutor::WriteTerminalOutput(const std::string &output, fs::path *output_dir) const {
     if (output_dir == nullptr) {
-        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Output directory pointer must not be null!");
+        return TaskExecutor::Status{false, "Output directory pointer must not be null!"};
     }
 
     std::error_code ec;
     fs::create_directories(*output_dir, ec);
     if (ec) {
-        return grpc::Status(grpc::StatusCode::INTERNAL, "Failed to create output directory on server!");
+        return TaskExecutor::Status{false, "Failed to create output directory on server!"};
     }
 
     fs::path log_path = *output_dir / "terminal_output.txt";
     std::ofstream log_file(log_path, std::ios::binary | std::ios::trunc);
     if (!log_file.is_open()) {
-        return grpc::Status(grpc::StatusCode::INTERNAL, "Failed to create terminal output file!");
+        return TaskExecutor::Status{false, "Failed to create terminal output file!"};
     }
     log_file.write(output.data(), static_cast<std::streamsize>(output.size()));
     if (!log_file.good()) {
-        return grpc::Status(grpc::StatusCode::INTERNAL, "Failed to write terminal output file!");
+        return TaskExecutor::Status{false, "Failed to write terminal output file!"};
     }
-    return grpc::Status::OK;
+    return TaskExecutor::Status{};
 }
 
-grpc::Status TaskExecutor::CreateOutputArchive(const fs::path &output_dir, std::string *archive_data) const {
+TaskExecutor::Status TaskExecutor::CreateOutputArchive(const fs::path &output_dir, std::string *archive_data) const {
     if (archive_data == nullptr) {
-        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Archive buffer must not be null!");
+        return TaskExecutor::Status{false, "Archive buffer must not be null!"};
     }
     archive_data->clear();
 
     fs::path parent_dir = output_dir.parent_path();
     fs::path entry_name = output_dir.filename();
     if (entry_name.empty()) {
-        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Output directory name is invalid!");
+        return TaskExecutor::Status{false, "Output directory name is invalid!"};
     }
 
     const auto now_us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -584,29 +540,27 @@ grpc::Status TaskExecutor::CreateOutputArchive(const fs::path &output_dir, std::
         "tar -czf " + ShellEscape(archive_path.string()) + " -C " + ShellEscape(parent_dir.string()) + " " + ShellEscape(entry_name.generic_string());
     int ret = std::system(command.c_str());
     if (ret != 0) {
-        return grpc::Status(grpc::StatusCode::INTERNAL, "Failed to archive output directory!");
+        return TaskExecutor::Status{false, "Failed to archive output directory!"};
     }
 
     std::ifstream archive_file(archive_path, std::ios::binary);
     if (!archive_file.is_open()) {
-        return grpc::Status(grpc::StatusCode::INTERNAL, "Failed to open archive for reading!");
+        return TaskExecutor::Status{false, "Failed to open archive for reading!"};
     }
     archive_data->assign(std::istreambuf_iterator<char>(archive_file), std::istreambuf_iterator<char>());
     if (!archive_file.good() && !archive_file.eof()) {
-        return grpc::Status(grpc::StatusCode::INTERNAL, "Failed to read archive data!");
+        return TaskExecutor::Status{false, "Failed to read archive data!"};
     }
 
     std::error_code remove_ec;
     fs::remove(archive_path, remove_ec);
 
-    return grpc::Status::OK;
+    return TaskExecutor::Status{};
 }
 
 void TaskExecutor::EmitLogChunk(const std::string &chunk) const {
-    if (stream_ == nullptr || chunk.empty()) {
+    if (!log_callback_ || chunk.empty()) {
         return;
     }
-    remote_service::TaskResponse response;
-    response.mutable_log_chunk()->set_data(chunk);
-    stream_->Write(response);
+    log_callback_(chunk);
 }

@@ -3,465 +3,626 @@
 #include "server_logging.h"
 #include "task_executor.h"
 #include "task_runtime_control.h"
+#include "workspace_manager.h"
 
+#include <brpc/closure_guard.h>
+
+#include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
-#include <sstream>
+#include <signal.h>
+#include <string>
 #include <system_error>
-#include <unordered_set>
-
-using remote_service::TaskConfig;
-using remote_service::TaskRequest;
-using remote_service::TaskResponse;
-using remote_service::TaskResult;
+#include <thread>
+#include <unordered_map>
+#include <vector>
 
 namespace fs = std::filesystem;
 
 namespace {
 
-const fs::path kServerSourceDir = fs::path(__FILE__).parent_path();
-const fs::path kProjectRoot = kServerSourceDir.parent_path();
-const fs::path kWorkspaceRoot = kProjectRoot / "workspace";
-std::mutex g_workspace_lock_mu;
-std::unordered_set<std::string> g_locked_subdirs;
+struct TaskSession {
+    remote_service::TaskConfig config;
+    ResolvedTaskPaths paths;
+    remote_service::TaskStatus status = remote_service::kRunning;
+    std::string message;
+    std::string logs;
+    remote_service::TaskResult result;
+    fs::path current_file_path;
+    std::shared_ptr<std::mutex> upload_mu = std::make_shared<std::mutex>();
+    std::chrono::steady_clock::time_point updated_at = std::chrono::steady_clock::now();
+    bool upload_ready = false;
+    bool started = false;
+    bool cleanup_done = false;
+};
 
-bool IsSubPath(const fs::path &base, const fs::path &candidate) {
-    auto base_it = base.begin();
-    auto candidate_it = candidate.begin();
-    for (; base_it != base.end(); ++base_it, ++candidate_it) {
-        if (candidate_it == candidate.end() || *base_it != *candidate_it) {
-            return false;
-        }
+struct WorkspaceCleanupTarget {
+    std::string workspace_subdir;
+    std::string output_subdir;
+    std::shared_ptr<std::mutex> upload_mu;
+};
+
+std::mutex g_task_mu;
+std::unordered_map<std::string, TaskSession> g_tasks;
+std::once_flag g_task_reaper_once;
+constexpr auto kCompletedTaskTtl = std::chrono::minutes(30);
+constexpr auto kPreparedTaskTtl = std::chrono::minutes(30);
+constexpr auto kTaskReaperInterval = std::chrono::minutes(5);
+
+void SetStatus(remote_service::Status *status, int errcode, const std::string &message) {
+    status->set_errcode(errcode);
+    status->set_errmsg(message);
+}
+
+void SetOk(remote_service::Status *status) {
+    SetStatus(status, 0, "OK");
+}
+
+void RemoveWorkspaceTree(const fs::path &workspace_root, const std::string &workspace_subdir, const std::string &output_subdir) {
+    std::error_code ec;
+    if (!workspace_subdir.empty()) {
+        fs::remove_all((workspace_root / workspace_subdir).lexically_normal(), ec);
+    }
+    if (!output_subdir.empty() && output_subdir != workspace_subdir) {
+        fs::remove_all((workspace_root / output_subdir).lexically_normal(), ec);
+    }
+}
+
+bool ResolveRootOrRespond(remote_service::Status *status, fs::path *workspace_root) {
+    WorkspaceStatus root_status = ResolveServerWorkspaceRoot(workspace_root);
+    if (!root_status.ok) {
+        SetStatus(status, 1, root_status.message);
+        return false;
     }
     return true;
 }
 
-fs::path LexicallyNormalized(const fs::path &base, const fs::path &suffix) {
-    return (base / suffix).lexically_normal();
-}
-
-std::string DefaultIfEmpty(const std::string &value, const std::string &fallback) {
-    return value.empty() ? fallback : value;
-}
-
-fs::path RuntimeUtilizationPath(const fs::path &workspace_dir) {
-    return workspace_dir / ".drex_utilization";
-}
-
-bool WriteRuntimeUtilizationFile(const std::string &workspace_subdir, int utilization, std::string *error) {
-    if (workspace_subdir.empty()) {
-        if (error != nullptr) {
-            *error = "workspace_subdir must not be empty";
+void RemoveWorkspaceTrees(const fs::path &workspace_root, const std::vector<WorkspaceCleanupTarget> &targets) {
+    for (const auto &target : targets) {
+        if (target.upload_mu != nullptr) {
+            std::lock_guard<std::mutex> upload_guard(*target.upload_mu);
+            RemoveWorkspaceTree(workspace_root, target.workspace_subdir, target.output_subdir);
+            continue;
         }
+        RemoveWorkspaceTree(workspace_root, target.workspace_subdir, target.output_subdir);
+    }
+}
+
+std::vector<WorkspaceCleanupTarget> PruneExpiredTasksLocked() {
+    std::vector<WorkspaceCleanupTarget> cleanup_targets;
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = g_tasks.begin(); it != g_tasks.end();) {
+        const bool expired_completed = it->second.status != remote_service::kRunning && now - it->second.updated_at > kCompletedTaskTtl;
+        const bool expired_prepared = it->second.status == remote_service::kRunning && !it->second.started &&
+                                      now - it->second.updated_at > kPreparedTaskTtl;
+        if (expired_completed || expired_prepared) {
+            if (expired_prepared) {
+                cleanup_targets.push_back(
+                    {it->second.paths.workspace_subdir, it->second.paths.output_subdir, it->second.upload_mu});
+            }
+            it = g_tasks.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return cleanup_targets;
+}
+
+void PruneExpiredTasksBestEffort() {
+    fs::path workspace_root;
+    if (!ResolveServerWorkspaceRoot(&workspace_root).ok) {
+        return;
+    }
+    std::vector<WorkspaceCleanupTarget> cleanup_targets;
+    {
+        std::lock_guard<std::mutex> guard(g_task_mu);
+        cleanup_targets = PruneExpiredTasksLocked();
+    }
+    RemoveWorkspaceTrees(workspace_root, cleanup_targets);
+}
+
+void EnsureTaskReaperStarted() {
+    std::call_once(g_task_reaper_once, []() {
+        std::thread([]() {
+            for (;;) {
+                std::this_thread::sleep_for(kTaskReaperInterval);
+                PruneExpiredTasksBestEffort();
+            }
+        }).detach();
+    });
+}
+
+bool WriteChunk(const fs::path &workspace_path, const remote_service::TaskFileChunk &chunk, fs::path *current_file_path, std::string *error) {
+    if (!chunk.has_relative_path() || chunk.relative_path().empty()) {
+        *error = "File chunk missing relative path";
         return false;
     }
-    if (utilization < 0 || utilization > 100) {
-        if (error != nullptr) {
-            *error = "utilization must be in [0, 100]";
-        }
+
+    const fs::path target_path = LexicallyNormalized(workspace_path, chunk.relative_path());
+    if (!IsSubPath(workspace_path, target_path)) {
+        *error = "File path escapes uploaded workspace";
         return false;
+    }
+
+    std::ios_base::openmode mode = std::ios::binary | std::ios::out;
+    if (chunk.file_start() || *current_file_path != target_path) {
+        mode |= std::ios::trunc;
+        *current_file_path = target_path;
+    } else {
+        mode |= std::ios::app;
     }
 
     std::error_code ec;
-    const fs::path workspace_root = fs::weakly_canonical(kWorkspaceRoot, ec);
+    fs::create_directories(target_path.parent_path(), ec);
     if (ec) {
-        if (error != nullptr) {
-            *error = "failed to determine server workspace: " + ec.message();
-        }
+        *error = "Failed to prepare workspace directory: " + ec.message();
         return false;
     }
 
-    const fs::path workspace_path = LexicallyNormalized(workspace_root, workspace_subdir);
-    if (!IsSubPath(workspace_root, workspace_path)) {
-        if (error != nullptr) {
-            *error = "workspace_subdir escapes server workspace";
-        }
+    std::ofstream outfile(target_path, mode);
+    if (!outfile.is_open()) {
+        *error = "Failed to open file for writing";
         return false;
     }
-
-    fs::create_directories(workspace_path, ec);
-    if (ec) {
-        if (error != nullptr) {
-            *error = "failed to prepare workspace directory: " + ec.message();
-        }
+    if (!chunk.data().empty()) {
+        outfile.write(chunk.data().data(), static_cast<std::streamsize>(chunk.data().size()));
+    }
+    if (!outfile.good()) {
+        *error = "Failed to write file chunk";
         return false;
     }
-
-    std::ofstream file(RuntimeUtilizationPath(workspace_path), std::ios::out | std::ios::trunc);
-    if (!file.is_open()) {
-        if (error != nullptr) {
-            *error = "failed to open runtime utilization file";
-        }
-        return false;
-    }
-    file << utilization << std::endl;
-    if (!file.good()) {
-        if (error != nullptr) {
-            *error = "failed to write runtime utilization file";
-        }
-        return false;
+    if (chunk.file_end()) {
+        current_file_path->clear();
     }
     return true;
-}
-
-void SendResult(grpc::ServerReaderWriter<TaskResponse, TaskRequest> *stream, const TaskResult &result) {
-    TaskResponse response;
-    *response.mutable_result() = result;
-    stream->Write(response);
-}
-
-void SendFailure(grpc::ServerReaderWriter<TaskResponse, TaskRequest> *stream, const std::string &message) {
-    TaskResult fail_result;
-    fail_result.set_status(remote_service::kFailed);
-    fail_result.set_message(message);
-    fail_result.clear_output_archive();
-    fail_result.set_archive_size(0);
-    SendResult(stream, fail_result);
-}
-
-struct ResolvedTaskPaths {
-    std::string workspace_subdir;
-    std::string output_subdir;
-    fs::path workspace_path;
-    fs::path output_path;
-};
-
-grpc::Status ResolveTaskPaths(const fs::path &workspace_root, const TaskConfig &config, ResolvedTaskPaths *paths) {
-    if (paths == nullptr) {
-        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "ResolvedTaskPaths pointer must not be null.");
-    }
-
-    const std::string workspace_subdir = DefaultIfEmpty(config.workspace_subdir(), "uploaded_task");
-    const std::string default_output = (fs::path(workspace_subdir) / "output").generic_string();
-    const std::string output_subdir = DefaultIfEmpty(config.output_subdir(), default_output);
-
-    const fs::path workspace_path = LexicallyNormalized(workspace_root, workspace_subdir);
-    const fs::path output_path = LexicallyNormalized(workspace_root, output_subdir);
-    // Reject any path that escapes the dedicated server workspace, even if the
-    // client sends "../" components.
-    if (!IsSubPath(workspace_root, workspace_path) || !IsSubPath(workspace_root, output_path)) {
-        return grpc::Status(grpc::StatusCode::PERMISSION_DENIED, "Workspace or output directory escapes server workspace!");
-    }
-
-    paths->workspace_subdir = fs::relative(workspace_path, workspace_root).generic_string();
-    paths->output_subdir = fs::relative(output_path, workspace_root).generic_string();
-    paths->workspace_path = workspace_path;
-    paths->output_path = output_path;
-    return grpc::Status::OK;
 }
 
 } // namespace
 
-class WorkspaceLockGuard {
-  public:
-    explicit WorkspaceLockGuard(const fs::path &workspace_root);
-    ~WorkspaceLockGuard();
+void RemoteServiceImplement::prepare_task(google::protobuf::RpcController *controller, const remote_service::PrepareTaskRequest *request,
+                                          remote_service::PrepareTaskResponse *response, google::protobuf::Closure *done) {
+    (void)controller;
+    brpc::ClosureGuard done_guard(done);
+    EnsureTaskReaperStarted();
 
-    grpc::Status Acquire(const std::string &subdir_key);
-    void RegisterCleanupTargets(const std::string &workspace_subdir, const std::string &output_subdir);
-    void Release();
-
-  private:
-    void Cleanup();
-
-    fs::path workspace_root_;
-    std::string key_;
-    std::string workspace_subdir_;
-    std::string output_subdir_;
-    bool locked_ = false;
-    bool cleanup_registered_ = false;
-};
-
-WorkspaceLockGuard::WorkspaceLockGuard(const fs::path &workspace_root) : workspace_root_(workspace_root) {}
-
-WorkspaceLockGuard::~WorkspaceLockGuard() {
-    Cleanup();
-    Release();
-}
-
-grpc::Status WorkspaceLockGuard::Acquire(const std::string &subdir_key) {
-    if (locked_) {
-        if (subdir_key == key_) {
-            return grpc::Status::OK;
-        }
-        return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "Workspace lock already acquired.");
-    }
-    if (subdir_key.empty()) {
-        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "workspace_subdir must not be empty.");
-    }
-
-    std::lock_guard<std::mutex> guard(g_workspace_lock_mu);
-    if (g_locked_subdirs.find(subdir_key) != g_locked_subdirs.end()) {
-        return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "workspace_subdir is currently occupied, choose a unique subdirectory.");
-    }
-    g_locked_subdirs.insert(subdir_key);
-    key_ = subdir_key;
-    locked_ = true;
-    return grpc::Status::OK;
-}
-
-void WorkspaceLockGuard::RegisterCleanupTargets(const std::string &workspace_subdir, const std::string &output_subdir) {
-    workspace_subdir_ = workspace_subdir;
-    output_subdir_ = output_subdir;
-    cleanup_registered_ = true;
-}
-
-void WorkspaceLockGuard::Release() {
-    if (!locked_) {
+    fs::path workspace_root;
+    if (!ResolveRootOrRespond(response->mutable_status(), &workspace_root)) {
         return;
     }
-    std::lock_guard<std::mutex> guard(g_workspace_lock_mu);
-    g_locked_subdirs.erase(key_);
-    key_.clear();
-    locked_ = false;
-}
 
-void WorkspaceLockGuard::Cleanup() {
-    if (!cleanup_registered_) {
+    if (request == nullptr || !request->has_config()) {
+        SetStatus(response->mutable_status(), 1, "missing task config");
         return;
     }
-    // Each submission owns a private subtree. Cleanup on every exit path keeps
-    // later runs from inheriting stale files.
-    auto remove_path = [&](const std::string &relative) {
-        if (relative.empty()) {
-            return;
-        }
-        std::error_code ec;
-        fs::remove_all((workspace_root_ / relative).lexically_normal(), ec);
-    };
-    remove_path(workspace_subdir_);
-    if (output_subdir_ != workspace_subdir_) {
-        remove_path(output_subdir_);
+
+    ResolvedTaskPaths paths;
+    WorkspaceStatus path_status = ResolveTaskPaths(workspace_root, request->config(), &paths);
+    if (!path_status.ok) {
+        SetStatus(response->mutable_status(), 1, path_status.message);
+        return;
     }
-    cleanup_registered_ = false;
-}
 
-class WorkspaceDownloadSession {
-  public:
-    WorkspaceDownloadSession(grpc::ServerContext *context, grpc::ServerReaderWriter<TaskResponse, TaskRequest> *stream, const fs::path &workspace_root,
-                             WorkspaceLockGuard *lock_guard)
-        : context_(context), stream_(stream), workspace_root_(workspace_root), lock_guard_(lock_guard) {}
+    remote_service::TaskConfig config = request->config();
+    config.set_workspace_subdir(paths.workspace_subdir);
+    config.set_output_subdir(paths.output_subdir);
 
-    grpc::Status Run(TaskConfig *config_out) {
-        if (config_out == nullptr) {
-            return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "TaskConfig pointer must not be null.");
-        }
+    PruneExpiredTasksBestEffort();
 
-        TaskRequest incoming;
-        while (stream_->Read(&incoming)) {
-            if (context_ != nullptr && context_->IsCancelled()) {
-                return grpc::Status(grpc::StatusCode::CANCELLED, "Client cancelled request.");
+    {
+        std::lock_guard<std::mutex> guard(g_task_mu);
+        auto existing = g_tasks.find(paths.workspace_subdir);
+        if (existing != g_tasks.end()) {
+            if (existing->second.status == remote_service::kRunning) {
+                SetStatus(response->mutable_status(), 1, "workspace_subdir is currently occupied, choose a unique subdirectory");
+                return;
             }
-            if (incoming.has_config()) {
-                grpc::Status status = HandleConfig(incoming.config());
-                if (!status.ok()) {
-                    return status;
-                }
-                continue;
-            }
-            if (!incoming.has_file_chunk()) {
-                return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "TaskRequest payload is missing!");
-            }
-            // After the initial config, the rest of the stream is treated as an
-            // ordered sequence of file chunks for the uploaded workspace.
-            grpc::Status status = HandleFileChunk(incoming.file_chunk());
-            if (!status.ok()) {
-                return status;
-            }
+            g_tasks.erase(existing);
         }
-
-        if (context_ != nullptr && context_->IsCancelled()) {
-            return grpc::Status(grpc::StatusCode::CANCELLED, "Client cancelled request.");
-        }
-        if (!received_config_) {
-            return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "TaskConfig payload is missing!");
-        }
-        CloseCurrentFile();
-        config_out->CopyFrom(config_);
-        return grpc::Status::OK;
+        TaskSession session;
+        session.config = config;
+        session.paths = paths;
+        session.status = remote_service::kRunning;
+        session.message = "prepared";
+        session.updated_at = std::chrono::steady_clock::now();
+        g_tasks[paths.workspace_subdir] = std::move(session);
     }
 
-  private:
-    grpc::Status HandleConfig(const TaskConfig &config) {
-        if (received_config_) {
-            return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Duplicate TaskConfig payload!");
+    std::error_code remove_ec;
+    fs::remove_all(paths.workspace_path, remove_ec);
+    if (remove_ec) {
+        std::lock_guard<std::mutex> guard(g_task_mu);
+        auto it = g_tasks.find(paths.workspace_subdir);
+        if (it != g_tasks.end() && !it->second.started) {
+            g_tasks.erase(it);
         }
-
-        // Resolve and lock the workspace once, then reuse the normalized paths
-        // for every subsequent file chunk.
-        config_ = config;
-        grpc::Status path_status = ResolveTaskPaths(workspace_root_, config_, &paths_);
-        if (!path_status.ok()) {
-            return path_status;
-        }
-
-        config_.set_workspace_subdir(paths_.workspace_subdir);
-        config_.set_output_subdir(paths_.output_subdir);
-        if (lock_guard_ != nullptr) {
-            grpc::Status lock_status = lock_guard_->Acquire(config_.workspace_subdir());
-            if (!lock_status.ok()) {
-                return lock_status;
-            }
-            lock_guard_->RegisterCleanupTargets(config_.workspace_subdir(), config_.output_subdir());
-        }
-
-        received_config_ = true;
-        return grpc::Status::OK;
+        SetStatus(response->mutable_status(), 1, "failed to remove existing workspace directory: " + remove_ec.message());
+        return;
     }
 
-    grpc::Status HandleFileChunk(const remote_service::TaskFileChunk &chunk) {
-        if (!received_config_) {
-            return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "TaskConfig must be sent before file chunks!");
+    std::error_code create_ec;
+    fs::create_directories(paths.workspace_path, create_ec);
+    if (create_ec) {
+        std::lock_guard<std::mutex> guard(g_task_mu);
+        auto it = g_tasks.find(paths.workspace_subdir);
+        if (it != g_tasks.end() && !it->second.started) {
+            g_tasks.erase(it);
         }
-        if (chunk.relative_path().empty()) {
-            return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "File chunk missing relative path!");
-        }
-
-        const fs::path target_path = LexicallyNormalized(paths_.workspace_path, chunk.relative_path());
-        if (!IsSubPath(paths_.workspace_path, target_path)) {
-            return grpc::Status(grpc::StatusCode::PERMISSION_DENIED, "File path escapes uploaded workspace!");
-        }
-
-        grpc::Status open_status = EnsureOutputFile(target_path, chunk.file_start());
-        if (!open_status.ok()) {
-            return open_status;
-        }
-
-        if (!chunk.data().empty()) {
-            outfile_.write(chunk.data().data(), chunk.data().size());
-            if (!outfile_.good()) {
-                return grpc::Status(grpc::StatusCode::INTERNAL, "Failed to write file chunk!");
-            }
-        }
-
-        if (chunk.file_end()) {
-            CloseCurrentFile();
-        }
-        return grpc::Status::OK;
-    }
-
-    grpc::Status EnsureOutputFile(const fs::path &target_path, bool file_start) {
-        const bool need_new_file = !outfile_.is_open() || file_start || target_path != current_file_path_;
-        if (!need_new_file) {
-            return grpc::Status::OK;
-        }
-
-        // The stream may switch between files at arbitrary chunk boundaries, so
-        // reopen lazily whenever the target path changes.
-        CloseCurrentFile();
-        std::error_code dir_ec;
-        fs::create_directories(target_path.parent_path(), dir_ec);
-        if (dir_ec) {
-            return grpc::Status(grpc::StatusCode::INTERNAL, "Failed to prepare workspace directory!");
-        }
-
-        outfile_.open(target_path, std::ios::binary | std::ios::trunc);
-        if (!outfile_.is_open()) {
-            return grpc::Status(grpc::StatusCode::INTERNAL, "Failed to open file for writing!");
-        }
-        current_file_path_ = target_path;
-        return grpc::Status::OK;
-    }
-
-    void CloseCurrentFile() {
-        if (outfile_.is_open()) {
-            outfile_.close();
-        }
-        current_file_path_.clear();
-    }
-
-    grpc::ServerContext *context_ = nullptr;
-    grpc::ServerReaderWriter<TaskResponse, TaskRequest> *stream_ = nullptr;
-    fs::path workspace_root_;
-    WorkspaceLockGuard *lock_guard_ = nullptr;
-    TaskConfig config_;
-    ResolvedTaskPaths paths_;
-    std::ofstream outfile_;
-    fs::path current_file_path_;
-    bool received_config_ = false;
-};
-
-grpc::Status RemoteServiceImplement::TaskSubmission(grpc::ServerContext *context,
-                                                    grpc::ServerReaderWriter<TaskResponse, TaskRequest> *stream) {
-    std::error_code ec;
-    fs::path workspace_root = fs::weakly_canonical(kWorkspaceRoot, ec);
-    if (ec) {
-        SendFailure(stream, "Failed to determine server workspace!");
-        return grpc::Status(grpc::StatusCode::INTERNAL, "Failed to determine server workspace!");
-    }
-
-    WorkspaceLockGuard workspace_guard(workspace_root);
-    TaskConfig config;
-    LogServerInfo("accepted task submission");
-    LogServerDebug("task peer: " + std::string(context != nullptr ? context->peer() : "unknown-peer"));
-    grpc::Status download_status = DownloadWorkspace(context, stream, workspace_root, &config, &workspace_guard);
-    if (!download_status.ok()) {
-        if (download_status.error_code() == grpc::StatusCode::CANCELLED) {
-            LogServerWarn("task submission cancelled during upload");
-            return download_status;
-        }
-        LogServerError("failed to download workspace: " + download_status.error_message());
-        SendFailure(stream, download_status.error_message());
-        return download_status;
+        RemoveWorkspaceTree(workspace_root, paths.workspace_subdir, paths.output_subdir);
+        SetStatus(response->mutable_status(), 1, "failed to prepare workspace directory: " + create_ec.message());
+        return;
     }
 
     {
-        std::ostringstream oss;
-        oss << "workspace ready: subdir='" << config.workspace_subdir() << "' output='" << config.output_subdir() << "'";
-        LogServerDebug(oss.str());
-    }
-
-    TaskExecutor executor(context, config, workspace_root, stream);
-    TaskResult result;
-    grpc::Status exec_status = executor.Execute(&result);
-    if (!exec_status.ok()) {
-        if (exec_status.error_code() == grpc::StatusCode::CANCELLED) {
-            LogServerWarn("task execution cancelled: workspace='" + config.workspace_subdir() + "'");
-            return exec_status;
+        std::lock_guard<std::mutex> guard(g_task_mu);
+        auto it = g_tasks.find(paths.workspace_subdir);
+        if (it == g_tasks.end() || it->second.started) {
+            RemoveWorkspaceTree(workspace_root, paths.workspace_subdir, paths.output_subdir);
+            SetStatus(response->mutable_status(), 1, "task state changed while preparing workspace");
+            return;
         }
-        LogServerError("task execution failed: workspace='" + config.workspace_subdir() + "' error='" + exec_status.error_message() + "'");
-        SendFailure(stream, exec_status.error_message());
-        return exec_status;
+        it->second.upload_ready = true;
+        it->second.updated_at = std::chrono::steady_clock::now();
     }
 
-    LogServerInfo("task execution completed successfully: workspace='" + config.workspace_subdir() + "'");
-    SendResult(stream, result);
-    return grpc::Status::OK;
+    response->set_workspace_subdir(paths.workspace_subdir);
+    response->set_output_subdir(paths.output_subdir);
+    SetOk(response->mutable_status());
 }
 
-grpc::Status RemoteServiceImplement::DownloadWorkspace(grpc::ServerContext *context,
-                                                       grpc::ServerReaderWriter<TaskResponse, TaskRequest> *stream,
-                                                       const fs::path &workspace_root, TaskConfig *config_out, WorkspaceLockGuard *lock_guard) {
-    WorkspaceDownloadSession session(context, stream, workspace_root, lock_guard);
-    return session.Run(config_out);
+void RemoteServiceImplement::upload_file_chunk(google::protobuf::RpcController *controller, const remote_service::UploadFileChunkRequest *request,
+                                               remote_service::UploadFileChunkResponse *response, google::protobuf::Closure *done) {
+    (void)controller;
+    brpc::ClosureGuard done_guard(done);
+    EnsureTaskReaperStarted();
+
+    if (request == nullptr || !request->has_workspace_subdir() || !request->has_file_chunk()) {
+        SetStatus(response->mutable_status(), 1, "missing workspace_subdir or file_chunk");
+        return;
+    }
+
+    std::shared_ptr<std::mutex> upload_mu;
+    fs::path workspace_path;
+    {
+        std::lock_guard<std::mutex> guard(g_task_mu);
+        auto it = g_tasks.find(request->workspace_subdir());
+        if (it == g_tasks.end()) {
+            SetStatus(response->mutable_status(), 1, "task is not prepared");
+            return;
+        }
+        if (it->second.started) {
+            SetStatus(response->mutable_status(), 1, "task has already started");
+            return;
+        }
+        if (!it->second.upload_ready) {
+            SetStatus(response->mutable_status(), 1, "task workspace is not ready for upload");
+            return;
+        }
+        upload_mu = it->second.upload_mu;
+        workspace_path = it->second.paths.workspace_path;
+    }
+
+    std::lock_guard<std::mutex> upload_guard(*upload_mu);
+    fs::path current_file_path;
+    {
+        std::lock_guard<std::mutex> guard(g_task_mu);
+        auto it = g_tasks.find(request->workspace_subdir());
+        if (it == g_tasks.end()) {
+            SetStatus(response->mutable_status(), 1, "task is not prepared");
+            return;
+        }
+        if (it->second.started) {
+            SetStatus(response->mutable_status(), 1, "task has already started");
+            return;
+        }
+        if (!it->second.upload_ready) {
+            SetStatus(response->mutable_status(), 1, "task workspace is not ready for upload");
+            return;
+        }
+        workspace_path = it->second.paths.workspace_path;
+        current_file_path = it->second.current_file_path;
+    }
+
+    std::string error;
+    if (!WriteChunk(workspace_path, request->file_chunk(), &current_file_path, &error)) {
+        SetStatus(response->mutable_status(), 1, error);
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> guard(g_task_mu);
+        auto it = g_tasks.find(request->workspace_subdir());
+        if (it == g_tasks.end()) {
+            SetStatus(response->mutable_status(), 1, "task is not prepared");
+            return;
+        }
+        if (it->second.started) {
+            SetStatus(response->mutable_status(), 1, "task has already started");
+            return;
+        }
+        it->second.current_file_path = current_file_path;
+        it->second.updated_at = std::chrono::steady_clock::now();
+    }
+    SetOk(response->mutable_status());
 }
 
-grpc::Status RemoteServiceImplement::UpdateUtilization(grpc::ServerContext *context, const remote_service::UpdateUtilizationRequest *request,
-                                                       remote_service::UpdateUtilizationResponse *response) {
-    (void)context;
-    if (request == nullptr || response == nullptr) {
-        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "UpdateUtilization request/response must not be null.");
+void RemoteServiceImplement::start_task(google::protobuf::RpcController *controller, const remote_service::StartTaskRequest *request,
+                                        remote_service::StartTaskResponse *response, google::protobuf::Closure *done) {
+    (void)controller;
+    brpc::ClosureGuard done_guard(done);
+    EnsureTaskReaperStarted();
+
+    if (request == nullptr || !request->has_workspace_subdir()) {
+        SetStatus(response->mutable_status(), 1, "missing workspace_subdir");
+        return;
+    }
+
+    remote_service::TaskConfig config;
+    ResolvedTaskPaths paths;
+    std::shared_ptr<std::mutex> upload_mu;
+    {
+        std::lock_guard<std::mutex> guard(g_task_mu);
+        auto it = g_tasks.find(request->workspace_subdir());
+        if (it == g_tasks.end()) {
+            SetStatus(response->mutable_status(), 1, "task is not prepared");
+            return;
+        }
+        if (it->second.started) {
+            SetStatus(response->mutable_status(), 1, "task has already started");
+            return;
+        }
+        if (!it->second.upload_ready) {
+            SetStatus(response->mutable_status(), 1, "task workspace is not ready for execution");
+            return;
+        }
+        upload_mu = it->second.upload_mu;
+    }
+
+    std::lock_guard<std::mutex> upload_guard(*upload_mu);
+    {
+        std::lock_guard<std::mutex> guard(g_task_mu);
+        auto it = g_tasks.find(request->workspace_subdir());
+        if (it == g_tasks.end()) {
+            SetStatus(response->mutable_status(), 1, "task is not prepared");
+            return;
+        }
+        if (it->second.started) {
+            SetStatus(response->mutable_status(), 1, "task has already started");
+            return;
+        }
+        if (!it->second.upload_ready) {
+            SetStatus(response->mutable_status(), 1, "task workspace is not ready for execution");
+            return;
+        }
+        it->second.started = true;
+        it->second.status = remote_service::kRunning;
+        it->second.message = "Task is running.";
+        it->second.logs.clear();
+        it->second.result.Clear();
+        it->second.result.set_status(remote_service::kRunning);
+        it->second.result.set_message(it->second.message);
+        it->second.updated_at = std::chrono::steady_clock::now();
+        config = it->second.config;
+        paths = it->second.paths;
+    }
+
+    fs::path workspace_root;
+    if (!ResolveRootOrRespond(response->mutable_status(), &workspace_root)) {
+        std::lock_guard<std::mutex> guard(g_task_mu);
+        auto it = g_tasks.find(request->workspace_subdir());
+        if (it != g_tasks.end()) {
+            it->second.started = false;
+            it->second.message = "prepared";
+        }
+        return;
+    }
+
+    const std::string workspace_subdir = paths.workspace_subdir;
+    std::thread([workspace_subdir, config, workspace_root]() {
+        TaskExecutor executor(config, workspace_root, [workspace_subdir](const std::string &chunk) {
+            std::lock_guard<std::mutex> guard(g_task_mu);
+            auto it = g_tasks.find(workspace_subdir);
+            if (it != g_tasks.end()) {
+                it->second.logs.append(chunk);
+                it->second.updated_at = std::chrono::steady_clock::now();
+            }
+        });
+
+        remote_service::TaskResult result;
+        TaskExecutor::Status exec_status = executor.Execute(&result);
+
+        WorkspaceCleanupTarget cleanup_target;
+        {
+            std::lock_guard<std::mutex> guard(g_task_mu);
+            auto it = g_tasks.find(workspace_subdir);
+            if (it == g_tasks.end()) {
+                return;
+            }
+            if (!exec_status.ok) {
+                result.set_status(remote_service::kFailed);
+                result.set_message(exec_status.message);
+            }
+            result.set_terminal_output(it->second.logs);
+            it->second.status = result.status();
+            it->second.message = result.message();
+            it->second.result = result;
+            it->second.updated_at = std::chrono::steady_clock::now();
+            if (it->second.cleanup_done) {
+                return;
+            }
+            it->second.cleanup_done = true;
+            cleanup_target = {it->second.paths.workspace_subdir, it->second.paths.output_subdir, nullptr};
+        }
+        RemoveWorkspaceTree(workspace_root, cleanup_target.workspace_subdir, cleanup_target.output_subdir);
+    }).detach();
+
+    SetOk(response->mutable_status());
+    response->mutable_result()->set_status(remote_service::kRunning);
+    response->mutable_result()->set_message("Task started.");
+}
+
+void RemoteServiceImplement::fetch_task_logs(google::protobuf::RpcController *controller, const remote_service::FetchTaskLogsRequest *request,
+                                             remote_service::FetchTaskLogsResponse *response, google::protobuf::Closure *done) {
+    (void)controller;
+    brpc::ClosureGuard done_guard(done);
+    EnsureTaskReaperStarted();
+    if (request == nullptr || !request->has_workspace_subdir()) {
+        SetStatus(response->mutable_status(), 1, "missing workspace_subdir");
+        return;
+    }
+    PruneExpiredTasksBestEffort();
+    std::lock_guard<std::mutex> guard(g_task_mu);
+    auto it = g_tasks.find(request->workspace_subdir());
+    if (it == g_tasks.end()) {
+        SetStatus(response->mutable_status(), 1, "task logs are not available");
+        return;
+    }
+    const int64_t offset = std::max<int64_t>(0, request->offset());
+    const int32_t max_bytes = std::max<int32_t>(1, request->max_bytes());
+    if (offset < static_cast<int64_t>(it->second.logs.size())) {
+        response->set_data(it->second.logs.substr(static_cast<size_t>(offset), static_cast<size_t>(max_bytes)));
+    }
+    response->set_next_offset(offset + response->data().size());
+    response->set_finished(it->second.status != remote_service::kRunning &&
+                           response->next_offset() >= static_cast<int64_t>(it->second.logs.size()));
+    it->second.updated_at = std::chrono::steady_clock::now();
+    SetOk(response->mutable_status());
+}
+
+void RemoteServiceImplement::query_task_status(google::protobuf::RpcController *controller, const remote_service::QueryTaskStatusRequest *request,
+                                               remote_service::QueryTaskStatusResponse *response, google::protobuf::Closure *done) {
+    (void)controller;
+    brpc::ClosureGuard done_guard(done);
+    EnsureTaskReaperStarted();
+    if (request == nullptr || !request->has_workspace_subdir()) {
+        SetStatus(response->mutable_status(), 1, "missing workspace_subdir");
+        return;
+    }
+    PruneExpiredTasksBestEffort();
+    std::lock_guard<std::mutex> guard(g_task_mu);
+    auto it = g_tasks.find(request->workspace_subdir());
+    if (it == g_tasks.end()) {
+        SetStatus(response->mutable_status(), 1, "task not found");
+        return;
+    }
+    response->set_task_status(it->second.status);
+    response->set_message(it->second.message);
+    it->second.updated_at = std::chrono::steady_clock::now();
+    if (it->second.status != remote_service::kRunning) {
+        *response->mutable_result() = it->second.result;
+    } else {
+        response->mutable_result()->set_status(it->second.status);
+        response->mutable_result()->set_message(it->second.message);
+        response->mutable_result()->set_terminal_output(it->second.logs);
+    }
+    SetOk(response->mutable_status());
+}
+
+void RemoteServiceImplement::update_utilization(google::protobuf::RpcController *controller, const remote_service::UpdateUtilizationRequest *request,
+                                                remote_service::UpdateUtilizationResponse *response, google::protobuf::Closure *done) {
+    (void)controller;
+    brpc::ClosureGuard done_guard(done);
+    EnsureTaskReaperStarted();
+    if (request == nullptr || !request->has_workspace_subdir()) {
+        SetStatus(response->mutable_status(), 1, "missing workspace_subdir");
+        return;
     }
 
     const UtilizationUpdateResult result = UpdateTaskProcessUtilization(request->workspace_subdir(), request->utilization());
-    std::string runtime_file_error;
-    const bool runtime_file_updated = WriteRuntimeUtilizationFile(request->workspace_subdir(), request->utilization(), &runtime_file_error);
-    response->set_success(result.success);
-    response->set_message(runtime_file_updated ? result.message : result.message + "; " + runtime_file_error);
     for (pid_t pid : result.pids) {
         response->add_pids(static_cast<int>(pid));
     }
-
     if (!result.success) {
-        LogServerWarn("update utilization failed: workspace='" + request->workspace_subdir() + "' error='" + result.message + "'");
-        return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, result.message);
-    }
-    if (!runtime_file_updated) {
-        LogServerWarn("update utilization file failed: workspace='" + request->workspace_subdir() + "' error='" + runtime_file_error + "'");
-        return grpc::Status(grpc::StatusCode::INTERNAL, runtime_file_error);
+        SetStatus(response->mutable_status(), 1, result.message);
+        return;
     }
 
-    LogServerInfo("updated utilization: workspace='" + request->workspace_subdir() + "' utilization=" + std::to_string(request->utilization()));
-    return grpc::Status::OK;
+    std::string runtime_file_error;
+    const bool runtime_file_updated = WriteRuntimeUtilizationFile(request->workspace_subdir(), request->utilization(), &runtime_file_error);
+    if (!runtime_file_updated) {
+        SetStatus(response->mutable_status(), 1, runtime_file_error);
+        return;
+    }
+    SetOk(response->mutable_status());
+}
+
+void RemoteServiceImplement::cancel_task(google::protobuf::RpcController *controller, const remote_service::CancelTaskRequest *request,
+                                         remote_service::CancelTaskResponse *response, google::protobuf::Closure *done) {
+    (void)controller;
+    brpc::ClosureGuard done_guard(done);
+    EnsureTaskReaperStarted();
+    if (request == nullptr || !request->has_workspace_subdir()) {
+        SetStatus(response->mutable_status(), 1, "missing workspace_subdir");
+        return;
+    }
+    fs::path workspace_root;
+    if (!ResolveRootOrRespond(response->mutable_status(), &workspace_root)) {
+        return;
+    }
+    std::shared_ptr<std::mutex> upload_mu;
+    ResolvedTaskPaths cleanup_paths;
+    bool cleanup_unstarted = false;
+    {
+        std::lock_guard<std::mutex> guard(g_task_mu);
+        auto it = g_tasks.find(request->workspace_subdir());
+        if (it == g_tasks.end()) {
+            SetStatus(response->mutable_status(), 1, "task not found");
+            return;
+        }
+        if (!it->second.started) {
+            upload_mu = it->second.upload_mu;
+            cleanup_paths = it->second.paths;
+            cleanup_unstarted = true;
+        } else if (it->second.status != remote_service::kRunning) {
+            SetOk(response->mutable_status());
+            return;
+        } else {
+            it->second.message = "Cancellation requested.";
+            it->second.updated_at = std::chrono::steady_clock::now();
+        }
+    }
+
+    if (cleanup_unstarted) {
+        std::lock_guard<std::mutex> upload_guard(*upload_mu);
+        {
+            std::lock_guard<std::mutex> guard(g_task_mu);
+            auto it = g_tasks.find(request->workspace_subdir());
+            if (it == g_tasks.end()) {
+                SetStatus(response->mutable_status(), 1, "task not found");
+                return;
+            }
+            if (it->second.started) {
+                SetStatus(response->mutable_status(), 1, "task has already started");
+                return;
+            }
+            cleanup_paths = it->second.paths;
+            g_tasks.erase(it);
+        }
+        RemoveWorkspaceTree(workspace_root, cleanup_paths.workspace_subdir, cleanup_paths.output_subdir);
+        SetOk(response->mutable_status());
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> guard(g_task_mu);
+        auto it = g_tasks.find(request->workspace_subdir());
+        if (it == g_tasks.end()) {
+            SetStatus(response->mutable_status(), 1, "task not found");
+            return;
+        }
+        if (it->second.status != remote_service::kRunning) {
+            SetOk(response->mutable_status());
+            return;
+        }
+    }
+
+    const TaskSignalResult result = SignalTaskProcessGroup(request->workspace_subdir(), SIGTERM);
+    if (!result.success) {
+        SetStatus(response->mutable_status(), 1, result.message);
+        return;
+    }
+    std::thread([pgid = result.pgid]() { KillRemainingTaskProcessGroup(pgid); }).detach();
+    SetOk(response->mutable_status());
 }

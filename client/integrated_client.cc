@@ -4,8 +4,6 @@
 
 #include <brpc/channel.h>
 #include <butil/logging.h>
-#include <grpcpp/grpcpp.h>
-
 #include <filesystem>
 #include <algorithm>
 #include <iomanip>
@@ -13,6 +11,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -43,9 +42,6 @@ struct ProgramOptions {
 
 void PrintUsage(const char *prog_name) {
     std::cerr << "Usage: " << prog_name
-              << " <controller_addr(host:port)> <src_dir> <workspace_subdir> <command> <local_output_dir> <resource_type> <resource_count>"
-                 " [--mem=<mem_req>] [--cores=<core_req>] [--pid=<pid>] [--pty] [--utilization=<0-100>]"
-              << "\n   or: " << prog_name
               << " --controller=<host:port> --src_dir=<dir> --workspace_subdir=<name> --command=<cmd> --type=<resource_type>"
                  " [--count=<n>] [--local_output_dir=<dir>] [--mem=<mem_req>] [--cores=<core_req>] [--pid=<pid>] [--pty]"
                  " [--utilization=<0-100>]"
@@ -60,142 +56,117 @@ bool ParseArguments(int argc, char **argv, ProgramOptions *opts) {
         return false;
     }
 
-    // Keep both the original positional form and the newer flag form so the
-    // client remains compatible with existing scripts.
-    const bool flag_mode = std::string(argv[1]).rfind("--", 0) == 0;
-    if (!flag_mode) {
-        if (argc < 8) {
-            PrintUsage(argv[0]);
-            return false;
+    opts->resource_count = 1;
+    opts->local_output_dir = ".";
+    opts->pid = static_cast<int>(::getpid());
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg(argv[i]);
+        if (arg == "--pty") {
+            opts->pty = true;
+            continue;
+        }
+        if (arg == "--update_utilization") {
+            opts->update_utilization = true;
+            continue;
         }
 
-        opts->controller_addr = argv[1];
-        opts->src_dir = argv[2];
-        opts->workspace_subdir = argv[3];
-        opts->command = argv[4];
-        opts->local_output_dir = argv[5];
-        opts->resource_type = argv[6];
+        const auto ConsumeValue = [&](const std::string &prefix, std::string *out) -> bool {
+            if (arg.rfind(prefix, 0) != 0) {
+                return false;
+            }
+            *out = arg.substr(prefix.size());
+            return true;
+        };
 
-        try {
-            opts->resource_count = std::stoi(argv[7]);
-        } catch (const std::exception &ex) {
-            std::cerr << "Invalid resource_count: " << ex.what() << std::endl;
-            return false;
+        std::string value;
+        if (ConsumeValue("--controller=", &value)) {
+            opts->controller_addr = value;
+            continue;
         }
-    } else {
-        // Defaults for flags mode.
-        opts->resource_count = 1;
-        opts->local_output_dir = ".";
-        opts->pid = static_cast<int>(::getpid());
-
-        for (int i = 1; i < argc; ++i) {
-            const std::string arg(argv[i]);
-            if (arg == "--pty") {
-                opts->pty = true;
-                continue;
-            }
-            if (arg == "--update_utilization") {
-                opts->update_utilization = true;
-                continue;
-            }
-
-            const auto ConsumeValue = [&](const std::string &prefix, std::string *out) -> bool {
-                if (arg.rfind(prefix, 0) != 0) {
-                    return false;
-                }
-                *out = arg.substr(prefix.size());
-                return true;
-            };
-
-            std::string value;
-            if (ConsumeValue("--controller=", &value)) {
-                opts->controller_addr = value;
-                continue;
-            }
-            if (ConsumeValue("--src_dir=", &value)) {
-                opts->src_dir = value;
-                continue;
-            }
-            if (ConsumeValue("--workspace_subdir=", &value)) {
-                opts->workspace_subdir = value;
-                continue;
-            }
-            if (ConsumeValue("--command=", &value)) {
-                opts->command = value;
-                continue;
-            }
-            if (ConsumeValue("--local_output_dir=", &value)) {
-                opts->local_output_dir = value;
-                continue;
-            }
-            if (ConsumeValue("--type=", &value)) {
-                opts->resource_type = value;
-                continue;
-            }
-            if (ConsumeValue("--task_id=", &value)) {
-                opts->task_id = value;
-                continue;
-            }
-
-            const std::string count_prefix = "--count=";
-            if (arg.rfind(count_prefix, 0) == 0) {
-                try {
-                    opts->resource_count = std::stoi(arg.substr(count_prefix.size()));
-                } catch (const std::exception &ex) {
-                    std::cerr << "Invalid --count value: " << ex.what() << std::endl;
-                    return false;
-                }
-                continue;
-            }
-
-            const std::string mem_prefix = "--mem=";
-            if (arg.rfind(mem_prefix, 0) == 0) {
-                try {
-                    opts->mem_req = std::stoi(arg.substr(mem_prefix.size()));
-                } catch (const std::exception &ex) {
-                    std::cerr << "Invalid --mem value: " << ex.what() << std::endl;
-                    return false;
-                }
-                continue;
-            }
-
-            const std::string cores_prefix = "--cores=";
-            const std::string pid_prefix = "--pid=";
-            if (arg.rfind(cores_prefix, 0) == 0) {
-                try {
-                    opts->core_req = std::stoi(arg.substr(cores_prefix.size()));
-                } catch (const std::exception &ex) {
-                    std::cerr << "Invalid --cores value: " << ex.what() << std::endl;
-                    return false;
-                }
-                continue;
-            }
-
-            if (arg.rfind(pid_prefix, 0) == 0) {
-                try {
-                    opts->pid = std::stoi(arg.substr(pid_prefix.size()));
-                } catch (const std::exception &ex) {
-                    std::cerr << "Invalid --pid value: " << ex.what() << std::endl;
-                    return false;
-                }
-                continue;
-            }
-
-            const std::string util_prefix = "--utilization=";
-            if (arg.rfind(util_prefix, 0) == 0) {
-                try {
-                    opts->xsched.xsched_utilization = std::stoi(arg.substr(util_prefix.size()));
-                } catch (const std::exception &ex) {
-                    std::cerr << "Invalid --utilization value: " << ex.what() << std::endl;
-                    return false;
-                }
-                continue;
-            }
-
-            std::cerr << "Unknown argument: " << arg << std::endl;
-            PrintUsage(argv[0]);
-            return false;
+        if (ConsumeValue("--src_dir=", &value)) {
+            opts->src_dir = value;
+            continue;
         }
+        if (ConsumeValue("--workspace_subdir=", &value)) {
+            opts->workspace_subdir = value;
+            continue;
+        }
+        if (ConsumeValue("--command=", &value)) {
+            opts->command = value;
+            continue;
+        }
+        if (ConsumeValue("--local_output_dir=", &value)) {
+            opts->local_output_dir = value;
+            continue;
+        }
+        if (ConsumeValue("--type=", &value)) {
+            opts->resource_type = value;
+            continue;
+        }
+        if (ConsumeValue("--task_id=", &value)) {
+            opts->task_id = value;
+            continue;
+        }
+
+        const std::string count_prefix = "--count=";
+        if (arg.rfind(count_prefix, 0) == 0) {
+            try {
+                opts->resource_count = std::stoi(arg.substr(count_prefix.size()));
+            } catch (const std::exception &ex) {
+                std::cerr << "Invalid --count value: " << ex.what() << std::endl;
+                return false;
+            }
+            continue;
+        }
+
+        const std::string mem_prefix = "--mem=";
+        if (arg.rfind(mem_prefix, 0) == 0) {
+            try {
+                opts->mem_req = std::stoi(arg.substr(mem_prefix.size()));
+            } catch (const std::exception &ex) {
+                std::cerr << "Invalid --mem value: " << ex.what() << std::endl;
+                return false;
+            }
+            continue;
+        }
+
+        const std::string cores_prefix = "--cores=";
+        const std::string pid_prefix = "--pid=";
+        if (arg.rfind(cores_prefix, 0) == 0) {
+            try {
+                opts->core_req = std::stoi(arg.substr(cores_prefix.size()));
+            } catch (const std::exception &ex) {
+                std::cerr << "Invalid --cores value: " << ex.what() << std::endl;
+                return false;
+            }
+            continue;
+        }
+
+        if (arg.rfind(pid_prefix, 0) == 0) {
+            try {
+                opts->pid = std::stoi(arg.substr(pid_prefix.size()));
+            } catch (const std::exception &ex) {
+                std::cerr << "Invalid --pid value: " << ex.what() << std::endl;
+                return false;
+            }
+            continue;
+        }
+
+        const std::string util_prefix = "--utilization=";
+        if (arg.rfind(util_prefix, 0) == 0) {
+            try {
+                opts->xsched.xsched_utilization = std::stoi(arg.substr(util_prefix.size()));
+            } catch (const std::exception &ex) {
+                std::cerr << "Invalid --utilization value: " << ex.what() << std::endl;
+                return false;
+            }
+            continue;
+        }
+
+        std::cerr << "Unknown argument: " << arg << std::endl;
+        PrintUsage(argv[0]);
+        return false;
     }
 
     if (opts->update_utilization) {
@@ -320,6 +291,25 @@ bool ReleaseResource(const std::string &controller_addr, const std::string &task
     return true;
 }
 
+class ResourceReleaseGuard {
+  public:
+    ResourceReleaseGuard(std::string controller_addr, std::string task_id)
+        : controller_addr_(std::move(controller_addr)), task_id_(std::move(task_id)) {}
+
+    ~ResourceReleaseGuard() {
+        if (!ReleaseResource(controller_addr_, task_id_)) {
+            LogClientWarn("failed to release allocated resources for task " + task_id_);
+        }
+    }
+
+    ResourceReleaseGuard(const ResourceReleaseGuard &) = delete;
+    ResourceReleaseGuard &operator=(const ResourceReleaseGuard &) = delete;
+
+  private:
+    std::string controller_addr_;
+    std::string task_id_;
+};
+
 bool UpdateResourceUtilization(const std::string &controller_addr, const std::string &task_id, int utilization) {
     brpc::Channel channel;
     brpc::ChannelOptions options;
@@ -397,8 +387,14 @@ ResourceAllocation QueryResourceAllocation(const std::string &controller_addr, c
     query_request.set_task_id(task_id);
     stub.query_resource(&query_cntl, &query_request, &query_response, nullptr);
 
-    if (query_cntl.Failed() || query_response.status().errcode() != 0) {
-        throw std::runtime_error(std::string("Query resource failed: ") + (query_cntl.Failed() ? query_cntl.ErrorText() : query_response.status().errmsg()));
+    if (query_cntl.Failed()) {
+        throw std::runtime_error("Query resource RPC failed: " + query_cntl.ErrorText());
+    }
+    if (!query_response.has_status()) {
+        throw std::runtime_error("Query resource failed: missing response status");
+    }
+    if (query_response.status().errcode() != 0) {
+        throw std::runtime_error("Query resource failed: " + query_response.status().errmsg());
     }
 
     if (query_response.rinfos_size() <= 0) {
@@ -442,8 +438,17 @@ ResourceAllocation ApplyResourceAndGetAllocation(const std::string &controller_a
     }
     stub.apply_resource(&apply_cntl, &apply_request, &apply_response, nullptr);
 
-    if (apply_cntl.Failed() || apply_response.status().errcode() != 0) {
-        throw std::runtime_error(std::string("Apply resource failed: ") + (apply_cntl.Failed() ? apply_cntl.ErrorText() : apply_response.status().errmsg()));
+    if (apply_cntl.Failed()) {
+        throw std::runtime_error("Apply resource RPC failed: " + apply_cntl.ErrorText());
+    }
+    if (!apply_response.has_status()) {
+        throw std::runtime_error("Apply resource failed: missing response status");
+    }
+    if (apply_response.status().errcode() != 0) {
+        throw std::runtime_error("Apply resource failed: " + apply_response.status().errmsg());
+    }
+    if (!apply_response.has_task_id() || apply_response.task_id().empty()) {
+        throw std::runtime_error("Apply resource failed: missing task_id");
     }
 
     const std::string task_id = apply_response.task_id();
@@ -451,7 +456,14 @@ ResourceAllocation ApplyResourceAndGetAllocation(const std::string &controller_a
         *task_id_out = task_id;
     }
 
-    return QueryResourceAllocation(controller_addr, task_id);
+    try {
+        return QueryResourceAllocation(controller_addr, task_id);
+    } catch (...) {
+        if (!ReleaseResource(controller_addr, task_id)) {
+            LogClientWarn("failed to release allocated resources for task " + task_id);
+        }
+        throw;
+    }
 }
 
 bool PrepareWorkspace(const ProgramOptions &opts, std::vector<UploadFileSpec> *files, UploadStats *stats) {
@@ -461,9 +473,9 @@ bool PrepareWorkspace(const ProgramOptions &opts, std::vector<UploadFileSpec> *f
         return false;
     }
 
-    grpc::Status validation = ValidateUploadFiles(*files);
-    if (!validation.ok()) {
-        LogClientError(validation.error_message());
+    RpcStatus validation = ValidateUploadFiles(*files);
+    if (!validation.ok) {
+        LogClientError(validation.message);
         return false;
     }
 
@@ -490,11 +502,11 @@ int ExecuteTask(const std::string &target, const std::vector<UploadFileSpec> &fi
                 const std::string &command, bool enable_pty, const XSchedConfig *xsched_config) {
     // Resource allocation chooses the node, but execution still goes through
     // the same remote execution client used by remote_client.
-    RemoteServiceClient client(grpc::CreateChannel(target, grpc::InsecureChannelCredentials()));
+    RemoteServiceClient client(target);
     RemoteServiceClient::TaskSubmitReport report;
-    grpc::Status status = client.TaskSubmit(files, workspace_subdir, command, &report, &stats, enable_pty, xsched_config);
-    if (!status.ok()) {
-        PrintStageFailure(3, "RPC failed during upload/execution: " + status.error_message());
+    RpcStatus status = client.TaskSubmit(files, workspace_subdir, command, &report, &stats, enable_pty, xsched_config);
+    if (!status.ok) {
+        PrintStageFailure(3, "RPC failed during upload/execution: " + status.message);
         return 1;
     }
 
@@ -515,17 +527,14 @@ int UpdateRunningTaskUtilization(const ProgramOptions &opts) {
     const std::string target = FormatNodeTarget(allocation);
 
     LogClientInfo("updating remote utilization on " + target + " workspace=" + opts.workspace_subdir);
-    RemoteServiceClient client(grpc::CreateChannel(target, grpc::InsecureChannelCredentials()));
+    RemoteServiceClient client(target);
     remote_service::UpdateUtilizationResponse response;
-    grpc::Status status = client.UpdateUtilization(opts.workspace_subdir, opts.xsched.xsched_utilization, &response);
-    if (!status.ok()) {
-        LogClientError("failed to update remote utilization: " + status.error_message());
+    RpcStatus status = client.UpdateUtilization(opts.workspace_subdir, opts.xsched.xsched_utilization, &response);
+    if (!status.ok) {
+        LogClientError("failed to update remote utilization: " + status.message);
         return 1;
     }
-    if (!response.success()) {
-        LogClientError("remote server rejected utilization update: " + response.message());
-        return 1;
-    }
+
 
     LogClientInfo("updating resource pool utilization for task " + opts.task_id);
     return UpdateResourceUtilization(opts.controller_addr, opts.task_id, opts.xsched.xsched_utilization) ? 0 : 1;
@@ -548,6 +557,7 @@ int RunIntegratedClient(const ProgramOptions &opts) {
     // The integrated client is a thin orchestration layer: reserve resources,
     // submit the task to the chosen node, then release the reservation.
     const ResourceAllocation allocation = ApplyResourceAndGetAllocation(opts.controller_addr, opts.resource_type, opts.resource_count, opts.mem_req, opts.core_req, opts.pid, opts.xsched, &task_id);
+    ResourceReleaseGuard release_guard(opts.controller_addr, task_id);
     LogClientInfo("allocated task_id: " + task_id);
 
     const std::string target = FormatNodeTarget(allocation);
@@ -560,9 +570,6 @@ int RunIntegratedClient(const ProgramOptions &opts) {
     }
 
     const int rc = ExecuteTask(target, files, stats, opts.workspace_subdir, opts.command, opts.pty, &opts.xsched);
-    if (!ReleaseResource(opts.controller_addr, task_id)) {
-        LogClientWarn("failed to release allocated resources for task " + task_id);
-    }
     return rc;
 }
 

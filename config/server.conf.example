@@ -1,0 +1,7 @@
+# DReX remote_server configuration.
+# Runtime parameters are configured here and loaded with --config=<path>.
+
+address = 0.0.0.0
+port = 8063
+workspace_root = /home/cdf/drex/workspace
+xsched_xcli = /home/cdf/xsched/output/bin/xcli

@@ -107,9 +107,9 @@ bool PrepareWorkspace(const ClientOptions &opts, std::vector<UploadFileSpec> *fi
         return false;
     }
 
-    grpc::Status validation = ValidateUploadFiles(*files);
-    if (!validation.ok()) {
-        PrintStageFailure(1, "Validation failed: " + validation.error_message());
+    RpcStatus validation = ValidateUploadFiles(*files);
+    if (!validation.ok) {
+        PrintStageFailure(1, "Validation failed: " + validation.message);
         return false;
     }
 
@@ -127,17 +127,14 @@ bool PrepareWorkspace(const ClientOptions &opts, std::vector<UploadFileSpec> *fi
 
 
 int RunUpdateUtilization(const ClientOptions &opts) {
-    RemoteServiceClient client(grpc::CreateChannel(opts.target, grpc::InsecureChannelCredentials()));
+    RemoteServiceClient client(opts.target);
     remote_service::UpdateUtilizationResponse response;
-    grpc::Status status = client.UpdateUtilization(opts.workspace_subdir, opts.xsched.xsched_utilization, &response);
-    if (!status.ok()) {
-        LogClientError("failed to update utilization: " + status.error_message());
+    RpcStatus status = client.UpdateUtilization(opts.workspace_subdir, opts.xsched.xsched_utilization, &response);
+    if (!status.ok) {
+        LogClientError("failed to update utilization: " + status.message);
         return 1;
     }
-    if (!response.success()) {
-        LogClientError("server rejected utilization update: " + response.message());
-        return 1;
-    }
+
 
     std::ostringstream oss;
     oss << "utilization updated: workspace=" << opts.workspace_subdir
@@ -158,11 +155,11 @@ int RunUpdateUtilization(const ClientOptions &opts) {
 int RunClientWorkflow(const ClientOptions &opts, const std::vector<UploadFileSpec> &files, const UploadStats &stats) {
     // The upload/execution details live in client_api.cc; this entry point only
     // prepares inputs and interprets the final task result.
-    RemoteServiceClient client(grpc::CreateChannel(opts.target, grpc::InsecureChannelCredentials()));
+    RemoteServiceClient client(opts.target);
     RemoteServiceClient::TaskSubmitReport report;
-    grpc::Status status = client.TaskSubmit(files, opts.workspace_subdir, opts.command, &report, &stats, opts.enable_pty, &opts.xsched);
-    if (!status.ok()) {
-        PrintStageFailure(2, "RPC failed during upload/execution: " + status.error_message());
+    RpcStatus status = client.TaskSubmit(files, opts.workspace_subdir, opts.command, &report, &stats, opts.enable_pty, &opts.xsched);
+    if (!status.ok) {
+        PrintStageFailure(2, "RPC failed during upload/execution: " + status.message);
         return 1;
     }
 

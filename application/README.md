@@ -1,6 +1,6 @@
 # Application Tests
 
-## gpu_up
+## gpu_transparent_up
 
 Start `xserver`:
 
@@ -13,7 +13,7 @@ Start `remote_server`:
 
 ```bash
 cd /home/cdf/drex
-./build/server/remote_server
+./build/server/remote_server --config=config/server.conf.example
 ```
 
 Submit `fg` first and `bg` second.
@@ -24,8 +24,8 @@ Submit `fg` first and `bg` second.
 cd /home/cdf/drex
 ./build/client/remote_client \
   --target=127.0.0.1:8063 \
-  --src_dir=/home/cdf/drex/application/gpu_up \
-  --workspace_subdir=gpu_up_fg \
+  --src_dir=/home/cdf/drex/application/gpu_transparent_up \
+  --workspace_subdir=gpu_transparent_up_fg \
   --command="chmod +x run.sh && GPU_UP_RESET_SYNC=1 ./run.sh fg 1 smoke" \
   --utilization=2
 ```
@@ -34,8 +34,8 @@ cd /home/cdf/drex
 cd /home/cdf/drex
 ./build/client/remote_client \
   --target=127.0.0.1:8063 \
-  --src_dir=/home/cdf/drex/application/gpu_up \
-  --workspace_subdir=gpu_up_bg \
+  --src_dir=/home/cdf/drex/application/gpu_transparent_up \
+  --workspace_subdir=gpu_transparent_up_bg \
   --command="chmod +x run.sh && ./run.sh bg 1 smoke" \
   --utilization=1
 ```
@@ -46,8 +46,8 @@ cd /home/cdf/drex
 cd /home/cdf/drex
 ./build/client/remote_client \
   --target=127.0.0.1:8063 \
-  --src_dir=/home/cdf/drex/application/gpu_up \
-  --workspace_subdir=gpu_up_fg \
+  --src_dir=/home/cdf/drex/application/gpu_transparent_up \
+  --workspace_subdir=gpu_transparent_up_fg \
   --command="chmod +x run.sh && GPU_UP_RESET_SYNC=1 ./run.sh fg 1 smoke" \
   --utilization=2
 ```
@@ -56,8 +56,8 @@ cd /home/cdf/drex
 cd /home/cdf/drex
 ./build/client/remote_client \
   --target=127.0.0.1:8063 \
-  --src_dir=/home/cdf/drex/application/gpu_up \
-  --workspace_subdir=gpu_up_bg \
+  --src_dir=/home/cdf/drex/application/gpu_transparent_up \
+  --workspace_subdir=gpu_transparent_up_bg \
   --command="chmod +x run.sh && ./run.sh bg 1 smoke" \
   --utilization=0
 ```
@@ -75,7 +75,7 @@ Start `remote_server`:
 
 ```bash
 cd /home/cdf/drex
-./build/server/remote_server
+./build/server/remote_server --config=config/server.conf.example
 ```
 
 Submit two long-running inference tasks with initial utilization `2:1`:

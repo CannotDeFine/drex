@@ -1,0 +1,157 @@
+# DReX
+
+DReX 是一个基于 bRPC 的远程任务执行与异构资源调度验证系统。系统支持将本地工作目录上传到远端节点，在远端工作区内执行指定命令，并将服务端终端输出实时返回到客户端。同时，系统保留了面向资源池控制器的集成客户端，用于资源申请、任务执行、资源释放和运行中利用率调整。
+
+当前远程执行链路已经完全迁移到 bRPC。客户端通过 bRPC 启动任务后轮询 `fetch_task_logs` 获取增量日志，实现实时输出；任务结束后再查询最终状态，保持原有的成功/失败判断方式。
+
+## 目录结构
+
+- `client/`：客户端入口和共享上传、执行逻辑。
+- `server/`：bRPC 服务端、任务执行器、工作区管理、配置管理和运行时控制。
+- `proto/`：bRPC 服务协议定义。
+- `config/`：服务端配置文件示例。
+- `application/`：GPU、DPU 等测试负载示例。
+- `scripts/`：三方依赖构建脚本。
+- `3rdparty/`：三方依赖源码和本地安装目录。
+- `workspace/`：默认服务端运行工作区和日志目录。
+
+## 构建
+
+先构建三方依赖：
+
+```bash
+./scripts/build_deps.sh
+```
+
+再构建 DReX：
+
+```bash
+./compile.sh
+```
+
+构建产物默认位于：
+
+- `build/server/remote_server`
+- `build/client/remote_client`
+- `build/client/integrated_client`
+- `build/client/resource_client`
+
+`compile.sh` 使用 `RPC_THIRD_PARTY_PREFIX` 指定三方依赖安装前缀，默认是 `3rdparty/install`。
+
+```bash
+RPC_THIRD_PARTY_PREFIX=/path/to/install ./compile.sh
+```
+
+## 服务端配置
+
+服务端参数统一写在配置文件中，启动时只通过 `--config` 指定配置文件路径。配置文件示例见 `config/server.conf.example`：
+
+```conf
+address = 0.0.0.0
+port = 8063
+workspace_root = /home/cdf/drex/workspace
+xsched_xcli = /home/cdf/xsched/output/bin/xcli
+```
+
+启动服务端：
+
+```bash
+./build/server/remote_server --config=config/server.conf.example
+```
+
+服务端日志写入工作区下的 `server.log`。
+
+## 远程执行客户端
+
+上传本地目录并在服务端执行命令：
+
+```bash
+./build/client/remote_client \
+  --target=127.0.0.1:8063 \
+  --src_dir=application/gpu_transparent_cuda \
+  --workspace_subdir=gpu_transparent_cuda_task \
+  --command='bash run.sh'
+```
+
+执行流程：
+
+1. 客户端枚举并上传 `--src_dir` 下的普通文件。
+2. 服务端在 `workspace_root/workspace_subdir` 下创建任务工作区。
+3. 服务端后台执行 `--command`。
+4. 客户端轮询服务端日志并实时打印终端输出。
+5. 任务结束后客户端查询最终状态并返回成功或失败。
+
+常用参数：
+
+- `--target`：服务端地址，默认 `127.0.0.1:8063`。
+- `--src_dir`：要上传的本地目录。
+- `--workspace_subdir`：服务端工作区子目录，运行中任务需要唯一。
+- `--command`：在远端工作区内执行的命令。
+- `--pty`：使用 PTY 执行命令，交互式输出场景可启用；批处理任务建议关闭。
+- `--utilization`：任务启动时设置 xsched 利用率，范围 `0-100`。
+
+运行中调整任务利用率：
+
+```bash
+./build/client/remote_client \
+  --target=127.0.0.1:8063 \
+  --workspace_subdir=gpu_transparent_cuda_task \
+  --update_utilization \
+  --utilization=50
+```
+
+客户端收到 `SIGINT` 或 `SIGTERM` 时会调用服务端 `cancel_task`；服务端会清理未启动的任务会话，或尝试终止运行中任务对应的进程组。
+
+## 资源池集成客户端
+
+`integrated_client` 用于和资源池控制器协同工作：先申请资源，再将任务提交到控制器分配的节点执行，最后释放资源。
+
+集成客户端统一使用 flag 形式：
+
+```bash
+./build/client/integrated_client \
+  --controller=127.0.0.1:9000 \
+  --src_dir=application/gpu_transparent_cuda \
+  --workspace_subdir=gpu_task_001 \
+  --command='bash run.sh' \
+  --type=gpu \
+  --count=1 \
+  --local_output_dir=.
+```
+
+运行中更新利用率：
+
+```bash
+./build/client/integrated_client \
+  --controller=127.0.0.1:9000 \
+  --update_utilization \
+  --task_id=<task_id> \
+  --workspace_subdir=gpu_task_001 \
+  --utilization=60
+```
+
+## bRPC 接口
+
+远程执行服务定义在 `proto/remote_service.proto`，核心 RPC 包括：
+
+- `prepare_task`：创建任务会话并准备工作区。
+- `upload_file_chunk`：分块上传文件。
+- `start_task`：启动后台任务。
+- `fetch_task_logs`：按 offset 拉取增量终端输出。
+- `query_task_status`：查询任务状态和最终结果。
+- `update_utilization`：更新运行中任务的 xsched 利用率。
+- `cancel_task`：取消运行中任务，或清理未启动的任务会话。
+
+资源控制接口定义在 `proto/resource_control.proto`，由资源池控制器和相关客户端使用。
+
+## 注意事项
+
+- 上传逻辑只传输文件内容，不保留可执行位；需要执行脚本时可在命令中显式 `chmod +x script.sh && ./script.sh`，或使用 `bash script.sh`。
+- `workspace_subdir` 在任务运行期间必须唯一；任务结束后再次提交同名工作区会覆盖旧会话。
+- 服务端会在任务结束后清理对应工作目录和输出目录，但会保留内存中的任务状态和日志，供客户端完成最后一次日志拉取和状态查询。
+- 实时输出基于轮询，默认约 100 ms 级延迟。
+- `update_utilization` 依赖服务端记录的任务进程组，只对正在运行的任务有效；`cancel_task` 可清理未启动任务，也可取消运行中任务。
+
+## 许可证
+
+见 `LICENSE`。

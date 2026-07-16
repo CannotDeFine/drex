@@ -18,7 +18,7 @@ make build
 Start xsched with the `UP` policy first:
 
 ```bash
-/home/cdf/xsched/build/service/xserver UP 50000
+/home/cdf/xsched/output/bin/xserver UP 50000
 ```
 
 Then run both roles:

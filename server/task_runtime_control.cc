@@ -1,17 +1,22 @@
 #include "task_runtime_control.h"
 
 #include "server_logging.h"
+#include "server_config.h"
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <signal.h>
 #include <sstream>
 #include <string>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 
@@ -81,11 +86,7 @@ std::vector<pid_t> FindPidsInProcessGroup(pid_t pgid) {
 }
 
 std::string GetXcliPath() {
-    const char *env = std::getenv("XSCHED_XCLI");
-    if (env != nullptr && env[0] != '\0') {
-        return env;
-    }
-    return "/home/wyl/xsched/output/bin/xcli";
+    return GetServerConfig().xsched_xcli.string();
 }
 
 bool RunXcliHint(pid_t pid, int utilization, std::string *error) {
@@ -198,4 +199,48 @@ UtilizationUpdateResult UpdateTaskProcessUtilization(const std::string &workspac
     result.pids = std::move(updated);
     result.message = "utilization updated for workspace_subdir='" + workspace_subdir + "'";
     return result;
+}
+
+TaskSignalResult SignalTaskProcessGroup(const std::string &workspace_subdir, int signal_number) {
+    TaskSignalResult result;
+    if (workspace_subdir.empty()) {
+        result.message = "workspace_subdir must not be empty";
+        return result;
+    }
+
+    {
+        std::lock_guard<std::mutex> guard(g_task_mu);
+        auto it = g_workspace_to_pgid.find(workspace_subdir);
+        if (it == g_workspace_to_pgid.end()) {
+            result.message = "no running task found for workspace_subdir: " + workspace_subdir;
+            return result;
+        }
+        result.pgid = it->second;
+    }
+
+    result.pids = FindPidsInProcessGroup(result.pgid);
+    if (result.pids.empty()) {
+        result.message = "no live process found in task process group: " + std::to_string(result.pgid);
+        return result;
+    }
+
+    if (kill(-result.pgid, signal_number) != 0 && errno != ESRCH) {
+        result.message = std::string("failed to signal process group ") + std::to_string(result.pgid) + ": " + std::strerror(errno);
+        return result;
+    }
+
+    result.success = true;
+    result.message = "signal sent for workspace_subdir='" + workspace_subdir + "'";
+    return result;
+}
+
+void KillRemainingTaskProcessGroup(pid_t pgid) {
+    if (pgid <= 0) {
+        return;
+    }
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    const std::vector<pid_t> remaining = FindPidsInProcessGroup(pgid);
+    if (!remaining.empty()) {
+        (void)kill(-pgid, SIGKILL);
+    }
 }

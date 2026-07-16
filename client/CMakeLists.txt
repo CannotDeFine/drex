@@ -1,13 +1,3 @@
-set(BRPC_DEPS
-    ${CMAKE_THREAD_LIBS_INIT}
-    ${GFLAGS_LIBRARY}
-    ${PROTOBUF_LIB_TARGET}
-    ${LEVELDB_LIB}
-    ${OPENSSL_CRYPTO_LIBRARY}
-    ${OPENSSL_SSL_LIBRARY}
-    dl
-)
-
 add_executable(remote_client
     client.cc
     client_logging.cc
@@ -18,8 +8,10 @@ target_link_libraries(remote_client
     PRIVATE
         project_options
         project_paths
-        remote_grpc_proto
+        remote_service_proto
         spdlog::spdlog_header_only
+        ${BRPC_LIB}
+        ${BRPC_DEPS}
         ${ABSL_LIBRARIES}
 )
 
@@ -47,7 +39,7 @@ target_link_libraries(integrated_client
     PRIVATE
         project_options
         project_paths
-        remote_grpc_proto
+        remote_service_proto
         resource_control_proto
         spdlog::spdlog_header_only
         ${BRPC_LIB}

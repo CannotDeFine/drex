@@ -1,29 +1,24 @@
 #ifndef REMOTE_SERVICE_IMPLEMENT_H
 #define REMOTE_SERVICE_IMPLEMENT_H
 
-#include <filesystem>
-#include <string>
-
-#include <grpcpp/grpcpp.h>
-
-#include "remote_service.grpc.pb.h"
 #include "remote_service.pb.h"
 
-class WorkspaceLockGuard;
-
-class RemoteServiceImplement final : public remote_service::TaskManage::Service {
+class RemoteServiceImplement final : public remote_service::TaskManage {
   public:
-    grpc::Status TaskSubmission(grpc::ServerContext *context,
-                                grpc::ServerReaderWriter<remote_service::TaskResponse, remote_service::TaskRequest> *stream) override;
-    grpc::Status UpdateUtilization(grpc::ServerContext *context, const remote_service::UpdateUtilizationRequest *request,
-                                   remote_service::UpdateUtilizationResponse *response) override;
-    ~RemoteServiceImplement() override = default;
-
-  private:
-    grpc::Status DownloadWorkspace(grpc::ServerContext *context,
-                                   grpc::ServerReaderWriter<remote_service::TaskResponse, remote_service::TaskRequest> *stream,
-                                   const std::filesystem::path &workspace_root, remote_service::TaskConfig *config_out,
-                                   WorkspaceLockGuard *lock_guard);
+    void prepare_task(google::protobuf::RpcController *controller, const remote_service::PrepareTaskRequest *request,
+                      remote_service::PrepareTaskResponse *response, google::protobuf::Closure *done) override;
+    void upload_file_chunk(google::protobuf::RpcController *controller, const remote_service::UploadFileChunkRequest *request,
+                           remote_service::UploadFileChunkResponse *response, google::protobuf::Closure *done) override;
+    void start_task(google::protobuf::RpcController *controller, const remote_service::StartTaskRequest *request,
+                    remote_service::StartTaskResponse *response, google::protobuf::Closure *done) override;
+    void fetch_task_logs(google::protobuf::RpcController *controller, const remote_service::FetchTaskLogsRequest *request,
+                         remote_service::FetchTaskLogsResponse *response, google::protobuf::Closure *done) override;
+    void query_task_status(google::protobuf::RpcController *controller, const remote_service::QueryTaskStatusRequest *request,
+                           remote_service::QueryTaskStatusResponse *response, google::protobuf::Closure *done) override;
+    void update_utilization(google::protobuf::RpcController *controller, const remote_service::UpdateUtilizationRequest *request,
+                            remote_service::UpdateUtilizationResponse *response, google::protobuf::Closure *done) override;
+    void cancel_task(google::protobuf::RpcController *controller, const remote_service::CancelTaskRequest *request,
+                     remote_service::CancelTaskResponse *response, google::protobuf::Closure *done) override;
 };
 
 #endif

@@ -2,18 +2,15 @@
 
 #include "client_logging.h"
 
+#include <chrono>
+#include <csignal>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
-
-#include <atomic>
-#include <chrono>
-#include <csignal>
 #include <thread>
-
-#include <unistd.h>
+#include <utility>
 
 #include <sys/time.h>
 
@@ -21,7 +18,11 @@ namespace {
 
 namespace fs = std::filesystem;
 constexpr size_t kChunkSize = 1024 * 1024;
-using TaskStream = grpc::ClientReaderWriter<remote_service::TaskRequest, remote_service::TaskResponse>;
+constexpr int64_t kLogFetchBytes = 64 * 1024;
+constexpr int kCleanupRpcTimeoutMs = 3000;
+constexpr int kControlRpcTimeoutMs = 10000;
+constexpr int kLogFetchRpcTimeoutMs = 5000;
+volatile std::sig_atomic_t g_interrupt_requested = 0;
 
 std::string HumanReadableBytes(int64_t bytes) {
     if (bytes <= 0) {
@@ -43,280 +44,139 @@ std::string HumanReadableBytes(int64_t bytes) {
     return oss.str();
 }
 
-std::atomic<bool> g_client_interrupt_requested{false};
+RpcStatus BrpcCallStatus(const brpc::Controller &cntl, const remote_service::Status &status) {
+    if (cntl.Failed()) {
+        return RpcStatus{false, cntl.ErrorText()};
+    }
+    if (status.errcode() != 0) {
+        return RpcStatus{false, status.errmsg()};
+    }
+    return RpcStatus{};
+}
 
-extern "C" void HandleClientInterrupt(int signo) {
-    if (signo == SIGINT) {
-        g_client_interrupt_requested.store(true, std::memory_order_relaxed);
+void PrintRemoteOutput(const std::string &data) {
+    if (!data.empty()) {
+        std::cout.write(data.data(), static_cast<std::streamsize>(data.size()));
+        std::cout.flush();
     }
 }
 
-class ScopedClientCancellation {
-  public:
-    explicit ScopedClientCancellation(grpc::ClientContext *context) : context_(context) {
-        g_client_interrupt_requested.store(false, std::memory_order_relaxed);
+void HandleClientInterrupt(int) {
+    g_interrupt_requested = 1;
+}
 
-        // Mirror local Ctrl+C into the RPC so the server can cancel the remote
-        // task instead of leaving it running after the client exits.
+class ScopedInterruptHandler {
+  public:
+    ScopedInterruptHandler() {
+        g_interrupt_requested = 0;
         struct sigaction action {};
         action.sa_handler = HandleClientInterrupt;
         sigemptyset(&action.sa_mask);
-        sigaction(SIGINT, &action, &previous_action_);
+        action.sa_flags = 0;
+        installed_int_ = sigaction(SIGINT, &action, &old_int_) == 0;
+        installed_term_ = sigaction(SIGTERM, &action, &old_term_) == 0;
+    }
 
-        if (context_ != nullptr) {
-            watcher_ = std::thread([this]() {
-                while (!stop_.load(std::memory_order_relaxed)) {
-                    if (g_client_interrupt_requested.load(std::memory_order_relaxed)) {
-                        LogClientWarn("interrupt received, cancelling remote task");
-                        context_->TryCancel();
-                        return;
-                    }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-                }
-            });
+    ~ScopedInterruptHandler() {
+        if (installed_int_) {
+            (void)sigaction(SIGINT, &old_int_, nullptr);
+        }
+        if (installed_term_) {
+            (void)sigaction(SIGTERM, &old_term_, nullptr);
         }
     }
 
-    ~ScopedClientCancellation() {
-        stop_.store(true, std::memory_order_relaxed);
-        if (watcher_.joinable()) {
-            watcher_.join();
-        }
-        sigaction(SIGINT, &previous_action_, nullptr);
-    }
+    ScopedInterruptHandler(const ScopedInterruptHandler &) = delete;
+    ScopedInterruptHandler &operator=(const ScopedInterruptHandler &) = delete;
 
   private:
-    grpc::ClientContext *context_ = nullptr;
-    struct sigaction previous_action_ {};
-    std::atomic<bool> stop_{false};
-    std::thread watcher_;
+    bool installed_int_ = false;
+    bool installed_term_ = false;
+    struct sigaction old_int_ {};
+    struct sigaction old_term_ {};
 };
 
-struct UploadProgress {
-    int64_t bytes_sent = 0;
-    int64_t total_bytes = -1;
-    int next_percent = 10;
+RpcStatus CancelRemoteTask(remote_service::TaskManage_Stub *stub, const std::string &workspace_subdir) {
+    if (stub == nullptr || workspace_subdir.empty()) {
+        return RpcStatus{};
+    }
+    remote_service::CancelTaskRequest request;
+    remote_service::CancelTaskResponse response;
+    request.set_workspace_subdir(workspace_subdir);
+    brpc::Controller cntl;
+    cntl.set_timeout_ms(kCleanupRpcTimeoutMs);
+    stub->cancel_task(&cntl, &request, &response, nullptr);
+    return BrpcCallStatus(cntl, response.status());
+}
 
-    bool enabled() const { return total_bytes >= 0; }
+RpcStatus CheckInterrupted() {
+    if (g_interrupt_requested == 0) {
+        return RpcStatus{};
+    }
+    return RpcStatus{false, "Client cancelled request."};
+}
 
-    void Report(bool force) {
-        if (!enabled() || total_bytes <= 0) {
-            return;
-        }
+class RemoteTaskCleanupGuard {
+  public:
+    RemoteTaskCleanupGuard(remote_service::TaskManage_Stub *stub, std::string workspace_subdir)
+        : stub_(stub), workspace_subdir_(std::move(workspace_subdir)) {}
 
-        const int percent = total_bytes == 0 ? 100 : static_cast<int>((bytes_sent * 100) / total_bytes);
-        if (!force && percent < next_percent && bytes_sent != total_bytes) {
-            return;
-        }
-
-        LogClientInfo("upload progress: " + HumanReadableBytes(bytes_sent) + " / " + HumanReadableBytes(total_bytes) + " (" +
-                      std::to_string(percent) + "%)");
-        while (percent >= next_percent) {
-            next_percent += 10;
+    ~RemoteTaskCleanupGuard() {
+        if (active_) {
+            RpcStatus status = CancelRemoteTask(stub_, workspace_subdir_);
+            if (!status.ok) {
+                LogClientWarn("failed to cleanup remote task: " + status.message);
+            }
         }
     }
+
+    RemoteTaskCleanupGuard(const RemoteTaskCleanupGuard &) = delete;
+    RemoteTaskCleanupGuard &operator=(const RemoteTaskCleanupGuard &) = delete;
+
+    void Dismiss() { active_ = false; }
+
+  private:
+    remote_service::TaskManage_Stub *stub_ = nullptr;
+    std::string workspace_subdir_;
+    bool active_ = true;
 };
 
-bool SendTaskConfig(TaskStream *stream, const std::string &workspace_subdir, const std::string &command, const std::string &output_subdir,
-                    bool enable_pty, const XSchedConfig *xsched_config) {
-    // The config message leads the stream so the server can resolve paths and
-    // prepare the workspace before file chunks start arriving.
-    remote_service::TaskRequest config_request;
-    auto *config = config_request.mutable_config();
-    config->set_workspace_subdir(workspace_subdir);
-    config->set_command(command);
-    config->set_output_subdir(output_subdir);
-    config->set_enable_pty(enable_pty);
-    if (xsched_config != nullptr && xsched_config->enabled) {
-        config->set_xsched_enabled(true);
-        if (xsched_config->xsched_utilization >= 0) {
-            config->set_xsched_utilization(xsched_config->xsched_utilization);
-        }
-    }
-    return stream->Write(config_request);
-}
-
-grpc::Status StreamWorkspaceFiles(TaskStream *stream, const std::vector<UploadFileSpec> &files, UploadProgress *progress) {
-    std::vector<char> buffer(kChunkSize);
-
-    for (const auto &file : files) {
-        std::ifstream infile(file.local_path, std::ios::binary);
-        if (!infile.is_open()) {
-            return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Cannot open file: " + file.local_path);
-        }
-
-        std::error_code ec;
-        int64_t declared_size = -1;
-        const uintmax_t on_disk = fs::file_size(file.local_path, ec);
-        if (!ec) {
-            declared_size = static_cast<int64_t>(on_disk);
-        }
-
-        bool first_chunk = true;
-        while (infile) {
-            infile.read(buffer.data(), buffer.size());
-            const std::streamsize bytes_read = infile.gcount();
-            if (bytes_read <= 0) {
-                break;
-            }
-
-            remote_service::TaskRequest chunk_request;
-            auto *chunk = chunk_request.mutable_file_chunk();
-            // The server rebuilds each file directly from stream metadata, so
-            // every chunk carries its relative path and file boundary flags.
-            chunk->set_data(buffer.data(), bytes_read);
-            chunk->set_relative_path(file.relative_path);
-            chunk->set_file_start(first_chunk);
-            if (first_chunk && declared_size >= 0) {
-                chunk->set_file_size(declared_size);
-            }
-            if (infile.eof()) {
-                chunk->set_file_end(true);
-            }
-
-            progress->bytes_sent += bytes_read;
-            progress->Report(false);
-            if (!stream->Write(chunk_request)) {
-                return grpc::Status(grpc::StatusCode::ABORTED, "Failed to stream file contents to the server.");
-            }
-            first_chunk = false;
-        }
+RpcStatus PollRemoteLogs(remote_service::TaskManage_Stub *stub, const std::string &workspace_subdir, std::string *all_logs) {
+    if (all_logs == nullptr) {
+        return RpcStatus{false, "Log buffer pointer must not be null."};
     }
 
-    progress->Report(true);
-    return grpc::Status::OK;
-}
-
-void DrainServerResponses(TaskStream *stream, bool enable_progress, bool raw_terminal_output, remote_service::TaskResult *final_result) {
-    remote_service::TaskResponse response;
-    bool log_line_start = true;
-
-    // Printed locally while the server is quiet so the terminal does not look stuck.
-    const bool enable_idle_indicator = enable_progress && ::isatty(fileno(stderr));
-    std::atomic<bool> stop_idle{false};
-    std::atomic<int64_t> last_log_us{0};
-    auto now_us = []() -> int64_t {
-        using clock = std::chrono::steady_clock;
-        return std::chrono::duration_cast<std::chrono::microseconds>(clock::now().time_since_epoch()).count();
-    };
-    last_log_us.store(now_us(), std::memory_order_relaxed);
-    std::atomic<bool> idle_line_visible{false};
-
-    auto clear_idle_line = [&]() {
-        if (!enable_idle_indicator) {
-            return;
+    int64_t offset = 0;
+    while (true) {
+        RpcStatus interrupt_status = CheckInterrupted();
+        if (!interrupt_status.ok) {
+            return interrupt_status;
         }
-        if (!idle_line_visible.exchange(false)) {
-            return;
+
+        remote_service::FetchTaskLogsRequest request;
+        remote_service::FetchTaskLogsResponse response;
+        request.set_workspace_subdir(workspace_subdir);
+        request.set_offset(offset);
+        request.set_max_bytes(kLogFetchBytes);
+
+        brpc::Controller cntl;
+        cntl.set_timeout_ms(kLogFetchRpcTimeoutMs);
+        stub->fetch_task_logs(&cntl, &request, &response, nullptr);
+        RpcStatus status = BrpcCallStatus(cntl, response.status());
+        if (!status.ok) {
+            return status;
         }
-        std::cerr << '\r' << std::string(96, ' ') << '\r';
-        std::cerr.flush();
-    };
 
-    std::thread idle_thread;
-    if (enable_idle_indicator) {
-        idle_thread = std::thread([&]() {
-            int64_t last_print_sec = -1;
-            while (!stop_idle.load(std::memory_order_relaxed)) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(200));
-                if (stop_idle.load(std::memory_order_relaxed)) {
-                    break;
-                }
-
-                const int64_t idle_us = now_us() - last_log_us.load(std::memory_order_relaxed);
-                if (idle_us < 1200 * 1000) {
-                    continue;
-                }
-                const int64_t idle_sec = idle_us / 1'000'000;
-                if (idle_sec == last_print_sec) {
-                    continue;
-                }
-                last_print_sec = idle_sec;
-                idle_line_visible.store(true, std::memory_order_relaxed);
-                std::cerr << "\r    [client] waiting for remote output... (idle " << idle_sec << "s)";
-                std::cerr.flush();
-            }
-        });
+        if (!response.data().empty()) {
+            PrintRemoteOutput(response.data());
+            all_logs->append(response.data());
+        }
+        offset = response.next_offset();
+        if (response.finished()) {
+            return RpcStatus{};
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-
-    auto print_log = [&](const std::string &data) {
-        if (data.empty()) {
-            return;
-        }
-        last_log_us.store(now_us(), std::memory_order_relaxed);
-        clear_idle_line();
-        if (raw_terminal_output || !enable_progress) {
-            std::cout.write(data.data(), static_cast<std::streamsize>(data.size()));
-            std::cout.flush();
-            return;
-        }
-
-        static constexpr const char *kPrefix = "\033[34m[From server]\033[0m ";
-        static constexpr const char *kRawPrefix = "[From server] ";
-        static constexpr const char *kStagePrefix = "\033[34m[From server]\033[0m \033[33m";
-        static constexpr const char *kColorReset = "\033[0m";
-        std::string out;
-        out.reserve(data.size() + 64);
-
-        size_t pos = 0;
-        while (pos < data.size()) {
-            bool stage_line = false;
-            if (log_line_start && data[pos] == '\n') {
-                out.push_back('\n');
-                ++pos;
-                continue;
-            }
-            if (log_line_start) {
-                // Server-generated status lines already include the prefix;
-                // task stdout/stderr lines do not.
-                const bool already_prefixed = data.compare(pos, std::char_traits<char>::length(kRawPrefix), kRawPrefix) == 0;
-                const bool completion_line = !already_prefixed &&
-                                             data.compare(pos, std::strlen("Command finished."), "Command finished.") == 0;
-                if (already_prefixed) {
-                    out.append(kStagePrefix);
-                    pos += std::char_traits<char>::length(kRawPrefix);
-                    stage_line = true;
-                } else if (completion_line) {
-                    out.append(kStagePrefix);
-                    stage_line = true;
-                } else {
-                    out.append(kPrefix);
-                }
-                log_line_start = false;
-            }
-            const size_t newline = data.find('\n', pos);
-            if (newline == std::string::npos) {
-                out.append(data, pos, std::string::npos);
-                if (stage_line) {
-                    out.append(kColorReset);
-                }
-                break;
-            }
-            out.append(data, pos, newline - pos + 1);
-            if (stage_line) {
-                out.append(kColorReset);
-            }
-            log_line_start = true;
-            pos = newline + 1;
-        }
-
-        std::cout.write(out.data(), static_cast<std::streamsize>(out.size()));
-        std::cout.flush();
-    };
-
-    while (stream->Read(&response)) {
-        if (response.has_log_chunk()) {
-            print_log(response.log_chunk().data());
-        } else if (response.has_result()) {
-            *final_result = response.result();
-        }
-    }
-
-    stop_idle.store(true, std::memory_order_relaxed);
-    if (idle_thread.joinable()) {
-        idle_thread.join();
-    }
-    clear_idle_line();
 }
 
 } // namespace
@@ -339,12 +199,33 @@ bool CollectDirectoryFiles(const std::string &root_dir, std::vector<UploadFileSp
         return false;
     }
 
-    for (const auto &entry : fs::recursive_directory_iterator(base, fs::directory_options::follow_directory_symlink)) {
-        if (!entry.is_regular_file()) {
+    fs::recursive_directory_iterator it(base, fs::directory_options::follow_directory_symlink, ec);
+    fs::recursive_directory_iterator end;
+    if (ec) {
+        std::cerr << "Failed to enumerate directory: " << ec.message() << std::endl;
+        return false;
+    }
+    for (; it != end; it.increment(ec)) {
+        if (ec) {
+            std::cerr << "Skipping unreadable directory entry: " << ec.message() << std::endl;
+            ec.clear();
+            it.disable_recursion_pending();
             continue;
         }
+
+        const fs::directory_entry &entry = *it;
+        if (!entry.is_regular_file(ec)) {
+            if (ec) {
+                std::cerr << "Skipping unreadable file entry: " << entry.path() << ": " << ec.message() << std::endl;
+                ec.clear();
+            }
+            continue;
+        }
+
         fs::path rel = fs::relative(entry.path(), base, ec);
         if (ec) {
+            std::cerr << "Skipping file with unresolved relative path: " << entry.path() << ": " << ec.message() << std::endl;
+            ec.clear();
             continue;
         }
         UploadFileSpec spec;
@@ -378,98 +259,214 @@ bool ComputeUploadStats(const std::vector<UploadFileSpec> &files, UploadStats *s
     return true;
 }
 
-grpc::Status ValidateUploadFiles(const std::vector<UploadFileSpec> &files) {
+RpcStatus ValidateUploadFiles(const std::vector<UploadFileSpec> &files) {
     for (const auto &file : files) {
         std::error_code ec;
         if (!fs::exists(file.local_path, ec) || !fs::is_regular_file(file.local_path, ec)) {
-            return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Local file missing or not readable: " + file.local_path);
+            return RpcStatus{false, "Local file missing or not readable: " + file.local_path};
         }
     }
-    return grpc::Status::OK;
+    return RpcStatus{};
 }
 
-RemoteServiceClient::RemoteServiceClient(std::shared_ptr<grpc::Channel> channel) : stub_(remote_service::TaskManage::NewStub(channel)) {}
+RemoteServiceClient::RemoteServiceClient(const std::string &target) {
+    brpc::ChannelOptions options;
+    options.protocol = "baidu_std";
+    options.timeout_ms = kControlRpcTimeoutMs;
+    options.max_retry = 0;
+    if (channel_.Init(target.c_str(), "", &options) != 0) {
+        init_status_ = RpcStatus{false, "failed to initialize bRPC channel: " + target};
+        LogClientError(init_status_.message);
+    }
+}
 
-grpc::Status RemoteServiceClient::TaskSubmit(const std::vector<UploadFileSpec> &files, const std::string &workspace_subdir, const std::string &command,
-                                             TaskSubmitReport *report, const UploadStats *upload_stats, bool enable_pty,
-                                             const XSchedConfig *xsched_config) {
+RpcStatus RemoteServiceClient::TaskSubmit(const std::vector<UploadFileSpec> &files, const std::string &workspace_subdir,
+                                          const std::string &command, TaskSubmitReport *report, const UploadStats *upload_stats,
+                                          bool enable_pty, const XSchedConfig *xsched_config) {
     if (files.empty()) {
-        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "No files specified for upload.");
+        return RpcStatus{false, "No files specified for upload."};
     }
     if (report == nullptr) {
-        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "TaskSubmitReport pointer must not be null.");
+        return RpcStatus{false, "TaskSubmitReport pointer must not be null."};
     }
     if (command.empty()) {
-        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Command must not be empty.");
+        return RpcStatus{false, "Command must not be empty."};
     }
-
-    const std::string effective_output_subdir = (fs::path(workspace_subdir) / "output").generic_string();
-
-    grpc::ClientContext context;
-    ScopedClientCancellation cancellation(&context);
-    std::shared_ptr<TaskStream> stream(stub_->TaskSubmission(&context));
+    if (!init_status_.ok) {
+        return init_status_;
+    }
 
     timeval start, end;
     gettimeofday(&start, nullptr);
 
-    if (!SendTaskConfig(stream.get(), workspace_subdir, command, effective_output_subdir, enable_pty, xsched_config)) {
-        stream->WritesDone();
-        stream->Finish();
-        return grpc::Status(grpc::StatusCode::ABORTED, "Failed to send task configuration to the server.");
+    ScopedInterruptHandler interrupt_handler;
+    remote_service::TaskManage_Stub stub(&channel_);
+    remote_service::PrepareTaskRequest prepare_req;
+    remote_service::PrepareTaskResponse prepare_res;
+    auto *config = prepare_req.mutable_config();
+    config->set_workspace_subdir(workspace_subdir);
+    config->set_command(command);
+    config->set_output_subdir((fs::path(workspace_subdir) / "output").generic_string());
+    config->set_enable_pty(enable_pty);
+    if (xsched_config != nullptr && xsched_config->enabled) {
+        config->set_xsched_enabled(true);
+        config->set_xsched_utilization(xsched_config->xsched_utilization);
     }
 
-    UploadProgress progress;
-    if (upload_stats != nullptr) {
-        progress.total_bytes = upload_stats->total_bytes;
+    brpc::Controller prepare_cntl;
+    prepare_cntl.set_timeout_ms(kControlRpcTimeoutMs);
+    stub.prepare_task(&prepare_cntl, &prepare_req, &prepare_res, nullptr);
+    RpcStatus status = BrpcCallStatus(prepare_cntl, prepare_res.status());
+    if (!status.ok) {
+        return status;
     }
-    const bool enable_progress = progress.enabled();
+    RemoteTaskCleanupGuard cleanup_guard(&stub, prepare_res.workspace_subdir());
 
-    const grpc::Status upload_status = StreamWorkspaceFiles(stream.get(), files, &progress);
+    std::vector<char> buffer(kChunkSize);
+    int64_t bytes_sent = 0;
+    for (const auto &file : files) {
+        status = CheckInterrupted();
+        if (!status.ok) {
+            return status;
+        }
 
-    stream->WritesDone();
+        std::ifstream infile(file.local_path, std::ios::binary);
+        if (!infile.is_open()) {
+            return RpcStatus{false, "Cannot open file: " + file.local_path};
+        }
 
-    if (enable_progress) {
-        LogClientInfo("executing command on server (output -> " + effective_output_subdir + ")");
+        std::error_code file_size_ec;
+        const uintmax_t file_size = fs::file_size(file.local_path, file_size_ec);
+        if (file_size_ec) {
+            return RpcStatus{false, "Cannot stat file during upload: " + file.local_path + ": " + file_size_ec.message()};
+        }
+
+        if (file_size == 0) {
+            status = CheckInterrupted();
+            if (!status.ok) {
+                return status;
+            }
+
+            remote_service::UploadFileChunkRequest upload_req;
+            remote_service::UploadFileChunkResponse upload_res;
+            upload_req.set_workspace_subdir(prepare_res.workspace_subdir());
+            auto *chunk = upload_req.mutable_file_chunk();
+            chunk->set_relative_path(file.relative_path);
+            chunk->set_file_start(true);
+            chunk->set_file_end(true);
+            chunk->set_file_size(0);
+
+            brpc::Controller upload_cntl;
+            upload_cntl.set_timeout_ms(kControlRpcTimeoutMs);
+            stub.upload_file_chunk(&upload_cntl, &upload_req, &upload_res, nullptr);
+            status = BrpcCallStatus(upload_cntl, upload_res.status());
+            if (!status.ok) {
+                return status;
+            }
+            continue;
+        }
+
+        bool first_chunk = true;
+        while (infile) {
+            infile.read(buffer.data(), buffer.size());
+            const std::streamsize bytes_read = infile.gcount();
+            if (bytes_read <= 0) {
+                break;
+            }
+            status = CheckInterrupted();
+            if (!status.ok) {
+                return status;
+            }
+
+            remote_service::UploadFileChunkRequest upload_req;
+            remote_service::UploadFileChunkResponse upload_res;
+            upload_req.set_workspace_subdir(prepare_res.workspace_subdir());
+            auto *chunk = upload_req.mutable_file_chunk();
+            chunk->set_relative_path(file.relative_path);
+            chunk->set_data(buffer.data(), bytes_read);
+            chunk->set_file_start(first_chunk);
+            chunk->set_file_end(infile.eof());
+
+            brpc::Controller upload_cntl;
+            upload_cntl.set_timeout_ms(kControlRpcTimeoutMs);
+            stub.upload_file_chunk(&upload_cntl, &upload_req, &upload_res, nullptr);
+            status = BrpcCallStatus(upload_cntl, upload_res.status());
+            if (!status.ok) {
+                return status;
+            }
+
+            bytes_sent += bytes_read;
+            first_chunk = false;
+            if (upload_stats != nullptr && upload_stats->total_bytes > 0) {
+                LogClientInfo("upload progress: " + HumanReadableBytes(bytes_sent) + " / " + HumanReadableBytes(upload_stats->total_bytes));
+            }
+        }
     }
 
-    remote_service::TaskResult final_result;
-    DrainServerResponses(stream.get(), enable_progress, enable_pty, &final_result);
+    LogClientInfo("executing command on server");
+    remote_service::StartTaskRequest start_req;
+    remote_service::StartTaskResponse start_res;
+    start_req.set_workspace_subdir(prepare_res.workspace_subdir());
+    brpc::Controller start_cntl;
+    start_cntl.set_timeout_ms(kControlRpcTimeoutMs);
+    stub.start_task(&start_cntl, &start_req, &start_res, nullptr);
+    status = BrpcCallStatus(start_cntl, start_res.status());
+    if (!status.ok) {
+        return status;
+    }
 
-    grpc::Status status = stream->Finish();
+    std::string terminal_output;
+    status = PollRemoteLogs(&stub, prepare_res.workspace_subdir(), &terminal_output);
+    if (!status.ok) {
+        return status;
+    }
+    cleanup_guard.Dismiss();
+
+    remote_service::QueryTaskStatusRequest query_req;
+    remote_service::QueryTaskStatusResponse query_res;
+    query_req.set_workspace_subdir(prepare_res.workspace_subdir());
+    brpc::Controller query_cntl;
+    query_cntl.set_timeout_ms(kControlRpcTimeoutMs);
+    stub.query_task_status(&query_cntl, &query_req, &query_res, nullptr);
+    status = BrpcCallStatus(query_cntl, query_res.status());
+    if (!status.ok) {
+        return status;
+    }
+    if (query_res.has_result()) {
+        report->response = query_res.result();
+    } else {
+        report->response.set_status(query_res.task_status());
+        report->response.set_message(query_res.message());
+    }
+    report->response.set_terminal_output(terminal_output);
 
     gettimeofday(&end, nullptr);
     report->elapsed_seconds = (end.tv_sec - start.tv_sec) + (end.tv_usec - start.tv_usec) / 1'000'000.0;
-    report->bytes_sent = progress.bytes_sent;
-    report->response = final_result;
-
-    if (!status.ok()) {
-        if (final_result.status() == remote_service::kFailed && !final_result.message().empty()) {
-            return grpc::Status(status.error_code(), final_result.message());
-        }
-        return status;
-    }
-    if (!upload_status.ok()) {
-        return upload_status;
-    }
-
-    return grpc::Status::OK;
+    report->bytes_sent = bytes_sent;
+    return status;
 }
 
-grpc::Status RemoteServiceClient::UpdateUtilization(const std::string &workspace_subdir, int utilization,
-                                                    remote_service::UpdateUtilizationResponse *response) {
+RpcStatus RemoteServiceClient::UpdateUtilization(const std::string &workspace_subdir, int utilization,
+                                                 remote_service::UpdateUtilizationResponse *response) {
     if (workspace_subdir.empty()) {
-        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "workspace_subdir must not be empty.");
+        return RpcStatus{false, "workspace_subdir must not be empty."};
     }
     if (utilization < 0 || utilization > 100) {
-        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "utilization must be in [0, 100].");
+        return RpcStatus{false, "utilization must be in [0, 100]."};
     }
     if (response == nullptr) {
-        return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "UpdateUtilizationResponse pointer must not be null.");
+        return RpcStatus{false, "UpdateUtilizationResponse pointer must not be null."};
+    }
+    if (!init_status_.ok) {
+        return init_status_;
     }
 
+    remote_service::TaskManage_Stub stub(&channel_);
     remote_service::UpdateUtilizationRequest request;
     request.set_workspace_subdir(workspace_subdir);
     request.set_utilization(utilization);
-    grpc::ClientContext context;
-    return stub_->UpdateUtilization(&context, request, response);
+    brpc::Controller cntl;
+    cntl.set_timeout_ms(kControlRpcTimeoutMs);
+    stub.update_utilization(&cntl, &request, response, nullptr);
+    return BrpcCallStatus(cntl, response->status());
 }
