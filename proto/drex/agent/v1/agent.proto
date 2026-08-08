@@ -1,0 +1,31 @@
+syntax = "proto3";
+
+package drex.agent.v1;
+
+option cc_enable_arenas = true;
+option cc_generic_services = true;
+
+// AgentService exposes node-local runtime status. Task execution RPCs will be
+// added only with the executor that enforces Controller allocations.
+service AgentService {
+    rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
+}
+
+enum ConnectionState {
+    CONNECTION_STATE_UNSPECIFIED = 0;
+    CONNECTION_STATE_STARTING = 1;
+    CONNECTION_STATE_REGISTERED = 2;
+    CONNECTION_STATE_RETRYING = 3;
+    CONNECTION_STATE_STOPPED = 4;
+}
+
+message GetStatusRequest {}
+
+message GetStatusResponse {
+    string node_id = 1;
+    string agent_instance_id = 2;
+    ConnectionState connection_state = 3;
+    uint64 heartbeat_generation = 4;
+    int32 last_error_code = 5;
+    string last_error = 6;
+}

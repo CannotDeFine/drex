@@ -1,4 +1,5 @@
 #include "agent/agent_runtime.h"
+#include "agent/agent_service.h"
 #include "agent/controller_client.h"
 #include "agent/inventory_collector.h"
 #include "agent/providers/linux_cpu_provider.h"
@@ -8,6 +9,8 @@
 #include <absl/flags/parse.h>
 #include <absl/log/initialize.h>
 
+#include <brpc/server.h>
+
 #include <pthread.h>
 
 #include <chrono>
@@ -16,9 +19,11 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <utility>
 
 ABSL_FLAG(std::string, controller_address, "127.0.0.1:8070", "Central Controller bRPC address.");
 ABSL_FLAG(std::string, node_id, "", "Stable ID of this device node.");
+ABSL_FLAG(std::string, listen_address, "0.0.0.0:8063", "Local address for the Agent bRPC service.");
 ABSL_FLAG(std::string, advertise_address, "", "Agent endpoint advertised to the Controller as host:port.");
 ABSL_FLAG(std::int64_t, heartbeat_interval_ms, 5'000, "Interval between successful heartbeats.");
 ABSL_FLAG(std::int64_t, retry_interval_ms, 1'000, "Delay before retrying a failed Controller call.");
@@ -38,6 +43,7 @@ bool BlockTerminationSignals(sigset_t *signals) {
 
 bool RunAgent(const sigset_t &signals) {
     const std::string node_id = absl::GetFlag(FLAGS_node_id);
+    const std::string listen_address = absl::GetFlag(FLAGS_listen_address);
     const std::string advertise_address = absl::GetFlag(FLAGS_advertise_address);
 
     drex::agent::InventoryCollector collector(node_id, advertise_address);
@@ -70,30 +76,62 @@ bool RunAgent(const sigset_t &signals) {
 
     const std::string instance_id = drex::agent::GenerateAgentInstanceId();
     drex::agent::AgentSession session(std::move(*inventory.node), instance_id, client);
-    const drex::agent::AgentStepResult initial = session.Step();
-    if (!initial.call.ok()) {
-        std::cerr << "initial registration failed; retrying in background: " << initial.call.message << '\n';
-    }
-
     drex::agent::AgentRuntimeOptions runtime_options;
     runtime_options.heartbeat_interval = std::chrono::milliseconds(absl::GetFlag(FLAGS_heartbeat_interval_ms));
     runtime_options.retry_interval = std::chrono::milliseconds(absl::GetFlag(FLAGS_retry_interval_ms));
-    drex::agent::AgentRuntime runtime(session, runtime_options);
-    if (!runtime.Start()) {
-        std::cerr << "failed to start Agent runtime; heartbeat and retry intervals must be positive\n";
+    drex::agent::AgentStepObserver observer =
+        [node_id, connected = false, last_error = std::string{}](const drex::agent::AgentStepResult &result) mutable {
+            if (result.call.ok()) {
+                if (!connected) {
+                    std::cout << "drex-agent node " << node_id << " registered with Controller\n";
+                }
+                connected = true;
+                last_error.clear();
+                return;
+            }
+            connected = false;
+            if (result.call.message != last_error) {
+                std::cerr << "Controller connection retry for node " << node_id << ": "
+                          << result.call.message << '\n';
+                last_error = result.call.message;
+            }
+        };
+    drex::agent::AgentRuntime runtime(session, runtime_options, std::move(observer));
+    drex::agent::AgentServiceImpl service(runtime);
+
+    brpc::Server server;
+    if (server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE) != 0) {
+        std::cerr << "failed to register drex.agent.v1.AgentService\n";
+        return false;
+    }
+    brpc::ServerOptions server_options;
+    if (server.Start(listen_address.c_str(), &server_options) != 0) {
+        std::cerr << "failed to start Agent service on " << listen_address << '\n';
         return false;
     }
 
-    std::cout << "drex-agent node " << node_id << " connected to "
+    std::cout << "drex-agent node " << node_id << " listening on " << listen_address
+              << " and advertising " << advertise_address << "; registering with "
               << absl::GetFlag(FLAGS_controller_address) << " using bRPC"
               << " (instance " << instance_id << ")\n";
+    if (!runtime.Start()) {
+        std::cerr << "failed to start Agent runtime; heartbeat and retry intervals must be positive\n";
+        server.Stop(0);
+        server.Join();
+        return false;
+    }
+
     int received_signal = 0;
     if (sigwait(&signals, &received_signal) != 0) {
         std::cerr << "failed while waiting for a termination signal\n";
         runtime.Stop();
+        server.Stop(0);
+        server.Join();
         return false;
     }
     runtime.Stop();
+    server.Stop(0);
+    server.Join();
     return true;
 }
 
@@ -109,6 +147,10 @@ int main(int argc, char **argv) {
     }
     if (absl::GetFlag(FLAGS_advertise_address).empty()) {
         std::cerr << "--advertise_address must not be empty\n";
+        return 1;
+    }
+    if (absl::GetFlag(FLAGS_listen_address).empty()) {
+        std::cerr << "--listen_address must not be empty\n";
         return 1;
     }
     if (absl::GetFlag(FLAGS_controller_address).empty()) {

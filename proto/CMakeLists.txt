@@ -28,3 +28,34 @@ target_link_libraries(drex_control_v1_proto
         project_paths
         ${PROTOBUF_LIB_TARGET}
 )
+
+set(agent_v1_proto "${CMAKE_CURRENT_SOURCE_DIR}/drex/agent/v1/agent.proto")
+set(agent_v1_generated_dir "${CMAKE_CURRENT_BINARY_DIR}/drex/agent/v1")
+set(agent_v1_proto_srcs "${agent_v1_generated_dir}/agent.pb.cc")
+set(agent_v1_proto_hdrs "${agent_v1_generated_dir}/agent.pb.h")
+add_custom_command(
+    OUTPUT
+        "${agent_v1_proto_srcs}"
+        "${agent_v1_proto_hdrs}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${agent_v1_generated_dir}"
+    COMMAND ${_PROTOBUF_PROTOC}
+    ARGS --cpp_out "${CMAKE_CURRENT_BINARY_DIR}"
+         -I "${CMAKE_CURRENT_SOURCE_DIR}"
+         "${agent_v1_proto}"
+    DEPENDS "${agent_v1_proto}"
+)
+
+add_library(drex_agent_v1_proto
+    ${agent_v1_proto_srcs}
+    ${agent_v1_proto_hdrs}
+)
+target_include_directories(drex_agent_v1_proto
+    PUBLIC
+        "${CMAKE_CURRENT_BINARY_DIR}"
+)
+target_link_libraries(drex_agent_v1_proto
+    PUBLIC
+        project_options
+        project_paths
+        ${PROTOBUF_LIB_TARGET}
+)

@@ -6,6 +6,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -22,6 +23,24 @@ struct AgentStepResult {
     AgentStepKind kind{AgentStepKind::kRetry};
     ControllerCallResult call;
 };
+
+enum class AgentConnectionState {
+    kStarting,
+    kRegistered,
+    kRetrying,
+    kStopped,
+};
+
+struct AgentRuntimeSnapshot {
+    std::string node_id;
+    std::string agent_instance_id;
+    AgentConnectionState connection_state{AgentConnectionState::kStarting};
+    std::uint64_t heartbeat_generation{1};
+    int last_error_code{0};
+    std::string last_error;
+};
+
+using AgentStepObserver = std::function<void(const AgentStepResult &)>;
 
 class AgentSession {
   public:
@@ -49,7 +68,7 @@ struct AgentRuntimeOptions {
 
 class AgentRuntime {
   public:
-    AgentRuntime(AgentSession &session, AgentRuntimeOptions options = {});
+    AgentRuntime(AgentSession &session, AgentRuntimeOptions options = {}, AgentStepObserver observer = {});
     ~AgentRuntime();
 
     AgentRuntime(const AgentRuntime &) = delete;
@@ -57,14 +76,17 @@ class AgentRuntime {
 
     [[nodiscard]] bool Start();
     void Stop();
+    [[nodiscard]] AgentRuntimeSnapshot Snapshot() const;
 
   private:
     void Run();
 
     AgentSession &session_;
     AgentRuntimeOptions options_;
-    std::mutex mutex_;
+    AgentStepObserver observer_;
+    mutable std::mutex mutex_;
     std::condition_variable wakeup_;
+    AgentRuntimeSnapshot snapshot_;
     bool running_{false};
     bool stop_requested_{false};
     std::thread thread_;

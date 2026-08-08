@@ -52,8 +52,9 @@ It records desired allocation and delegates enforcement to the agent.
 
 One agent runs on each device node. The current implementation provides the
 resource-provider and atomic-inventory foundation plus the `drex-agent`
-registration and heartbeat process. The execution service is the next runtime
-slice. The agent owns node-local behavior:
+registration and heartbeat process. Its advertised bRPC endpoint exposes live
+runtime status; task execution remains the next runtime slice. The agent owns
+node-local behavior:
 
 - compute-provider and network-channel discovery with periodic heartbeats;
 - allocation-token validation;
@@ -147,9 +148,12 @@ atomic collector merge node-local capacity without depending on the Controller
 implementation. Linux CPU and NVIDIA GPU providers populate the shared resource
 model in `common/`. `drex-agent` registers that complete inventory through bRPC,
 sends monotonic heartbeats, retries transport failures, and re-registers after
-Controller state loss. Other accelerator providers remain future
-hardware-specific work. See [Resource Providers](resource-providers.md) for the
-discovery and validation boundaries.
+Controller state loss. A separate listen address hosts
+`drex.agent.v1.AgentService`, while the advertised address identifies the
+pool-reachable endpoint. Its status response reports starting, registered,
+retrying, or stopped state without claiming a failed registration succeeded.
+Other accelerator providers remain future hardware-specific work. See
+[Agent API](agent-api.md) and [Resource Providers](resource-providers.md).
 
 The first node-scheduling boundary is also implemented in `agent/`. A
 DReX-owned interface accepts only requests tied to a concrete allocation and

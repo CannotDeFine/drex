@@ -7,6 +7,7 @@
 #include <limits>
 #include <random>
 #include <sstream>
+#include <system_error>
 #include <utility>
 
 namespace drex::agent {
@@ -56,8 +57,12 @@ const std::string &AgentSession::node_id() const { return inventory_.node_id; }
 
 const std::string &AgentSession::agent_instance_id() const { return agent_instance_id_; }
 
-AgentRuntime::AgentRuntime(AgentSession &session, AgentRuntimeOptions options)
-    : session_(session), options_(options) {}
+AgentRuntime::AgentRuntime(AgentSession &session, AgentRuntimeOptions options, AgentStepObserver observer)
+    : session_(session), options_(options), observer_(std::move(observer)) {
+    snapshot_.node_id = session_.node_id();
+    snapshot_.agent_instance_id = session_.agent_instance_id();
+    snapshot_.heartbeat_generation = session_.heartbeat_generation();
+}
 
 AgentRuntime::~AgentRuntime() { Stop(); }
 
@@ -68,8 +73,19 @@ bool AgentRuntime::Start() {
         return false;
     }
     stop_requested_ = false;
+    snapshot_.connection_state = AgentConnectionState::kStarting;
+    snapshot_.last_error_code = 0;
+    snapshot_.last_error.clear();
     running_ = true;
-    thread_ = std::thread([this]() { Run(); });
+    try {
+        thread_ = std::thread([this]() { Run(); });
+    } catch (const std::system_error &error) {
+        running_ = false;
+        snapshot_.connection_state = AgentConnectionState::kStopped;
+        snapshot_.last_error_code = error.code().value();
+        snapshot_.last_error = error.what();
+        return false;
+    }
     return true;
 }
 
@@ -87,6 +103,7 @@ void AgentRuntime::Stop() {
     }
     std::lock_guard<std::mutex> lock(mutex_);
     running_ = false;
+    snapshot_.connection_state = AgentConnectionState::kStopped;
 }
 
 void AgentRuntime::Run() {
@@ -95,9 +112,30 @@ void AgentRuntime::Run() {
         lock.unlock();
         const AgentStepResult result = session_.Step();
         lock.lock();
+        snapshot_.heartbeat_generation = session_.heartbeat_generation();
+        if (result.call.ok()) {
+            snapshot_.connection_state = AgentConnectionState::kRegistered;
+            snapshot_.last_error_code = 0;
+            snapshot_.last_error.clear();
+        } else {
+            snapshot_.connection_state = AgentConnectionState::kRetrying;
+            snapshot_.last_error_code = result.call.error_code;
+            snapshot_.last_error = result.call.message;
+        }
+        const AgentStepObserver observer = observer_;
         const auto delay = result.call.ok() ? options_.heartbeat_interval : options_.retry_interval;
+        lock.unlock();
+        if (observer) {
+            observer(result);
+        }
+        lock.lock();
         wakeup_.wait_for(lock, delay, [this]() { return stop_requested_; });
     }
+}
+
+AgentRuntimeSnapshot AgentRuntime::Snapshot() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return snapshot_;
 }
 
 std::string GenerateAgentInstanceId() {

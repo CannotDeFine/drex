@@ -77,6 +77,7 @@ drex_enable_static_analysis(drex_agent_scheduling)
 add_library(drex::agent_scheduling ALIAS drex_agent_scheduling)
 
 add_library(drex_agent_control
+    agent_service.cc
     agent_runtime.cc
     controller_client.cc
 )
@@ -87,6 +88,7 @@ target_include_directories(drex_agent_control
 target_link_libraries(drex_agent_control
     PUBLIC
         drex::agent_inventory
+        drex_agent_v1_proto
         drex_control_v1_proto
     PRIVATE
         drex::project_warnings

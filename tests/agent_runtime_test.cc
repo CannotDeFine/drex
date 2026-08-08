@@ -1,15 +1,21 @@
 #include "agent/agent_runtime.h"
+#include "agent/agent_service.h"
 #include "agent/controller_client.h"
 #include "controller/controller_service.h"
 
 #include "drex/control/v1/controller.pb.h"
+#include "drex/agent/v1/agent.pb.h"
 
+#include <brpc/channel.h>
+#include <brpc/controller.h>
 #include <brpc/server.h>
 
 #include <chrono>
 #include <cstdint>
+#include <condition_variable>
 #include <deque>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -18,6 +24,9 @@ namespace {
 
 namespace api = ::drex::control::v1;
 using namespace std::chrono_literals;
+using drex::agent::AgentRuntime;
+using drex::agent::AgentRuntimeOptions;
+using drex::agent::AgentServiceImpl;
 using drex::agent::AgentSession;
 using drex::agent::AgentStepKind;
 using drex::agent::BrpcControllerClient;
@@ -122,6 +131,85 @@ bool TestSessionRetriesAndControllerRestart() {
     return ok;
 }
 
+bool TestRuntimeStatusAndReachableAgentService() {
+    ScriptedControllerClient client;
+    client.registration_results.push_back(ControllerCallResult::Failure(111, "Controller unavailable"));
+    client.registration_results.push_back(ControllerCallResult::Success());
+    AgentSession session(MakeNode("status-node", "127.0.0.1:8063", "gpu-status"),
+                         "status-instance", client);
+
+    std::mutex observer_mutex;
+    std::condition_variable observer_wakeup;
+    bool saw_retry = false;
+    bool saw_registration = false;
+    AgentRuntimeOptions runtime_options;
+    runtime_options.heartbeat_interval = 100ms;
+    runtime_options.retry_interval = 500ms;
+    AgentRuntime runtime(session, runtime_options, [&](const auto &result) {
+        {
+            std::lock_guard<std::mutex> lock(observer_mutex);
+            saw_retry = saw_retry || result.kind == AgentStepKind::kRetry;
+            saw_registration = saw_registration || result.kind == AgentStepKind::kRegistered;
+        }
+        observer_wakeup.notify_one();
+    });
+    if (!Expect(runtime.Start(), "Agent runtime should start with valid intervals")) {
+        return false;
+    }
+
+    bool ok = true;
+    {
+        std::unique_lock<std::mutex> lock(observer_mutex);
+        ok &= Expect(observer_wakeup.wait_for(lock, 1s, [&]() { return saw_retry; }),
+                     "runtime should publish the initial registration failure");
+    }
+    const auto retrying = runtime.Snapshot();
+    ok &= Expect(retrying.connection_state == drex::agent::AgentConnectionState::kRetrying &&
+                     retrying.last_error_code == 111 && retrying.last_error == "Controller unavailable",
+                 "status snapshot should retain the current Controller failure");
+    {
+        std::unique_lock<std::mutex> lock(observer_mutex);
+        ok &= Expect(observer_wakeup.wait_for(lock, 1s, [&]() { return saw_registration; }),
+                     "runtime should publish successful re-registration");
+    }
+
+    AgentServiceImpl service(runtime);
+    brpc::Server server;
+    ok &= Expect(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE) == 0,
+                 "Agent status service should register with bRPC");
+    brpc::ServerOptions server_options;
+    ok &= Expect(server.Start("127.0.0.1", brpc::PortRange(40'001, 45'000), &server_options) == 0,
+                 "Agent status endpoint should listen on an available port");
+    if (ok) {
+        brpc::ChannelOptions channel_options;
+        channel_options.protocol = "baidu_std";
+        channel_options.timeout_ms = 5'000;
+        brpc::Channel channel;
+        const std::string target = "127.0.0.1:" + std::to_string(server.listen_address().port);
+        ok &= Expect(channel.Init(target.c_str(), "", &channel_options) == 0,
+                     "Agent status client should connect to the advertised endpoint");
+        if (ok) {
+            ::drex::agent::v1::AgentService_Stub stub(&channel);
+            ::drex::agent::v1::GetStatusRequest request;
+            ::drex::agent::v1::GetStatusResponse response;
+            brpc::Controller rpc;
+            stub.GetStatus(&rpc, &request, &response, nullptr);
+            ok &= Expect(!rpc.Failed() && response.node_id() == "status-node" &&
+                             response.agent_instance_id() == "status-instance" &&
+                             response.connection_state() == ::drex::agent::v1::CONNECTION_STATE_REGISTERED &&
+                             response.last_error().empty(),
+                         "advertised Agent endpoint should return its live Controller connection state");
+        }
+    }
+
+    server.Stop(0);
+    server.Join();
+    runtime.Stop();
+    ok &= Expect(runtime.Snapshot().connection_state == drex::agent::AgentConnectionState::kStopped,
+                 "stopped runtime should expose a stopped connection state");
+    return ok;
+}
+
 ControllerServiceClock MakeClock(TimePoint *monotonic_now, std::int64_t *unix_now_ms) {
     ControllerServiceClock clock;
     clock.monotonic_now = [monotonic_now]() { return *monotonic_now; };
@@ -190,7 +278,8 @@ bool TestTwoDeviceAgentsUseOneController() {
 } // namespace
 
 int main() {
-    const bool ok = TestSessionRetriesAndControllerRestart() && TestTwoDeviceAgentsUseOneController();
+    const bool ok = TestSessionRetriesAndControllerRestart() && TestRuntimeStatusAndReachableAgentService() &&
+                    TestTwoDeviceAgentsUseOneController();
     if (ok) {
         std::cout << "agent_runtime_test: PASS\n";
         return 0;

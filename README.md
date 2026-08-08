@@ -8,6 +8,8 @@ Controller、Agent 和 Client 三层架构，并独立实现资源发现、准�
 
 - `drex-controller` 提供版本化的 `drex.control.v1.ControllerService`；
 - `drex-agent` 在每个设备节点采集本机资源，并向同一个 Controller 注册和发送心跳；
+- `drex-agent` 在通告的节点端点提供版本化的
+  `drex.agent.v1.AgentService` 状态接口；
 - Controller 支持节点注册与健康状态、任务生命周期、资源放置和租约回收；
 - 资源模型覆盖 CPU、GPU、NPU、FPGA、DPU、ASIC 和自定义算力；
 - 网络通道作为可核算资源参与放置；
@@ -23,9 +25,9 @@ XSched 适配边界已经建立，但要等 Agent 执行器实现后才会真正
 ## 目录结构
 
 - `controller/`：全局状态、资源核算、放置、租约和 bRPC 控制面。
-- `agent/`：节点资源 Provider 与原子库存采集。
+- `agent/`：节点资源 Provider、原子库存采集、Controller 会话和节点服务。
 - `common/`：Controller 与 Agent 共用的资源模型。
-- `proto/drex/control/v1/`：版本化公共控制面协议。
+- `proto/drex/control/v1/`、`proto/drex/agent/v1/`：版本化公共 RPC 协议。
 - `tests/`：确定性的单元测试、集成测试和硬件探测测试。
 - `application/`：独立的 CPU、GPU 和 DPU 实验负载，不参与核心运行时构建。
 - `cmake/`、`scripts/`：构建、依赖和统一检查逻辑。
@@ -78,17 +80,21 @@ Controller。下面两条命令应分别在两个设备节点上执行；地址�
 ./build/standard/agent/drex-agent \
   --controller_address=10.0.0.10:8070 \
   --node_id=device-node-a \
+  --listen_address=0.0.0.0:8063 \
   --advertise_address=10.0.0.11:8063
 
 ./build/standard/agent/drex-agent \
   --controller_address=10.0.0.10:8070 \
   --node_id=device-node-b \
+  --listen_address=0.0.0.0:8063 \
   --advertise_address=10.0.0.12:8063
 ```
 
 Agent 当前注册 Linux CPU/内存，并在 NVML 可用时注册 NVIDIA GPU。GPU Provider
 是可选的，因此同一程序也能运行在 CPU-only 设备节点。Agent 会重试临时的
-bRPC 失败；Controller 重启丢失内存状态后，Agent 会自动重新注册。
+bRPC 失败；Controller 重启丢失内存状态后，Agent 会自动重新注册。通告端点
+必须能从资源池网络访问，`GetStatus` 会返回实时注册状态、心跳代次和最近错误。
+Controller 与 Agent 当前都没有认证，不应暴露到不可信网络。
 
 ## 开发与检查
 
@@ -104,6 +110,7 @@ bRPC 失败；Controller 重启丢失内存状态后，Agent 会自动重新注�
 - [系统架构](docs/architecture.md)
 - [异构资源需求](docs/requirements.md)
 - [Controller API](docs/controller-api.md)
+- [Agent API](docs/agent-api.md)
 - [资源 Provider](docs/resource-providers.md)
 - [节点调度后端](docs/scheduling-backends.md)
 - [开发流程](docs/workflow.md)
