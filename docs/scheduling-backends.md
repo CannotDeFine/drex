@@ -18,9 +18,22 @@ into node-local scheduling configuration.
 ## DReX backend interface
 
 `agent/scheduling/scheduling_backend.h` defines the DReX-owned
-`SchedulingBackend` interface. A preparation request is bound to a task ID,
-allocation ID, positive lease generation, and concrete compute-resource IDs.
-This keeps an unleased or incomplete request from reaching a node scheduler.
+`SchedulingBackend` interface. `NodeAllocationValidator` is bound to the
+Agent's local inventory and is the only component that can construct its
+preparation request. It checks the complete Controller allocation for the local
+node ID, required task/allocation/lease identities, a positive lease generation,
+a deadline strictly after the current time, valid CPU cores and node memory,
+compute-resource identity/specification/capacity, and network-channel identity
+and capacity. This keeps an expired, cross-node, unknown-resource, or
+structurally incomplete request from reaching a node scheduler.
+
+This is structural validation, not source authentication: any in-process
+caller can construct a protobuf `Allocation` and ask the validator to inspect
+it. The future Agent execution RPC must accept allocation data only from an
+authenticated Controller channel and must validate it again immediately before
+launch. Authentication is not implemented by the current status-only Agent
+service, so neither Controller nor Agent should be exposed to an untrusted
+network.
 
 The result is a structured process-launch configuration:
 
@@ -65,18 +78,25 @@ adapter uses DReX types and the stable environment contract, so standard DReX
 builds do not need XSched headers or libraries. A CUDA device node that enables
 this backend must separately provide:
 
-1. an installed XSched CUDA shim and supporting libraries;
+1. an installed `libshimcuda.so` and a `libcuda.so` or `libcuda.so.1` alias
+   that resolves to that shim;
 2. an absolute library-directory setting in Agent configuration;
-3. a running node-local `xserver` when node-server mode is selected.
+3. a running node-local `xserver` and a DReX readiness probe when node-server
+   mode is selected.
 
 The path is deployment configuration and is never hard-coded in DReX. The
-adapter validates priorities, utilization, preemption level, batching, lease
-identity, and GPU resource type before producing a launch configuration.
+adapter verifies the directory, shim and interception alias instead of trusting
+an arbitrary absolute path. It also validates priorities, allocation-derived
+utilization, preemption level, batching, and GPU resource type. Node-server mode
+fails closed when no readiness probe exists or the probe reports an unavailable
+`xserver`.
 
 ## Current limit
 
 This change establishes and tests the adapter boundary; the Agent does not yet
 receive executable task specifications or launch workload processes. The next
-runtime slice will apply this preparation through the Agent executor after
-allocation and lease validation. Additional XSched platform adapters should
-implement the same DReX interface without changing the Controller.
+runtime slice will authenticate the Controller request, revalidate its
+allocation at launch time, and apply this preparation through the Agent
+executor. A production `xserver` readiness probe will be added with that wiring.
+Additional XSched platform adapters should implement the same DReX interface
+without changing the Controller.

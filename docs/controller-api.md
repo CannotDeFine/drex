@@ -139,7 +139,7 @@ terminal state cannot move to a different state.
 
 The protobuf API expresses external deadlines as Unix milliseconds. The domain
 core uses a monotonic clock so host wall-clock adjustments cannot corrupt
-lease expiry. The future bRPC layer owns the conversion at the transport
+lease expiry. The bRPC service layer owns the conversion at the transport
 boundary.
 
 ## Protocol compatibility
@@ -175,4 +175,5 @@ topology-path or fairness policy. Registration reconciles node inventory, but
 running-task reconciliation and durable recovery are not implemented. Network
 reservations are controller accounting and are not yet enforced by traffic
 control or a fabric API. Authentication, high availability, persistence,
-execution dispatch, and the optional XSched adapter are later milestones.
+and execution dispatch are later milestones. The XSched adapter boundary exists,
+but no task executor invokes it yet.

@@ -59,6 +59,7 @@ endif()
 add_library(drex::agent_inventory ALIAS drex_agent_inventory)
 
 add_library(drex_agent_scheduling
+    scheduling/allocation_validator.cc
     scheduling/scheduling_backend.cc
     scheduling/xsched_cuda_backend.cc
 )
@@ -69,6 +70,7 @@ target_include_directories(drex_agent_scheduling
 target_link_libraries(drex_agent_scheduling
     PUBLIC
         drex::project_options
+        drex_control_v1_proto
     PRIVATE
         drex::project_warnings
 )

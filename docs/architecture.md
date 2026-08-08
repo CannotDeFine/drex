@@ -156,11 +156,15 @@ Other accelerator providers remain future hardware-specific work. See
 [Agent API](agent-api.md) and [Resource Providers](resource-providers.md).
 
 The first node-scheduling boundary is also implemented in `agent/`. A
-DReX-owned interface accepts only requests tied to a concrete allocation and
-lease. Its transparent CUDA adapter converts validated options and hints into a
-structured XSched launch environment without adding XSched as a source or build
-dependency. The future Agent executor will apply this configuration to child
-processes. See [Node Scheduling Backends](scheduling-backends.md).
+DReX-owned validator binds Controller allocation data to the local node,
+current inventory, an unexpired lease generation, and concrete CPU, compute,
+memory, and network capacity before creating a scheduling request. This
+structural validation does not authenticate who sent the allocation; the future
+execution RPC must enforce Controller identity at its transport boundary. The
+transparent CUDA adapter converts validated options and hints into a structured
+XSched launch environment without adding XSched as a source or build dependency.
+The future Agent executor will apply this configuration to child processes. See
+[Node Scheduling Backends](scheduling-backends.md).
 
 The domain core remains independent of bRPC and wall-clock time. The service
 layer validates protobuf enums, maps failures to stable DReX bRPC error codes,
