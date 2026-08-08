@@ -2,17 +2,15 @@
 
 ## Toolchain
 
-DReX requires CMake 3.22 or newer and a C++17 compiler. The current dependency
-bootstrap installs pinned protobuf, bRPC, and Abseil artifacts under
-`3rdparty/install`; spdlog builds from its submodule, while OpenSSL, gflags,
-and LevelDB are system dependencies.
+DReX requires CMake 3.22 or newer and a C++17 compiler. The dependency
+bootstrap installs pinned Protobuf, bRPC, and Abseil artifacts under
+`3rdparty/install`; OpenSSL, gflags, and LevelDB are system dependencies.
 
 Optional developer tools:
 
 - clang-format 14 or newer;
 - clang-tidy 14 or newer;
-- AddressSanitizer and UndefinedBehaviorSanitizer support in the compiler;
-- a CUDA Toolkit when changing CUDA applications.
+- AddressSanitizer and UndefinedBehaviorSanitizer support in the compiler.
 
 The NVIDIA resource provider is compiled with NVML when `nvml.h` and
 `libnvidia-ml` are discoverable. The CUDA Driver API is also optional and adds
@@ -55,8 +53,7 @@ ignored by Git.
 ## Formatting
 
 `scripts/format.sh` operates on changed first-party source files by default.
-`--all` covers the complete core system source set; CUDA application sources
-are additionally enforced by `scripts/check_cuda.sh`.
+`--all` covers the complete system source set.
 
 ```sh
 ./scripts/format.sh
@@ -80,9 +77,7 @@ runs:
 5. complete core source formatting;
 6. standard build and unit tests;
 7. ASan/UBSan build and unit tests;
-8. clang-tidy when available;
-9. formatting and warning-clean compilation of standalone CUDA sources when
-   `nvcc` is available.
+8. clang-tidy when available.
 
 `--repository-only` runs items 1–5 for fast CI policy feedback.
 `--commit-message-file <path>` is used by the managed Git hook.

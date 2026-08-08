@@ -39,8 +39,10 @@ It records desired allocation and delegates enforcement to the agent.
 
 ### Agent
 
-One agent runs on each worker node. The existing `remote_server` is the starting
-point for this component. The agent owns node-local behavior:
+One agent will run on each worker node. The current implementation provides the
+resource-provider and atomic-inventory foundation; the service process and
+execution runtime are the next runtime slice. The agent owns node-local
+behavior:
 
 - compute-provider and network-channel discovery with periodic heartbeats;
 - allocation-token validation;
@@ -98,23 +100,22 @@ models, and every profile declares a low, medium, or high tier.
 
 ## Source layout
 
-Current code remains in `client/`, `server/`, and `proto/` while it is migrated.
-New control-plane work should converge on:
+The repository contains only implemented components of the target architecture:
 
 ```text
-client/       command-line clients and client libraries
-controller/   global APIs, state, placement, leases, and persistence
-agent/        node service, discovery, enforcement, and execution
+controller/   domain state, placement, leases, and the bRPC service
+agent/        provider interfaces and atomic resource inventory
 common/       small shared domain types and utilities
-proto/        versioned public RPC contracts
-adapters/     optional external integrations
+proto/        versioned DReX public RPC contracts
 tests/        unit and integration tests
 ```
 
-Directories are introduced only with working code; empty architecture folders
-are not committed.
+Client and adapter directories will be introduced with their first working
+implementations. The removed direct client-to-worker RPC path is not a
+compatibility surface and must not be restored alongside the target
+architecture.
 
-## Current migration state
+## Current implementation state
 
 The first controller runtime is implemented in `controller/`. It combines an
 in-memory, thread-safe domain core with a bRPC adapter for the public

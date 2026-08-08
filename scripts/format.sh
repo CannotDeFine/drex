@@ -38,7 +38,7 @@ fi
 is_first_party_source() {
     local path="$1"
     case "$path" in
-    client/* | server/* | controller/* | agent/* | common/* | adapters/* | tests/* | application/*)
+    controller/* | agent/* | common/* | adapters/* | tests/*)
         case "$path" in
         *.c | *.cc | *.cpp | *.h | *.hpp | *.cu | *.cuh)
             return 0
@@ -60,7 +60,7 @@ append_file() {
 
 cd "$DREX_ROOT"
 if ((all_files)); then
-    source_roots=(client server controller agent common adapters tests)
+    source_roots=(controller agent common adapters tests)
     existing_roots=()
     for root in "${source_roots[@]}"; do
         if [[ -d "$root" ]]; then

@@ -197,8 +197,7 @@ while IFS= read -r -d '' script; do
     bash -n "$script"
 done < <(git ls-files -co --exclude-standard -z -- \
     ':(glob).githooks/*' \
-    ':(glob)scripts/*.sh' \
-    ':(glob)application/**/*.sh')
+    ':(glob)scripts/*.sh')
 
 if command -v shellcheck >/dev/null 2>&1; then
     mapfile -d '' shell_scripts < <(git ls-files -co --exclude-standard -z -- \
@@ -225,8 +224,5 @@ if command -v clang-tidy >/dev/null 2>&1; then
 else
     warning "clang-tidy preset skipped because clang-tidy is not installed"
 fi
-
-section "CUDA: source checks"
-./scripts/check_cuda.sh
 
 success "All available DReX checks passed."

@@ -1,9 +1,10 @@
 # Security Policy
 
-DReX executes uploaded code on remote nodes. The current transport uses
-unencrypted bRPC connections and does not yet provide authentication or
-workload sandboxing. Do not expose the service to an untrusted network or run
-it with more operating-system privileges than required.
+DReX is intended to execute submitted workloads on remote nodes. The current
+repository implements the controller and resource-discovery foundation, but it
+does not yet provide authentication, transport encryption, or workload
+sandboxing. Do not expose the controller to an untrusted network or run future
+agents with more operating-system privileges than required.
 
 Security-sensitive changes must consider:
 
