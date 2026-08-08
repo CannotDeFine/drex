@@ -6,8 +6,66 @@ readonly DREX_ROOT
 DREX_JOBS="${DREX_JOBS:-$(nproc)}"
 readonly DREX_JOBS
 
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    COLOR_BOLD=$'\033[1m'
+    COLOR_CYAN=$'\033[1;36m'
+    COLOR_GREEN=$'\033[1;32m'
+    COLOR_YELLOW=$'\033[1;33m'
+    COLOR_RESET=$'\033[0m'
+else
+    COLOR_BOLD=''
+    COLOR_CYAN=''
+    COLOR_GREEN=''
+    COLOR_YELLOW=''
+    COLOR_RESET=''
+fi
+readonly COLOR_BOLD COLOR_CYAN COLOR_GREEN COLOR_YELLOW COLOR_RESET
+
 repository_only=0
 commit_message_file=""
+
+section() {
+    local title="$1"
+    local title_length=${#title}
+    local content_width=56
+    local index
+
+    if ((title_length + 2 > content_width)); then
+        content_width=$((title_length + 2))
+    fi
+    local left_padding=$(((content_width - title_length - 2) / 2))
+    local right_padding=$((content_width - title_length - 2 - left_padding))
+
+    printf '\n%s%s╭' "$COLOR_BOLD" "$COLOR_CYAN"
+    for ((index = 0; index < content_width; index++)); do
+        printf '─'
+    done
+    printf '╮%s\n' "$COLOR_RESET"
+
+    printf '%s%s│' "$COLOR_BOLD" "$COLOR_CYAN"
+    for ((index = 0; index < left_padding; index++)); do
+        printf ' '
+    done
+    printf ' %s ' "$title"
+    for ((index = 0; index < right_padding; index++)); do
+        printf ' '
+    done
+    printf '│%s\n' "$COLOR_RESET"
+
+    printf '%s%s╰' "$COLOR_BOLD" "$COLOR_CYAN"
+    for ((index = 0; index < content_width; index++)); do
+        printf '─'
+    done
+    printf '╯%s\n' "$COLOR_RESET"
+}
+
+warning() {
+    printf '%sWARNING:%s %s\n' "$COLOR_YELLOW" "$COLOR_RESET" "$*" >&2
+}
+
+success() {
+    printf '\n%s%s%s%s\n' "$COLOR_BOLD" "$COLOR_GREEN" "$*" "$COLOR_RESET"
+}
 
 usage() {
     echo "Usage: $0 [--repository-only] [--commit-message-file <path>]"
@@ -46,12 +104,12 @@ fi
 
 run_build_and_tests() {
     local preset="$1"
-    echo "==> configure: $preset"
+    section "$preset: configure"
     cmake --preset "$preset"
-    echo "==> build: $preset"
+    section "$preset: build"
     cmake --build --preset "$preset" --parallel "$DREX_JOBS"
     if [[ "$preset" != "lint" ]]; then
-        echo "==> test: $preset"
+        section "$preset: tests"
         ctest --preset "$preset"
     fi
 }
@@ -59,11 +117,11 @@ run_build_and_tests() {
 check_commit_range() {
     local base="${DREX_COMMIT_BASE:-}"
     if [[ -z "$base" ]]; then
-        echo "SKIP: commit range (set DREX_COMMIT_BASE to validate commits)"
+        warning "commit range skipped; set DREX_COMMIT_BASE to validate commits"
         return
     fi
     if [[ "$base" =~ ^0+$ ]]; then
-        echo "SKIP: commit range (event has no parent commit)"
+        warning "commit range skipped because the event has no parent commit"
         return
     fi
     if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
@@ -105,10 +163,10 @@ check_changed_artifacts() {
     fi
 }
 
-echo "==> repository whitespace"
+section "repository: whitespace"
 git diff --check
 
-echo "==> merge-conflict markers"
+section "repository: conflict markers"
 if rg -n --hidden \
     -g '!3rdparty/**' -g '!build/**' -g '!xsched/**' -g '!Heterogenous-ResourcePool/**' \
     '^(<<<<<<<|>>>>>>>)' .; then
@@ -116,25 +174,25 @@ if rg -n --hidden \
     exit 1
 fi
 
-echo "==> repository artifact policy"
+section "repository: artifact policy"
 check_changed_artifacts
 
-echo "==> RPC stack policy"
+section "repository: RPC stack policy"
 python3 ./scripts/check_rpc_stack.py
 
-echo "==> project configuration"
+section "repository: project configuration"
 cmake --list-presets >/dev/null
 if command -v ruby >/dev/null 2>&1; then
     ruby -e 'require "yaml"; YAML.safe_load(File.read(ARGV.fetch(0)), aliases: true)' .github/workflows/ci.yml
 else
-    echo "SKIP: YAML syntax check (ruby is not installed)"
+    warning "YAML syntax check skipped because ruby is not installed"
 fi
 python3 ./scripts/check_docs.py
 
-echo "==> commit policy"
+section "repository: commit policy"
 check_commit_range
 
-echo "==> shell syntax"
+section "repository: shell checks"
 while IFS= read -r -d '' script; do
     bash -n "$script"
 done < <(git ls-files -co --exclude-standard -z -- \
@@ -148,14 +206,14 @@ if command -v shellcheck >/dev/null 2>&1; then
         ':(glob)scripts/*.sh')
     shellcheck "${shell_scripts[@]}"
 else
-    echo "SKIP: shellcheck (shellcheck is not installed)"
+    warning "ShellCheck skipped because shellcheck is not installed"
 fi
 
-echo "==> first-party source formatting"
+section "repository: source formatting"
 ./scripts/format.sh --all --check
 
 if ((repository_only)); then
-    echo "All DReX repository checks passed."
+    success "All DReX repository checks passed."
     exit 0
 fi
 
@@ -165,10 +223,10 @@ run_build_and_tests sanitizer
 if command -v clang-tidy >/dev/null 2>&1; then
     run_build_and_tests lint
 else
-    echo "SKIP: clang-tidy check (clang-tidy is not installed)"
+    warning "clang-tidy preset skipped because clang-tidy is not installed"
 fi
 
-echo "==> CUDA source checks"
+section "CUDA: source checks"
 ./scripts/check_cuda.sh
 
-echo "All available DReX checks passed."
+success "All available DReX checks passed."
