@@ -11,6 +11,7 @@ target_include_directories(remote_server PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(remote_server
     PRIVATE
         project_options
+        project_warnings
         project_paths
         remote_service_proto
         spdlog::spdlog_header_only
@@ -19,3 +20,4 @@ target_link_libraries(remote_server
         ${ABSL_LIBRARIES}
         util
 )
+drex_enable_static_analysis(remote_server)

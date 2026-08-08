@@ -1,10 +1,21 @@
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.22)
 
-project(DReX C CXX)
+project(DReX VERSION 0.2.0 LANGUAGES C CXX)
+
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+include(ProjectOptions)
+drex_initialize_project_options()
+
 include(cmake/Dependencies.cmake)
 
 add_library(project_options INTERFACE)
 target_compile_features(project_options INTERFACE cxx_std_17)
+drex_apply_sanitizers(project_options)
+add_library(drex::project_options ALIAS project_options)
+
+add_library(project_warnings INTERFACE)
+drex_apply_warnings(project_warnings)
+add_library(drex::project_warnings ALIAS project_warnings)
 
 add_library(project_paths INTERFACE)
 target_include_directories(project_paths SYSTEM INTERFACE
