@@ -6,8 +6,8 @@
 #include <random>
 
 #define VECTOR_SIZE (1 << 25) // 32MB
-#define N 100 // Number of vector additions per task
-#define M 10000  // Number of tasks
+#define N 100                 // Number of vector additions per task
+#define M 10000               // Number of tasks
 
 // Global memory pointers
 float *h_A, *h_B, *h_C;
@@ -15,7 +15,7 @@ float *d_A, *d_B, *d_C;
 
 cudaStream_t stream;
 
-__global__ void vectorAdd(const float* A, const float* B, float* C, int numElements) {
+__global__ void vectorAdd(const float *A, const float *B, float *C, int numElements) {
     int i = blockDim.x * blockIdx.x + threadIdx.x;
     if (i < numElements) {
         C[i] = A[i] + B[i];
@@ -24,11 +24,11 @@ __global__ void vectorAdd(const float* A, const float* B, float* C, int numEleme
 
 void prepareTask() {
     size_t size = VECTOR_SIZE * sizeof(float);
-    
+
     // Allocate host memory
-    h_A = (float*)malloc(size);
-    h_B = (float*)malloc(size);
-    h_C = (float*)malloc(size);
+    h_A = (float *)malloc(size);
+    h_B = (float *)malloc(size);
+    h_C = (float *)malloc(size);
 
     // Initialize host vectors
     for (int i = 0; i < VECTOR_SIZE; ++i) {
@@ -48,11 +48,11 @@ void prepareTask() {
     cudaStreamCreate(&stream);
 }
 
-void runTask(int taskId) {
+void runTask() {
     // Launch kernel N times
     int threadsPerBlock = 256;
     int blocksPerGrid = (VECTOR_SIZE + threadsPerBlock - 1) / threadsPerBlock;
-    
+
     for (int i = 0; i < N; ++i) {
         vectorAdd<<<blocksPerGrid, threadsPerBlock, 0, stream>>>(d_A, d_B, d_C, VECTOR_SIZE);
     }
@@ -80,11 +80,11 @@ int main() {
     // Run tasks
     for (int i = 0; i < M; ++i) {
         auto start = std::chrono::high_resolution_clock::now();
-        runTask(i);
+        runTask();
         auto end = std::chrono::high_resolution_clock::now();
         auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start);
         printf("Task %d completed in %ld ms\n", i, duration.count());
-        
+
         // Sleep for random interval between tasks
         if (i < M - 1) {
             int sleepTime = dis(gen);
