@@ -44,7 +44,18 @@ while [[ ! -f "${SYNC_DIR}/start" ]]; do
     sleep 0.01
 done
 
-export XSCHED_BUILD_DIR="${XSCHED_BUILD_DIR:-/home/cdf/xsched/build}"
+detect_xsched_build_dir() {
+    if [[ -n "${XSCHED_BUILD_DIR:-}" ]]; then
+        printf '%s' "${XSCHED_BUILD_DIR}"
+        return
+    fi
+
+    local drex_root
+    drex_root=$(cd "${TESTCASE_ROOT}/../.." && pwd -P)
+    printf '%s' "${drex_root}/xsched/build"
+}
+
+export XSCHED_BUILD_DIR="$(detect_xsched_build_dir)"
 export LD_LIBRARY_PATH="${XSCHED_BUILD_DIR}/platforms/doca28:${XSCHED_BUILD_DIR}/preempt:${LD_LIBRARY_PATH:-}"
 export LD_PRELOAD="${XSCHED_BUILD_DIR}/platforms/doca28/libshimdoca28.so${LD_PRELOAD:+:$LD_PRELOAD}"
 

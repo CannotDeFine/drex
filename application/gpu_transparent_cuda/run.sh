@@ -8,7 +8,19 @@ window_sec=${3:-5}
 TESTCASE_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 BUILD_DIR="${TESTCASE_ROOT}/build"
 RESULT_DIR="${TESTCASE_ROOT}/results"
-XSCHED_ROOT=${XSCHED_ROOT:-/home/cdf/xsched}
+
+detect_xsched_root() {
+    if [[ -n "${XSCHED_ROOT:-}" ]]; then
+        printf '%s' "${XSCHED_ROOT}"
+        return
+    fi
+
+    local drex_root
+    drex_root=$(cd "${TESTCASE_ROOT}/../.." && pwd -P)
+    printf '%s' "${drex_root}/xsched"
+}
+
+XSCHED_ROOT=$(detect_xsched_root)
 XSCHED_LIB_DIR=${XSCHED_LIB_DIR:-${XSCHED_ROOT}/output/lib}
 XSCHED_CUDA_LIB=${XSCHED_CUDA_LIB:-/usr/lib/x86_64-linux-gnu/libcuda.so.1}
 
