@@ -1,0 +1,72 @@
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace drex::resource {
+
+enum class ComputeKind {
+    kCpu,
+    kGpu,
+    kNpu,
+    kFpga,
+    kDpu,
+    kAsic,
+    kCustom,
+};
+
+enum class ComputeTier {
+    kLow,
+    kMedium,
+    kHigh,
+};
+
+enum class NetworkKind {
+    kEthernet,
+    kInfiniBand,
+    kRoce,
+    kPcie,
+    kCxl,
+    kCustom,
+};
+
+struct ComputeCapacity {
+    std::uint64_t memory_bytes{0};
+    std::uint32_t compute_units{0};
+    std::uint32_t utilization_percent{100};
+};
+
+struct ComputeResourceDescriptor {
+    std::string resource_id;
+    ComputeKind kind{ComputeKind::kCustom};
+    std::string custom_kind;
+    std::string vendor;
+    std::string model;
+    std::string profile;
+    ComputeTier tier{ComputeTier::kMedium};
+    std::map<std::string, std::string> labels;
+    ComputeCapacity capacity;
+};
+
+struct NetworkChannelDescriptor {
+    std::string channel_id;
+    NetworkKind kind{NetworkKind::kEthernet};
+    std::string custom_kind;
+    std::string fabric_id;
+    std::uint64_t bandwidth_mbps{0};
+    std::uint32_t latency_us{0};
+    std::map<std::string, std::string> labels;
+};
+
+struct NodeDescriptor {
+    std::string node_id;
+    std::string endpoint;
+    std::uint32_t cpu_core_count{0};
+    std::uint64_t memory_bytes{0};
+    std::vector<ComputeResourceDescriptor> compute_resources;
+    std::vector<NetworkChannelDescriptor> network_channels;
+};
+
+} // namespace drex::resource
