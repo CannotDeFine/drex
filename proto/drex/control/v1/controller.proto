@@ -18,6 +18,19 @@ service ControllerService {
     rpc ReportTaskState(ReportTaskStateRequest) returns (ReportTaskStateResponse);
 }
 
+// ErrorCode values are carried by brpc::Controller::ErrorCode(). Keep these
+// values stable so clients can distinguish transport failures from DReX
+// control-plane failures without parsing error text.
+enum ErrorCode {
+    ERROR_CODE_UNSPECIFIED = 0;
+    ERROR_CODE_INVALID_ARGUMENT = 10001;
+    ERROR_CODE_ALREADY_EXISTS = 10002;
+    ERROR_CODE_NOT_FOUND = 10003;
+    ERROR_CODE_FAILED_PRECONDITION = 10004;
+    ERROR_CODE_RESOURCE_EXHAUSTED = 10005;
+    ERROR_CODE_INTERNAL = 10999;
+}
+
 enum NodeHealth {
     NODE_HEALTH_UNSPECIFIED = 0;
     NODE_HEALTH_HEALTHY = 1;
@@ -185,6 +198,7 @@ message TaskRecord {
     TaskSpec spec = 1;
     TaskState state = 2;
     Allocation allocation = 3;
+    string status_message = 4;
 }
 
 message RegisterNodeRequest {

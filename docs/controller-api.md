@@ -2,16 +2,42 @@
 
 ## Scope
 
-The first DReX controller slice defines two independent layers:
+The first DReX controller runtime defines three layers:
 
 - `drex.control.v1.ControllerService` is the versioned protobuf contract;
 - `drex::controller::ResourceController` is the transport-independent,
-  in-memory domain core.
+  in-memory domain core;
+- `drex::controller::ControllerServiceImpl` is the bRPC adapter used by the
+  `drex-controller` process.
 
 The domain core is usable in deterministic unit tests without a network,
-accelerator, privileged cgroup operation, or wall clock. A bRPC service and
-durable state backend will be added around it rather than mixed into its
-resource-accounting rules.
+accelerator, privileged cgroup operation, or wall clock. The bRPC layer injects
+time, translates protobuf values, and reports public errors without mixing
+transport behavior into the resource-accounting rules. Durable state remains a
+later backend.
+
+## Runtime behavior
+
+Start the controller with:
+
+```sh
+./build/standard/controller/drex-controller \
+  --listen_address=0.0.0.0:8070 \
+  --heartbeat_timeout_ms=15000 \
+  --maintenance_interval_ms=1000
+```
+
+The maintenance interval controls how often the process marks silent nodes
+stale and expires leases. Correctness does not depend only on this interval:
+lease renewals and agent state reports also reject an allocation at or after
+its deadline.
+
+`SubmitTask` uses `task_id` as its idempotency key. Retrying the same task
+returns its existing allocation or terminal record. Reusing the ID with a
+different resource specification fails with `ERROR_CODE_ALREADY_EXISTS`. When
+no node currently satisfies a task, the task remains pending and the call
+returns `ERROR_CODE_RESOURCE_EXHAUSTED`; an identical retry may allocate it
+after capacity becomes available.
 
 ## Compute resource semantics
 
@@ -115,12 +141,17 @@ Within v1:
 
 Generated protobuf sources remain in the build directory and are not committed.
 
+Application failures use stable values from `drex.control.v1.ErrorCode` in
+`brpc::Controller::ErrorCode()`. Clients must treat other values as bRPC or
+operating-system transport failures and must not parse error text for control
+flow.
+
 ## Current limitations
 
-This slice is intentionally not a production controller process yet. State is
-lost on restart, node inventory cannot be changed in place, allocation IDs are
-local to one controller lifetime, and placement has no topology-path or
-fairness policy. Network reservations are controller accounting and are not
-yet enforced by traffic control or a fabric API. Authentication, high
-availability, persistence, agent reconciliation, hardware providers, and the
-optional XSched adapter are later milestones.
+The controller process is not production-ready yet. State is lost on restart,
+node inventory cannot be changed in place, allocation IDs are local to one
+controller lifetime, and placement has no topology-path or fairness policy.
+Network reservations are controller accounting and are not yet enforced by
+traffic control or a fabric API. Authentication, high availability,
+persistence, agent reconciliation, execution dispatch, and the optional XSched
+adapter are later milestones.

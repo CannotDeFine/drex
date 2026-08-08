@@ -116,10 +116,12 @@ are not committed.
 
 ## Current migration state
 
-The first controller core is implemented in `controller/`. It provides an
-in-memory, thread-safe model for node health, task state, allocation leases,
-and CPU, memory, compute-resource, and network-bandwidth accounting. The public
-control-plane contract is `drex.control.v1` under `proto/drex/control/v1/`.
+The first controller runtime is implemented in `controller/`. It combines an
+in-memory, thread-safe domain core with a bRPC adapter for the public
+`drex.control.v1.ControllerService` contract. The `drex-controller` process
+serves node registration and heartbeats, task submission and lookup, lease
+renewal, cancellation, and agent task-state reports. A maintenance loop marks
+silent nodes stale and expires allocation leases.
 
 The first agent inventory layer is implemented in `agent/`. A provider
 interface and atomic collector merge node-local capacity without depending on
@@ -128,8 +130,8 @@ shared resource model in `common/`; other accelerator providers remain future
 hardware-specific work. See [Resource Providers](resource-providers.md) for
 the discovery and validation boundaries.
 
-This core is intentionally independent of bRPC and wall-clock time. A later
-service layer will translate protobuf messages and stable transport errors to
-the domain API, inject monotonic time, and run heartbeat and lease-expiry
-sweeps. See [Controller API](controller-api.md) for the current semantics and
+The domain core remains independent of bRPC and wall-clock time. The service
+layer validates protobuf enums, maps failures to stable DReX bRPC error codes,
+and converts monotonic deadlines to Unix milliseconds only at the protocol
+boundary. See [Controller API](controller-api.md) for the current semantics and
 compatibility rules.

@@ -47,7 +47,9 @@ configure_build_install \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_CXX_STANDARD=17 \
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+    -DBUILD_SHARED_LIBS=ON \
     -DABSL_PROPAGATE_CXX_STD=ON \
+    '-DCMAKE_INSTALL_RPATH=$ORIGIN' \
     -DCMAKE_INSTALL_PREFIX="$PREFIX"
 
 configure_build_install \

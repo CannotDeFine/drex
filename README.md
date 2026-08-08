@@ -1,8 +1,8 @@
 # DReX
 
-DReX 是一个基于 bRPC 的远程任务执行与异构资源调度验证系统。系统支持将本地工作目录上传到远端节点，在远端工作区内执行指定命令，并将服务端终端输出实时返回到客户端。同时，系统保留了面向资源池控制器的集成客户端，用于资源申请、任务执行、资源释放和运行中利用率调整。
+DReX 是一个基于 bRPC 的远程任务执行与异构资源调度系统。目前已经具备独立的版本化 Controller 控制面、异构资源模型、CPU/GPU 资源发现，以及正在迁移的节点远程执行链路。
 
-当前远程执行链路已经完全迁移到 bRPC。客户端通过 bRPC 启动任务后轮询 `fetch_task_logs` 获取增量日志，实现实时输出；任务结束后再查询最终状态，保持原有的成功/失败判断方式。
+`drex.control.v1.ControllerService` 是新控制面的公共接口。旧的资源申请与远程执行客户端暂时保留用于迁移验证，但新功能应当接入 Controller、Agent、Client 三层架构，不再扩展旧的客户端编排链路。
 
 ## 目录结构
 
@@ -48,10 +48,11 @@ ctest --preset standard
 
 构建产物默认位于：
 
-- `build/server/remote_server`
-- `build/client/remote_client`
-- `build/client/integrated_client`
-- `build/client/resource_client`
+- `build/standard/controller/drex-controller`
+- `build/standard/server/remote_server`
+- `build/standard/client/remote_client`
+- `build/standard/client/integrated_client`
+- `build/standard/client/resource_client`
 
 如需使用自定义三方依赖安装前缀，可在配置 preset 时设置
 `RPC_THIRD_PARTY_PREFIX`：
@@ -62,6 +63,19 @@ cmake --preset standard -DRPC_THIRD_PARTY_PREFIX=/path/to/install
 
 提交前统一运行 `./scripts/check.sh`。完整开发流程见
 `docs/development.md`。
+
+## Controller 控制面
+
+启动版本化的 DReX Controller：
+
+```bash
+./build/standard/controller/drex-controller \
+  --listen_address=0.0.0.0:8070 \
+  --heartbeat_timeout_ms=15000 \
+  --maintenance_interval_ms=1000
+```
+
+Controller 通过 bRPC 提供节点注册、心跳、任务提交与查询、取消、租约续期和任务状态上报。节点失联检查和租约过期由维护线程周期执行。当前状态仍保存在内存中，进程重启恢复与 Agent 执行分发属于后续工作。
 
 ## 服务端配置
 
@@ -80,7 +94,7 @@ xsched_xcli =
 启动服务端：
 
 ```bash
-./build/server/remote_server --config=config/server.conf.example
+./build/standard/server/remote_server --config=config/server.conf.example
 ```
 
 服务端日志写入工作区下的 `server.log`。
@@ -90,7 +104,7 @@ xsched_xcli =
 上传本地目录并在服务端执行命令：
 
 ```bash
-./build/client/remote_client \
+./build/standard/client/remote_client \
   --target=127.0.0.1:8063 \
   --src_dir=application/gpu_transparent_cuda \
   --workspace_subdir=gpu_transparent_cuda_task \
@@ -117,7 +131,7 @@ xsched_xcli =
 运行中调整任务利用率：
 
 ```bash
-./build/client/remote_client \
+./build/standard/client/remote_client \
   --target=127.0.0.1:8063 \
   --workspace_subdir=gpu_transparent_cuda_task \
   --update_utilization \
@@ -126,14 +140,14 @@ xsched_xcli =
 
 客户端收到 `SIGINT` 或 `SIGTERM` 时会调用服务端 `cancel_task`；服务端会清理未启动的任务会话，或尝试终止运行中任务对应的进程组。
 
-## 资源池集成客户端
+## 旧资源池集成客户端
 
-`integrated_client` 用于和资源池控制器协同工作：先申请资源，再将任务提交到控制器分配的节点执行，最后释放资源。
+`integrated_client` 是迁移期间保留的旧链路：先申请资源，再由客户端直接连接分配节点执行，最后释放资源。它不属于目标架构，不应继续增加新能力。
 
 集成客户端统一使用 flag 形式：
 
 ```bash
-./build/client/integrated_client \
+./build/standard/client/integrated_client \
   --controller=127.0.0.1:9000 \
   --src_dir=application/gpu_transparent_cuda \
   --workspace_subdir=gpu_task_001 \
@@ -146,7 +160,7 @@ xsched_xcli =
 运行中更新利用率：
 
 ```bash
-./build/client/integrated_client \
+./build/standard/client/integrated_client \
   --controller=127.0.0.1:9000 \
   --update_utilization \
   --task_id=<task_id> \
@@ -155,6 +169,10 @@ xsched_xcli =
 ```
 
 ## bRPC 接口
+
+新控制面定义在 `proto/drex/control/v1/controller.proto`，由
+`drex-controller` 提供服务。应用错误通过稳定的
+`drex.control.v1.ErrorCode` 返回。
 
 远程执行服务定义在 `proto/remote_service.proto`，核心 RPC 包括：
 
@@ -166,7 +184,7 @@ xsched_xcli =
 - `update_utilization`：更新运行中任务的 xsched 利用率。
 - `cancel_task`：取消运行中任务，或清理未启动的任务会话。
 
-资源控制接口定义在 `proto/resource_control.proto`，由资源池控制器和相关客户端使用。
+旧资源控制接口定义在 `proto/resource_control.proto`，仅供迁移期客户端使用，后续由版本化的 DReX Controller 和 Agent 接口取代。
 
 ## 注意事项
 

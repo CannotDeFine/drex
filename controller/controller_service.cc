@@ -1,0 +1,784 @@
+#include "controller/controller_service.h"
+
+#include <brpc/closure_guard.h>
+#include <brpc/controller.h>
+
+#include <charconv>
+#include <chrono>
+#include <limits>
+#include <string>
+#include <string_view>
+#include <utility>
+
+namespace drex::controller {
+namespace {
+
+namespace api = ::drex::control::v1;
+
+Status InvalidArgument(std::string message) {
+    return Status::Error(StatusCode::kInvalidArgument, std::move(message));
+}
+
+int ToRpcErrorCode(StatusCode code) {
+    switch (code) {
+    case StatusCode::kOk:
+        return api::ERROR_CODE_UNSPECIFIED;
+    case StatusCode::kInvalidArgument:
+        return api::ERROR_CODE_INVALID_ARGUMENT;
+    case StatusCode::kAlreadyExists:
+        return api::ERROR_CODE_ALREADY_EXISTS;
+    case StatusCode::kNotFound:
+        return api::ERROR_CODE_NOT_FOUND;
+    case StatusCode::kFailedPrecondition:
+        return api::ERROR_CODE_FAILED_PRECONDITION;
+    case StatusCode::kResourceExhausted:
+        return api::ERROR_CODE_RESOURCE_EXHAUSTED;
+    }
+    return api::ERROR_CODE_INTERNAL;
+}
+
+void FailRpc(google::protobuf::RpcController *rpc_controller, int error_code, const std::string &message) {
+    if (rpc_controller == nullptr) {
+        return;
+    }
+    if (auto *brpc_controller = dynamic_cast<brpc::Controller *>(rpc_controller); brpc_controller != nullptr) {
+        brpc_controller->SetFailed(error_code, "%s", message.c_str());
+        return;
+    }
+    rpc_controller->SetFailed(message);
+}
+
+void FailRpc(google::protobuf::RpcController *rpc_controller, const Status &status) {
+    FailRpc(rpc_controller, ToRpcErrorCode(status.code()), status.message());
+}
+
+void FailInternal(google::protobuf::RpcController *rpc_controller, const std::string &message) {
+    FailRpc(rpc_controller, api::ERROR_CODE_INTERNAL, message);
+}
+
+Status ParseComputeKind(api::ComputeKind input, ComputeKind *output) {
+    switch (input) {
+    case api::COMPUTE_KIND_CPU:
+        *output = ComputeKind::kCpu;
+        return Status::Ok();
+    case api::COMPUTE_KIND_GPU:
+        *output = ComputeKind::kGpu;
+        return Status::Ok();
+    case api::COMPUTE_KIND_NPU:
+        *output = ComputeKind::kNpu;
+        return Status::Ok();
+    case api::COMPUTE_KIND_FPGA:
+        *output = ComputeKind::kFpga;
+        return Status::Ok();
+    case api::COMPUTE_KIND_DPU:
+        *output = ComputeKind::kDpu;
+        return Status::Ok();
+    case api::COMPUTE_KIND_ASIC:
+        *output = ComputeKind::kAsic;
+        return Status::Ok();
+    case api::COMPUTE_KIND_CUSTOM:
+        *output = ComputeKind::kCustom;
+        return Status::Ok();
+    case api::COMPUTE_KIND_UNSPECIFIED:
+        break;
+    default:
+        break;
+    }
+    return InvalidArgument("compute kind must be specified");
+}
+
+Status ParseComputeTier(api::ComputeTier input, ComputeTier *output) {
+    switch (input) {
+    case api::COMPUTE_TIER_LOW:
+        *output = ComputeTier::kLow;
+        return Status::Ok();
+    case api::COMPUTE_TIER_MEDIUM:
+        *output = ComputeTier::kMedium;
+        return Status::Ok();
+    case api::COMPUTE_TIER_HIGH:
+        *output = ComputeTier::kHigh;
+        return Status::Ok();
+    case api::COMPUTE_TIER_UNSPECIFIED:
+        break;
+    default:
+        break;
+    }
+    return InvalidArgument("compute tier must be specified");
+}
+
+Status ParseNetworkKind(api::NetworkKind input, NetworkKind *output) {
+    switch (input) {
+    case api::NETWORK_KIND_ETHERNET:
+        *output = NetworkKind::kEthernet;
+        return Status::Ok();
+    case api::NETWORK_KIND_INFINIBAND:
+        *output = NetworkKind::kInfiniBand;
+        return Status::Ok();
+    case api::NETWORK_KIND_ROCE:
+        *output = NetworkKind::kRoce;
+        return Status::Ok();
+    case api::NETWORK_KIND_PCIE:
+        *output = NetworkKind::kPcie;
+        return Status::Ok();
+    case api::NETWORK_KIND_CXL:
+        *output = NetworkKind::kCxl;
+        return Status::Ok();
+    case api::NETWORK_KIND_CUSTOM:
+        *output = NetworkKind::kCustom;
+        return Status::Ok();
+    case api::NETWORK_KIND_UNSPECIFIED:
+        break;
+    default:
+        break;
+    }
+    return InvalidArgument("network kind must be specified");
+}
+
+Status ParseTaskState(api::TaskState input, TaskState *output) {
+    switch (input) {
+    case api::TASK_STATE_PENDING:
+        *output = TaskState::kPending;
+        return Status::Ok();
+    case api::TASK_STATE_ALLOCATED:
+        *output = TaskState::kAllocated;
+        return Status::Ok();
+    case api::TASK_STATE_RUNNING:
+        *output = TaskState::kRunning;
+        return Status::Ok();
+    case api::TASK_STATE_SUCCEEDED:
+        *output = TaskState::kSucceeded;
+        return Status::Ok();
+    case api::TASK_STATE_FAILED:
+        *output = TaskState::kFailed;
+        return Status::Ok();
+    case api::TASK_STATE_CANCELED:
+        *output = TaskState::kCanceled;
+        return Status::Ok();
+    case api::TASK_STATE_EXPIRED:
+        *output = TaskState::kExpired;
+        return Status::Ok();
+    case api::TASK_STATE_UNSPECIFIED:
+        break;
+    default:
+        break;
+    }
+    return InvalidArgument("task state must be specified");
+}
+
+api::ComputeKind ToProto(ComputeKind input) {
+    switch (input) {
+    case ComputeKind::kCpu:
+        return api::COMPUTE_KIND_CPU;
+    case ComputeKind::kGpu:
+        return api::COMPUTE_KIND_GPU;
+    case ComputeKind::kNpu:
+        return api::COMPUTE_KIND_NPU;
+    case ComputeKind::kFpga:
+        return api::COMPUTE_KIND_FPGA;
+    case ComputeKind::kDpu:
+        return api::COMPUTE_KIND_DPU;
+    case ComputeKind::kAsic:
+        return api::COMPUTE_KIND_ASIC;
+    case ComputeKind::kCustom:
+        return api::COMPUTE_KIND_CUSTOM;
+    }
+    return api::COMPUTE_KIND_UNSPECIFIED;
+}
+
+api::ComputeTier ToProto(ComputeTier input) {
+    switch (input) {
+    case ComputeTier::kLow:
+        return api::COMPUTE_TIER_LOW;
+    case ComputeTier::kMedium:
+        return api::COMPUTE_TIER_MEDIUM;
+    case ComputeTier::kHigh:
+        return api::COMPUTE_TIER_HIGH;
+    }
+    return api::COMPUTE_TIER_UNSPECIFIED;
+}
+
+api::NetworkKind ToProto(NetworkKind input) {
+    switch (input) {
+    case NetworkKind::kEthernet:
+        return api::NETWORK_KIND_ETHERNET;
+    case NetworkKind::kInfiniBand:
+        return api::NETWORK_KIND_INFINIBAND;
+    case NetworkKind::kRoce:
+        return api::NETWORK_KIND_ROCE;
+    case NetworkKind::kPcie:
+        return api::NETWORK_KIND_PCIE;
+    case NetworkKind::kCxl:
+        return api::NETWORK_KIND_CXL;
+    case NetworkKind::kCustom:
+        return api::NETWORK_KIND_CUSTOM;
+    }
+    return api::NETWORK_KIND_UNSPECIFIED;
+}
+
+api::NodeHealth ToProto(NodeHealth input) {
+    switch (input) {
+    case NodeHealth::kHealthy:
+        return api::NODE_HEALTH_HEALTHY;
+    case NodeHealth::kStale:
+        return api::NODE_HEALTH_STALE;
+    }
+    return api::NODE_HEALTH_UNSPECIFIED;
+}
+
+api::TaskState ToProto(TaskState input) {
+    switch (input) {
+    case TaskState::kPending:
+        return api::TASK_STATE_PENDING;
+    case TaskState::kAllocated:
+        return api::TASK_STATE_ALLOCATED;
+    case TaskState::kRunning:
+        return api::TASK_STATE_RUNNING;
+    case TaskState::kSucceeded:
+        return api::TASK_STATE_SUCCEEDED;
+    case TaskState::kFailed:
+        return api::TASK_STATE_FAILED;
+    case TaskState::kCanceled:
+        return api::TASK_STATE_CANCELED;
+    case TaskState::kExpired:
+        return api::TASK_STATE_EXPIRED;
+    }
+    return api::TASK_STATE_UNSPECIFIED;
+}
+
+Status EndpointFromProto(const api::AgentEndpoint &input, std::string *output) {
+    if (input.host().empty() || input.port() == 0 || input.port() > 65'535) {
+        return InvalidArgument("agent endpoint host and a valid TCP port are required");
+    }
+    if (input.host().find(':') != std::string::npos) {
+        *output = "[" + input.host() + "]:" + std::to_string(input.port());
+    } else {
+        *output = input.host() + ":" + std::to_string(input.port());
+    }
+    return Status::Ok();
+}
+
+bool EndpointToProto(const std::string &input, api::AgentEndpoint *output) {
+    std::string_view endpoint(input);
+    std::string_view host;
+    std::string_view port_text;
+    if (!endpoint.empty() && endpoint.front() == '[') {
+        const std::size_t close = endpoint.find(']');
+        if (close == std::string_view::npos || close + 1 >= endpoint.size() || endpoint[close + 1] != ':') {
+            return false;
+        }
+        host = endpoint.substr(1, close - 1);
+        port_text = endpoint.substr(close + 2);
+    } else {
+        const std::size_t separator = endpoint.rfind(':');
+        if (separator == std::string_view::npos) {
+            return false;
+        }
+        host = endpoint.substr(0, separator);
+        port_text = endpoint.substr(separator + 1);
+    }
+    std::uint32_t port = 0;
+    const auto parsed = std::from_chars(port_text.data(), port_text.data() + port_text.size(), port);
+    if (host.empty() || parsed.ec != std::errc{} || parsed.ptr != port_text.data() + port_text.size() || port == 0 || port > 65'535) {
+        return false;
+    }
+    output->set_host(host.data(), host.size());
+    output->set_port(port);
+    return true;
+}
+
+Status NodeFromProto(const api::NodeDescriptor &input, NodeDescriptor *output) {
+    output->node_id = input.node_id();
+    Status status = EndpointFromProto(input.endpoint(), &output->endpoint);
+    if (!status.ok()) {
+        return status;
+    }
+    output->cpu_core_count = input.cpu_core_count();
+    output->memory_bytes = input.memory_bytes();
+    for (const auto &input_resource : input.compute_resources()) {
+        ComputeResourceDescriptor resource;
+        resource.resource_id = input_resource.resource_id();
+        status = ParseComputeKind(input_resource.kind(), &resource.kind);
+        if (!status.ok()) {
+            return status;
+        }
+        resource.custom_kind = input_resource.custom_kind();
+        resource.vendor = input_resource.vendor();
+        resource.model = input_resource.model();
+        resource.profile = input_resource.profile();
+        status = ParseComputeTier(input_resource.tier(), &resource.tier);
+        if (!status.ok()) {
+            return status;
+        }
+        resource.labels.insert(input_resource.labels().begin(), input_resource.labels().end());
+        resource.capacity.memory_bytes = input_resource.capacity().memory_bytes();
+        resource.capacity.compute_units = input_resource.capacity().compute_units();
+        resource.capacity.utilization_percent = input_resource.capacity().utilization_percent();
+        output->compute_resources.push_back(std::move(resource));
+    }
+    for (const auto &input_channel : input.network_channels()) {
+        NetworkChannelDescriptor channel;
+        channel.channel_id = input_channel.channel_id();
+        status = ParseNetworkKind(input_channel.kind(), &channel.kind);
+        if (!status.ok()) {
+            return status;
+        }
+        channel.custom_kind = input_channel.custom_kind();
+        channel.fabric_id = input_channel.fabric_id();
+        channel.bandwidth_mbps = input_channel.bandwidth_mbps();
+        channel.latency_us = input_channel.latency_us();
+        channel.labels.insert(input_channel.labels().begin(), input_channel.labels().end());
+        output->network_channels.push_back(std::move(channel));
+    }
+    return Status::Ok();
+}
+
+Status TaskFromProto(const api::TaskSpec &input, TaskSpec *output) {
+    output->task_id = input.task_id();
+    output->cpu_core_count = input.resources().cpu_core_count();
+    output->memory_bytes = input.resources().memory_bytes();
+    for (const auto &input_resource : input.resources().compute_resources()) {
+        ComputeRequirement resource;
+        Status status = ParseComputeKind(input_resource.kind(), &resource.kind);
+        if (!status.ok()) {
+            return status;
+        }
+        resource.custom_kind = input_resource.custom_kind();
+        resource.count = input_resource.count();
+        if (input_resource.minimum_tier() != api::COMPUTE_TIER_UNSPECIFIED) {
+            ComputeTier tier;
+            status = ParseComputeTier(input_resource.minimum_tier(), &tier);
+            if (!status.ok()) {
+                return status;
+            }
+            resource.minimum_tier = tier;
+        }
+        resource.profile = input_resource.profile();
+        resource.required_labels.insert(input_resource.required_labels().begin(), input_resource.required_labels().end());
+        resource.memory_bytes = input_resource.memory_bytes();
+        resource.compute_units = input_resource.compute_units();
+        resource.utilization_percent = input_resource.utilization_percent();
+        output->compute_resources.push_back(std::move(resource));
+    }
+    if (input.resources().has_network()) {
+        NetworkRequirement network;
+        if (input.resources().network().kind() != api::NETWORK_KIND_UNSPECIFIED) {
+            NetworkKind kind;
+            Status status = ParseNetworkKind(input.resources().network().kind(), &kind);
+            if (!status.ok()) {
+                return status;
+            }
+            network.kind = kind;
+        }
+        network.custom_kind = input.resources().network().custom_kind();
+        network.fabric_id = input.resources().network().fabric_id();
+        network.required_labels.insert(input.resources().network().required_labels().begin(),
+                                       input.resources().network().required_labels().end());
+        network.bandwidth_mbps = input.resources().network().bandwidth_mbps();
+        network.max_latency_us = input.resources().network().max_latency_us();
+        output->network = std::move(network);
+    }
+    return Status::Ok();
+}
+
+Status LeaseDuration(std::uint64_t input, std::chrono::milliseconds *output) {
+    if (input == 0 || input > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return InvalidArgument("lease duration must be a positive signed 64-bit millisecond value");
+    }
+    *output = std::chrono::milliseconds(static_cast<std::int64_t>(input));
+    return Status::Ok();
+}
+
+bool ComputeRequirementEqual(const ComputeRequirement &left, const ComputeRequirement &right) {
+    return left.kind == right.kind && left.custom_kind == right.custom_kind && left.count == right.count &&
+           left.minimum_tier == right.minimum_tier && left.profile == right.profile &&
+           left.required_labels == right.required_labels && left.memory_bytes == right.memory_bytes &&
+           left.compute_units == right.compute_units && left.utilization_percent == right.utilization_percent;
+}
+
+bool NetworkRequirementEqual(const NetworkRequirement &left, const NetworkRequirement &right) {
+    return left.kind == right.kind && left.custom_kind == right.custom_kind && left.fabric_id == right.fabric_id &&
+           left.required_labels == right.required_labels && left.bandwidth_mbps == right.bandwidth_mbps &&
+           left.max_latency_us == right.max_latency_us;
+}
+
+bool TaskSpecEqual(const TaskSpec &left, const TaskSpec &right) {
+    if (left.task_id != right.task_id || left.cpu_core_count != right.cpu_core_count || left.memory_bytes != right.memory_bytes ||
+        left.compute_resources.size() != right.compute_resources.size() || left.network.has_value() != right.network.has_value()) {
+        return false;
+    }
+    for (std::size_t index = 0; index < left.compute_resources.size(); ++index) {
+        if (!ComputeRequirementEqual(left.compute_resources[index], right.compute_resources[index])) {
+            return false;
+        }
+    }
+    return !left.network.has_value() || NetworkRequirementEqual(*left.network, *right.network);
+}
+
+std::int64_t SaturatingAdd(std::int64_t left, std::int64_t right) {
+    if (right > 0 && left > std::numeric_limits<std::int64_t>::max() - right) {
+        return std::numeric_limits<std::int64_t>::max();
+    }
+    if (right < 0 && left < std::numeric_limits<std::int64_t>::min() - right) {
+        return std::numeric_limits<std::int64_t>::min();
+    }
+    return left + right;
+}
+
+std::int64_t ToUnixMillis(TimePoint input, TimePoint monotonic_now, std::int64_t unix_now_ms) {
+    const auto delta = std::chrono::duration_cast<std::chrono::milliseconds>(input - monotonic_now).count();
+    return SaturatingAdd(unix_now_ms, delta);
+}
+
+void ComputeDescriptorToProto(const ComputeResourceDescriptor &input, api::ComputeResourceDescriptor *output) {
+    output->set_resource_id(input.resource_id);
+    output->set_kind(ToProto(input.kind));
+    output->set_custom_kind(input.custom_kind);
+    output->set_vendor(input.vendor);
+    output->set_model(input.model);
+    output->set_profile(input.profile);
+    output->set_tier(ToProto(input.tier));
+    output->mutable_labels()->insert(input.labels.begin(), input.labels.end());
+    output->mutable_capacity()->set_memory_bytes(input.capacity.memory_bytes);
+    output->mutable_capacity()->set_compute_units(input.capacity.compute_units);
+    output->mutable_capacity()->set_utilization_percent(input.capacity.utilization_percent);
+}
+
+void NetworkDescriptorToProto(const NetworkChannelDescriptor &input, api::NetworkChannelDescriptor *output) {
+    output->set_channel_id(input.channel_id);
+    output->set_kind(ToProto(input.kind));
+    output->set_custom_kind(input.custom_kind);
+    output->set_fabric_id(input.fabric_id);
+    output->set_bandwidth_mbps(input.bandwidth_mbps);
+    output->set_latency_us(input.latency_us);
+    output->mutable_labels()->insert(input.labels.begin(), input.labels.end());
+}
+
+bool NodeToProto(const NodeSnapshot &input, TimePoint monotonic_now, std::int64_t unix_now_ms, api::NodeRecord *output) {
+    auto *node = output->mutable_node();
+    node->set_node_id(input.descriptor.node_id);
+    if (!EndpointToProto(input.descriptor.endpoint, node->mutable_endpoint())) {
+        return false;
+    }
+    node->set_cpu_core_count(input.descriptor.cpu_core_count);
+    node->set_memory_bytes(input.descriptor.memory_bytes);
+    for (const auto &resource : input.descriptor.compute_resources) {
+        ComputeDescriptorToProto(resource, node->add_compute_resources());
+    }
+    for (const auto &channel : input.descriptor.network_channels) {
+        NetworkDescriptorToProto(channel, node->add_network_channels());
+    }
+    output->set_health(ToProto(input.health));
+    output->set_heartbeat_generation(input.heartbeat_generation);
+    output->set_last_heartbeat_unix_ms(ToUnixMillis(input.last_heartbeat, monotonic_now, unix_now_ms));
+    return true;
+}
+
+void TaskSpecToProto(const TaskSpec &input, api::TaskSpec *output) {
+    output->set_task_id(input.task_id);
+    auto *resources = output->mutable_resources();
+    resources->set_cpu_core_count(input.cpu_core_count);
+    resources->set_memory_bytes(input.memory_bytes);
+    for (const auto &resource : input.compute_resources) {
+        auto *proto_resource = resources->add_compute_resources();
+        proto_resource->set_kind(ToProto(resource.kind));
+        proto_resource->set_custom_kind(resource.custom_kind);
+        proto_resource->set_count(resource.count);
+        if (resource.minimum_tier.has_value()) {
+            proto_resource->set_minimum_tier(ToProto(*resource.minimum_tier));
+        }
+        proto_resource->set_profile(resource.profile);
+        proto_resource->mutable_required_labels()->insert(resource.required_labels.begin(), resource.required_labels.end());
+        proto_resource->set_memory_bytes(resource.memory_bytes);
+        proto_resource->set_compute_units(resource.compute_units);
+        proto_resource->set_utilization_percent(resource.utilization_percent);
+    }
+    if (input.network.has_value()) {
+        auto *network = resources->mutable_network();
+        if (input.network->kind.has_value()) {
+            network->set_kind(ToProto(*input.network->kind));
+        }
+        network->set_custom_kind(input.network->custom_kind);
+        network->set_fabric_id(input.network->fabric_id);
+        network->mutable_required_labels()->insert(input.network->required_labels.begin(), input.network->required_labels.end());
+        network->set_bandwidth_mbps(input.network->bandwidth_mbps);
+        network->set_max_latency_us(input.network->max_latency_us);
+    }
+}
+
+void LeaseToProto(const Lease &input, TimePoint monotonic_now, std::int64_t unix_now_ms, api::Lease *output) {
+    output->set_lease_id(input.lease_id);
+    output->set_generation(input.generation);
+    output->set_expires_at_unix_ms(ToUnixMillis(input.expires_at, monotonic_now, unix_now_ms));
+}
+
+void AllocationToProto(const Allocation &input, TimePoint monotonic_now, std::int64_t unix_now_ms, api::Allocation *output) {
+    output->set_allocation_id(input.allocation_id);
+    output->set_task_id(input.task_id);
+    output->set_node_id(input.node_id);
+    for (std::uint32_t core : input.cpu_core_ids) {
+        output->add_cpu_core_ids(core);
+    }
+    output->set_memory_bytes(input.memory_bytes);
+    for (const auto &resource : input.compute_resources) {
+        auto *proto_resource = output->add_compute_resources();
+        proto_resource->set_resource_id(resource.resource_id);
+        proto_resource->set_kind(ToProto(resource.kind));
+        proto_resource->set_custom_kind(resource.custom_kind);
+        proto_resource->set_profile(resource.profile);
+        proto_resource->set_tier(ToProto(resource.tier));
+        proto_resource->set_memory_bytes(resource.memory_bytes);
+        proto_resource->set_compute_units(resource.compute_units);
+        proto_resource->set_utilization_percent(resource.utilization_percent);
+    }
+    LeaseToProto(input.lease, monotonic_now, unix_now_ms, output->mutable_lease());
+    if (input.network.has_value()) {
+        auto *network = output->mutable_network();
+        network->set_channel_id(input.network->channel_id);
+        network->set_kind(ToProto(input.network->kind));
+        network->set_custom_kind(input.network->custom_kind);
+        network->set_fabric_id(input.network->fabric_id);
+        network->set_bandwidth_mbps(input.network->bandwidth_mbps);
+    }
+}
+
+void TaskToProto(const TaskSnapshot &input, TimePoint monotonic_now, std::int64_t unix_now_ms, api::TaskRecord *output) {
+    TaskSpecToProto(input.spec, output->mutable_spec());
+    output->set_state(ToProto(input.state));
+    if (input.allocation.has_value()) {
+        AllocationToProto(*input.allocation, monotonic_now, unix_now_ms, output->mutable_allocation());
+    }
+    output->set_status_message(input.status_message);
+}
+
+} // namespace
+
+ControllerServiceClock ControllerServiceClock::System() {
+    ControllerServiceClock clock;
+    clock.monotonic_now = []() { return MonotonicClock::now(); };
+    clock.unix_now_ms = []() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    };
+    return clock;
+}
+
+ControllerServiceImpl::ControllerServiceImpl(ResourceController &controller, ControllerServiceClock clock)
+    : controller_(controller), clock_(std::move(clock)) {
+    const ControllerServiceClock system_clock = ControllerServiceClock::System();
+    if (!clock_.monotonic_now) {
+        clock_.monotonic_now = system_clock.monotonic_now;
+    }
+    if (!clock_.unix_now_ms) {
+        clock_.unix_now_ms = system_clock.unix_now_ms;
+    }
+}
+
+ControllerServiceImpl::CurrentTime ControllerServiceImpl::Now() const {
+    return CurrentTime{clock_.monotonic_now(), clock_.unix_now_ms()};
+}
+
+void ControllerServiceImpl::RegisterNode(google::protobuf::RpcController *rpc_controller,
+                                         const api::RegisterNodeRequest *request,
+                                         api::RegisterNodeResponse *response,
+                                         google::protobuf::Closure *done) {
+    brpc::ClosureGuard done_guard(done);
+    if (request == nullptr || response == nullptr) {
+        FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT, "register-node request and response are required");
+        return;
+    }
+    NodeDescriptor node;
+    Status status = NodeFromProto(request->node(), &node);
+    if (!status.ok()) {
+        FailRpc(rpc_controller, status);
+        return;
+    }
+    const CurrentTime now = Now();
+    status = controller_.RegisterNode(node, request->heartbeat_generation(), now.monotonic);
+    if (!status.ok()) {
+        FailRpc(rpc_controller, status);
+        return;
+    }
+    const auto snapshot = controller_.GetNode(node.node_id);
+    if (!snapshot.has_value() || !NodeToProto(*snapshot, now.monotonic, now.unix_ms, response->mutable_node())) {
+        FailInternal(rpc_controller, "registered node could not be serialized");
+    }
+}
+
+void ControllerServiceImpl::Heartbeat(google::protobuf::RpcController *rpc_controller,
+                                      const api::HeartbeatRequest *request,
+                                      api::HeartbeatResponse *response,
+                                      google::protobuf::Closure *done) {
+    brpc::ClosureGuard done_guard(done);
+    if (request == nullptr || response == nullptr) {
+        FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT, "heartbeat request and response are required");
+        return;
+    }
+    const CurrentTime now = Now();
+    const Status status = controller_.Heartbeat(request->node_id(), request->heartbeat_generation(), now.monotonic);
+    if (!status.ok()) {
+        FailRpc(rpc_controller, status);
+        return;
+    }
+    const auto snapshot = controller_.GetNode(request->node_id());
+    if (!snapshot.has_value() || !NodeToProto(*snapshot, now.monotonic, now.unix_ms, response->mutable_node())) {
+        FailInternal(rpc_controller, "heartbeat node could not be serialized");
+    }
+}
+
+void ControllerServiceImpl::SubmitTask(google::protobuf::RpcController *rpc_controller,
+                                       const api::SubmitTaskRequest *request,
+                                       api::SubmitTaskResponse *response,
+                                       google::protobuf::Closure *done) {
+    brpc::ClosureGuard done_guard(done);
+    if (request == nullptr || response == nullptr) {
+        FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT, "submit-task request and response are required");
+        return;
+    }
+    TaskSpec task;
+    Status status = TaskFromProto(request->task(), &task);
+    if (!status.ok()) {
+        FailRpc(rpc_controller, status);
+        return;
+    }
+    std::chrono::milliseconds lease_duration;
+    status = LeaseDuration(request->lease_duration_ms(), &lease_duration);
+    if (!status.ok()) {
+        FailRpc(rpc_controller, status);
+        return;
+    }
+
+    status = controller_.SubmitTask(task);
+    if (!status.ok() && status.code() != StatusCode::kAlreadyExists) {
+        FailRpc(rpc_controller, status);
+        return;
+    }
+
+    auto snapshot = controller_.GetTask(task.task_id);
+    if (!snapshot.has_value()) {
+        FailInternal(rpc_controller, "submitted task is missing from controller state");
+        return;
+    }
+    if (!TaskSpecEqual(snapshot->spec, task)) {
+        FailRpc(rpc_controller, api::ERROR_CODE_ALREADY_EXISTS, "task_id is already associated with a different task specification");
+        return;
+    }
+
+    const CurrentTime now = Now();
+    if (snapshot->state == TaskState::kPending) {
+        const AllocationResult allocation = controller_.Allocate(task.task_id, lease_duration, now.monotonic);
+        if (!allocation.status.ok()) {
+            snapshot = controller_.GetTask(task.task_id);
+            if (allocation.status.code() != StatusCode::kFailedPrecondition || !snapshot.has_value() ||
+                snapshot->state == TaskState::kPending) {
+                FailRpc(rpc_controller, allocation.status);
+                return;
+            }
+        }
+        snapshot = controller_.GetTask(task.task_id);
+    }
+    if (!snapshot.has_value()) {
+        FailInternal(rpc_controller, "allocated task is missing from controller state");
+        return;
+    }
+    TaskToProto(*snapshot, now.monotonic, now.unix_ms, response->mutable_task());
+}
+
+void ControllerServiceImpl::GetTask(google::protobuf::RpcController *rpc_controller,
+                                    const api::GetTaskRequest *request,
+                                    api::GetTaskResponse *response,
+                                    google::protobuf::Closure *done) {
+    brpc::ClosureGuard done_guard(done);
+    if (request == nullptr || response == nullptr || request->task_id().empty()) {
+        FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT, "task_id is required");
+        return;
+    }
+    const auto snapshot = controller_.GetTask(request->task_id());
+    if (!snapshot.has_value()) {
+        FailRpc(rpc_controller, api::ERROR_CODE_NOT_FOUND, "task is not submitted");
+        return;
+    }
+    const CurrentTime now = Now();
+    TaskToProto(*snapshot, now.monotonic, now.unix_ms, response->mutable_task());
+}
+
+void ControllerServiceImpl::CancelTask(google::protobuf::RpcController *rpc_controller,
+                                       const api::CancelTaskRequest *request,
+                                       api::CancelTaskResponse *response,
+                                       google::protobuf::Closure *done) {
+    brpc::ClosureGuard done_guard(done);
+    if (request == nullptr || response == nullptr) {
+        FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT, "cancel-task request and response are required");
+        return;
+    }
+    const Status status = controller_.CancelTask(request->task_id(), "canceled by client");
+    if (!status.ok()) {
+        FailRpc(rpc_controller, status);
+        return;
+    }
+    const auto snapshot = controller_.GetTask(request->task_id());
+    if (!snapshot.has_value()) {
+        FailInternal(rpc_controller, "canceled task is missing from controller state");
+        return;
+    }
+    const CurrentTime now = Now();
+    TaskToProto(*snapshot, now.monotonic, now.unix_ms, response->mutable_task());
+}
+
+void ControllerServiceImpl::RenewLease(google::protobuf::RpcController *rpc_controller,
+                                       const api::RenewLeaseRequest *request,
+                                       api::RenewLeaseResponse *response,
+                                       google::protobuf::Closure *done) {
+    brpc::ClosureGuard done_guard(done);
+    if (request == nullptr || response == nullptr) {
+        FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT, "renew-lease request and response are required");
+        return;
+    }
+    std::chrono::milliseconds lease_duration;
+    Status status = LeaseDuration(request->lease_duration_ms(), &lease_duration);
+    if (!status.ok()) {
+        FailRpc(rpc_controller, status);
+        return;
+    }
+    const CurrentTime now = Now();
+    const LeaseResult renewal =
+        controller_.RenewLease(request->task_id(), request->lease_generation(), lease_duration, now.monotonic);
+    if (!renewal.status.ok()) {
+        FailRpc(rpc_controller, renewal.status);
+        return;
+    }
+    if (!renewal.lease.has_value()) {
+        FailInternal(rpc_controller, "successful lease renewal returned no lease");
+        return;
+    }
+    LeaseToProto(*renewal.lease, now.monotonic, now.unix_ms, response->mutable_lease());
+}
+
+void ControllerServiceImpl::ReportTaskState(google::protobuf::RpcController *rpc_controller,
+                                            const api::ReportTaskStateRequest *request,
+                                            api::ReportTaskStateResponse *response,
+                                            google::protobuf::Closure *done) {
+    brpc::ClosureGuard done_guard(done);
+    if (request == nullptr || response == nullptr) {
+        FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT, "task-state request and response are required");
+        return;
+    }
+    TaskState state{TaskState::kPending};
+    Status status = ParseTaskState(request->state(), &state);
+    if (!status.ok()) {
+        FailRpc(rpc_controller, status);
+        return;
+    }
+    const CurrentTime now = Now();
+    status = controller_.ReportTaskState(request->task_id(), request->lease_generation(), state, now.monotonic, request->message());
+    if (!status.ok()) {
+        FailRpc(rpc_controller, status);
+        return;
+    }
+    const auto snapshot = controller_.GetTask(request->task_id());
+    if (!snapshot.has_value()) {
+        FailInternal(rpc_controller, "reported task is missing from controller state");
+        return;
+    }
+    TaskToProto(*snapshot, now.monotonic, now.unix_ms, response->mutable_task());
+}
+
+} // namespace drex::controller
