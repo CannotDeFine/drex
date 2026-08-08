@@ -57,3 +57,40 @@ else()
 endif()
 
 add_library(drex::agent_inventory ALIAS drex_agent_inventory)
+
+add_library(drex_agent_control
+    agent_runtime.cc
+    controller_client.cc
+)
+target_include_directories(drex_agent_control
+    PUBLIC
+        "${PROJECT_SOURCE_DIR}"
+)
+target_link_libraries(drex_agent_control
+    PUBLIC
+        drex::agent_inventory
+        drex_control_v1_proto
+    PRIVATE
+        drex::project_warnings
+        ${BRPC_LIB}
+        ${BRPC_DEPS}
+        ${ABSL_LIBRARIES}
+)
+drex_enable_static_analysis(drex_agent_control)
+
+add_library(drex::agent_control ALIAS drex_agent_control)
+
+add_executable(drex_agent
+    agent_main.cc
+)
+set_target_properties(drex_agent PROPERTIES OUTPUT_NAME "drex-agent")
+target_link_libraries(drex_agent
+    PRIVATE
+        drex::project_options
+        drex::project_warnings
+        drex::agent_control
+        ${BRPC_LIB}
+        ${BRPC_DEPS}
+        ${ABSL_LIBRARIES}
+)
+drex_enable_static_analysis(drex_agent)

@@ -7,14 +7,15 @@ Controller、Agent 和 Client 三层架构，并独立实现资源发现、准�
 当前仓库的生产代码只保留新架构的有效实现：
 
 - `drex-controller` 提供版本化的 `drex.control.v1.ControllerService`；
+- `drex-agent` 在每个设备节点采集本机资源，并向同一个 Controller 注册和发送心跳；
 - Controller 支持节点注册与健康状态、任务生命周期、资源放置和租约回收；
 - 资源模型覆盖 CPU、GPU、NPU、FPGA、DPU、ASIC 和自定义算力；
 - 网络通道作为可核算资源参与放置；
 - Agent Provider 层可以发现 Linux CPU 和 NVIDIA GPU；
 - 标准、sanitizer、静态分析和仓库策略统一由 `scripts/check.sh` 执行。
 
-Agent 进程、Client、任务执行与隔离、持久化、高可用和网络带宽强制执行仍是
-后续功能。仓库不保留旧远程执行服务或迁移期客户端，以免形成第二套架构。
+Client、任务执行与隔离、持久化、高可用和网络带宽强制执行仍是后续功能。
+仓库不保留旧远程执行服务或迁移期客户端，以免形成第二套架构。
 
 ## 目录结构
 
@@ -63,6 +64,28 @@ cmake --preset standard -DRPC_THIRD_PARTY_PREFIX=/path/to/install
 Controller 提供节点注册、心跳、任务提交与查询、取消、租约续期和任务状态
 上报。节点失联检查和租约过期由维护线程周期执行。状态目前保存在内存中，
 不要将当前进程暴露到不可信网络。
+
+## 运行多个设备 Agent
+
+每个设备节点运行一个 Agent，并把不同的稳定 `node_id` 注册到同一个资源池
+Controller。下面两条命令应分别在两个设备节点上执行；地址需要换成实际可达
+地址：
+
+```bash
+./build/standard/agent/drex-agent \
+  --controller_address=10.0.0.10:8070 \
+  --node_id=device-node-a \
+  --advertise_address=10.0.0.11:8063
+
+./build/standard/agent/drex-agent \
+  --controller_address=10.0.0.10:8070 \
+  --node_id=device-node-b \
+  --advertise_address=10.0.0.12:8063
+```
+
+Agent 当前注册 Linux CPU/内存，并在 NVML 可用时注册 NVIDIA GPU。GPU Provider
+是可选的，因此同一程序也能运行在 CPU-only 设备节点。Agent 会重试临时的
+bRPC 失败；Controller 重启丢失内存状态后，Agent 会自动重新注册。
 
 ## 开发与检查
 

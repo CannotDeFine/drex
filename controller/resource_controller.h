@@ -149,6 +149,7 @@ struct NetworkChannelSnapshot {
 
 struct NodeSnapshot {
     NodeDescriptor descriptor;
+    std::string agent_instance_id;
     NodeHealth health{NodeHealth::kHealthy};
     std::uint64_t heartbeat_generation{0};
     TimePoint last_heartbeat;
@@ -178,8 +179,10 @@ struct LeaseResult {
 
 class ResourceController {
   public:
-    Status RegisterNode(const NodeDescriptor &node, std::uint64_t heartbeat_generation, TimePoint now);
-    Status Heartbeat(const std::string &node_id, std::uint64_t heartbeat_generation, TimePoint now);
+    Status RegisterNode(const NodeDescriptor &node, const std::string &agent_instance_id,
+                        std::uint64_t heartbeat_generation, TimePoint now);
+    Status Heartbeat(const std::string &node_id, const std::string &agent_instance_id,
+                     std::uint64_t heartbeat_generation, TimePoint now);
     std::size_t MarkStaleNodes(TimePoint now, std::chrono::milliseconds heartbeat_timeout);
 
     Status SubmitTask(const TaskSpec &task);
@@ -205,6 +208,7 @@ class ResourceController {
 
     struct NodeRecord {
         NodeDescriptor descriptor;
+        std::string agent_instance_id;
         NodeHealth health{NodeHealth::kHealthy};
         std::uint64_t heartbeat_generation{0};
         TimePoint last_heartbeat;
@@ -222,8 +226,10 @@ class ResourceController {
         std::string status_message;
     };
 
-    static Status ValidateNode(const NodeDescriptor &node, std::uint64_t heartbeat_generation);
+    static Status ValidateNode(const NodeDescriptor &node, const std::string &agent_instance_id,
+                               std::uint64_t heartbeat_generation);
     static Status ValidateTask(const TaskSpec &task);
+    static bool HasActiveAllocations(const NodeRecord &node);
     static bool IsTerminal(TaskState state);
     static bool CanReportTransition(TaskState from, TaskState to);
 

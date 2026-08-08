@@ -100,7 +100,8 @@ results.
 2. Simulated multi-node catalog and test harness covering six compute kinds,
    three tiers for at least three kinds, and multiple network channels.
 3. Real local GPU and CPU providers with atomic inventory collection.
-4. Controller bRPC registration, agent heartbeats, and inventory reconciliation.
+4. Controller bRPC registration, per-device Agent heartbeats, and safe inventory
+   reconciliation for one Controller with multiple device nodes.
 5. Network topology graph and multi-node scheduling.
 6. Additional real providers and hardware-specific enforcement as devices
    become available.

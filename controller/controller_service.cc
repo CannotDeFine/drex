@@ -470,6 +470,7 @@ bool NodeToProto(const NodeSnapshot &input, TimePoint monotonic_now, std::int64_
     output->set_health(ToProto(input.health));
     output->set_heartbeat_generation(input.heartbeat_generation);
     output->set_last_heartbeat_unix_ms(ToUnixMillis(input.last_heartbeat, monotonic_now, unix_now_ms));
+    output->set_agent_instance_id(input.agent_instance_id);
     return true;
 }
 
@@ -592,7 +593,7 @@ void ControllerServiceImpl::RegisterNode(google::protobuf::RpcController *rpc_co
         return;
     }
     const CurrentTime now = Now();
-    status = controller_.RegisterNode(node, request->heartbeat_generation(), now.monotonic);
+    status = controller_.RegisterNode(node, request->agent_instance_id(), request->heartbeat_generation(), now.monotonic);
     if (!status.ok()) {
         FailRpc(rpc_controller, status);
         return;
@@ -613,7 +614,8 @@ void ControllerServiceImpl::Heartbeat(google::protobuf::RpcController *rpc_contr
         return;
     }
     const CurrentTime now = Now();
-    const Status status = controller_.Heartbeat(request->node_id(), request->heartbeat_generation(), now.monotonic);
+    const Status status = controller_.Heartbeat(request->node_id(), request->agent_instance_id(),
+                                                request->heartbeat_generation(), now.monotonic);
     if (!status.ok()) {
         FailRpc(rpc_controller, status);
         return;

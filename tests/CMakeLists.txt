@@ -29,6 +29,24 @@ drex_enable_static_analysis(controller_service_test)
 add_test(NAME controller_service_test COMMAND controller_service_test)
 set_tests_properties(controller_service_test PROPERTIES TIMEOUT 15)
 
+add_executable(agent_runtime_test
+    agent_runtime_test.cc
+)
+target_link_libraries(agent_runtime_test
+    PRIVATE
+        project_options
+        project_warnings
+        drex::agent_control
+        drex::controller_service
+        ${BRPC_LIB}
+        ${BRPC_DEPS}
+        ${ABSL_LIBRARIES}
+)
+drex_enable_static_analysis(agent_runtime_test)
+
+add_test(NAME agent_runtime_test COMMAND agent_runtime_test)
+set_tests_properties(agent_runtime_test PROPERTIES TIMEOUT 15)
+
 add_executable(inventory_collector_test
     inventory_collector_test.cc
 )

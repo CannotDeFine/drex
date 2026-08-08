@@ -83,15 +83,27 @@ gang allocation are later layers rather than implied by the current model.
 
 ## Node health
 
-Registration establishes a node inventory and a positive heartbeat
-generation. Heartbeats with an older generation are rejected. A timeout sweep
-marks silent nodes stale, and stale nodes receive no new allocations. Existing
-allocations remain accounted until their leases expire or their tasks reach a
-terminal state.
+Registration establishes a node inventory, a non-empty `agent_instance_id`, and
+a positive heartbeat generation. The instance ID identifies one Agent process
+lifetime; the generation is monotonic within that lifetime. Registration from
+the current instance is idempotent, so a lost registration response can be
+retried safely. Its inventory may be reconciled while the node has no active
+allocation. Heartbeats with another instance ID or an older generation are
+rejected.
 
-Inventory replacement and node removal are deliberately deferred until the
-controller can reconcile active allocations safely. Registering an existing
-node ID currently returns an already-exists error.
+A timeout sweep marks silent nodes stale, and stale nodes receive no new
+allocations. A different Agent instance may take over the same stable `node_id`
+only after the old node is stale and all active allocation leases have been
+released or expired. The takeover atomically replaces the inventory and fences
+late heartbeats from the old process. This prevents two processes from
+alternately claiming one physical device node or silently discarding active
+resource accounting.
+
+One Controller stores independent records for every device-node `node_id`.
+Heartbeating one device node never refreshes another, and Agents do not
+communicate with each other. A Controller restart currently loses its in-memory
+records; a surviving Agent detects `ERROR_CODE_NOT_FOUND` on heartbeat and
+registers its complete inventory again.
 
 ## Tasks and leases
 
@@ -141,6 +153,13 @@ Within v1:
 
 Generated protobuf sources remain in the build directory and are not committed.
 
+The Agent runtime adds `agent_instance_id` as field 3 of `RegisterNodeRequest`
+and `HeartbeatRequest`, and field 5 of `NodeRecord`. These are new field numbers
+and therefore wire-compatible additions. They are required by the updated
+server semantics: an older v1 Agent that omits them receives
+`ERROR_CODE_INVALID_ARGUMENT` and must be upgraded. No existing field was
+renumbered, removed, or reused.
+
 Application failures use stable values from `drex.control.v1.ErrorCode` in
 `brpc::Controller::ErrorCode()`. Clients must treat other values as bRPC or
 operating-system transport failures and must not parse error text for control
@@ -149,9 +168,9 @@ flow.
 ## Current limitations
 
 The controller process is not production-ready yet. State is lost on restart,
-node inventory cannot be changed in place, allocation IDs are local to one
-controller lifetime, and placement has no topology-path or fairness policy.
-Network reservations are controller accounting and are not yet enforced by
-traffic control or a fabric API. Authentication, high availability,
-persistence, agent reconciliation, execution dispatch, and the optional XSched
-adapter are later milestones.
+allocation IDs are local to one controller lifetime, and placement has no
+topology-path or fairness policy. Registration reconciles node inventory, but
+running-task reconciliation and durable recovery are not implemented. Network
+reservations are controller accounting and are not yet enforced by traffic
+control or a fabric API. Authentication, high availability, persistence,
+execution dispatch, and the optional XSched adapter are later milestones.

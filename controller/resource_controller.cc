@@ -89,6 +89,49 @@ bool MatchesNetworkChannel(const NetworkChannelDescriptor &descriptor, std::uint
     return !WouldExceed(descriptor.bandwidth_mbps, used_bandwidth_mbps, requirement.bandwidth_mbps);
 }
 
+bool ComputeDescriptorEqual(const ComputeResourceDescriptor &left, const ComputeResourceDescriptor &right) {
+    return left.resource_id == right.resource_id && left.kind == right.kind && left.custom_kind == right.custom_kind &&
+           left.vendor == right.vendor && left.model == right.model && left.profile == right.profile &&
+           left.tier == right.tier && left.labels == right.labels &&
+           left.capacity.memory_bytes == right.capacity.memory_bytes &&
+           left.capacity.compute_units == right.capacity.compute_units &&
+           left.capacity.utilization_percent == right.capacity.utilization_percent;
+}
+
+bool NetworkDescriptorEqual(const NetworkChannelDescriptor &left, const NetworkChannelDescriptor &right) {
+    return left.channel_id == right.channel_id && left.kind == right.kind && left.custom_kind == right.custom_kind &&
+           left.fabric_id == right.fabric_id && left.bandwidth_mbps == right.bandwidth_mbps &&
+           left.latency_us == right.latency_us && left.labels == right.labels;
+}
+
+bool NodeDescriptorEqual(const NodeDescriptor &left, const NodeDescriptor &right) {
+    if (left.node_id != right.node_id || left.endpoint != right.endpoint ||
+        left.cpu_core_count != right.cpu_core_count || left.memory_bytes != right.memory_bytes ||
+        left.compute_resources.size() != right.compute_resources.size() ||
+        left.network_channels.size() != right.network_channels.size()) {
+        return false;
+    }
+    for (const auto &resource : left.compute_resources) {
+        const auto found = std::find_if(right.compute_resources.begin(), right.compute_resources.end(),
+                                        [&resource](const auto &candidate) {
+                                            return candidate.resource_id == resource.resource_id;
+                                        });
+        if (found == right.compute_resources.end() || !ComputeDescriptorEqual(resource, *found)) {
+            return false;
+        }
+    }
+    for (const auto &channel : left.network_channels) {
+        const auto found = std::find_if(right.network_channels.begin(), right.network_channels.end(),
+                                        [&channel](const auto &candidate) {
+                                            return candidate.channel_id == channel.channel_id;
+                                        });
+        if (found == right.network_channels.end() || !NetworkDescriptorEqual(channel, *found)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 Status::Status(StatusCode code, std::string message) : code_(code), message_(std::move(message)) {}
@@ -103,12 +146,16 @@ StatusCode Status::code() const { return code_; }
 
 const std::string &Status::message() const { return message_; }
 
-Status ResourceController::ValidateNode(const NodeDescriptor &node, std::uint64_t heartbeat_generation) {
+Status ResourceController::ValidateNode(const NodeDescriptor &node, const std::string &agent_instance_id,
+                                        std::uint64_t heartbeat_generation) {
     if (node.node_id.empty()) {
         return Status::Error(StatusCode::kInvalidArgument, "node_id must not be empty");
     }
     if (node.endpoint.empty()) {
         return Status::Error(StatusCode::kInvalidArgument, "node endpoint must not be empty");
+    }
+    if (agent_instance_id.empty()) {
+        return Status::Error(StatusCode::kInvalidArgument, "agent_instance_id must not be empty");
     }
     if (heartbeat_generation == 0) {
         return Status::Error(StatusCode::kInvalidArgument, "heartbeat generation must be positive");
@@ -215,6 +262,23 @@ Status ResourceController::ValidateTask(const TaskSpec &task) {
     return Status::Ok();
 }
 
+bool ResourceController::HasActiveAllocations(const NodeRecord &node) {
+    if (!node.allocated_cpu_cores.empty() || node.used_memory_bytes != 0) {
+        return true;
+    }
+    const bool compute_in_use = std::any_of(node.compute_resources.begin(), node.compute_resources.end(),
+                                            [](const auto &entry) {
+                                                const auto &used = entry.second.used;
+                                                return used.memory_bytes != 0 || used.compute_units != 0 ||
+                                                       used.utilization_percent != 0;
+                                            });
+    const bool network_in_use = std::any_of(node.network_channels.begin(), node.network_channels.end(),
+                                            [](const auto &entry) {
+                                                return entry.second.used_bandwidth_mbps != 0;
+                                            });
+    return compute_in_use || network_in_use;
+}
+
 bool ResourceController::IsTerminal(TaskState state) {
     return state == TaskState::kSucceeded || state == TaskState::kFailed || state == TaskState::kCanceled || state == TaskState::kExpired;
 }
@@ -229,19 +293,51 @@ bool ResourceController::CanReportTransition(TaskState from, TaskState to) {
     return false;
 }
 
-Status ResourceController::RegisterNode(const NodeDescriptor &node, std::uint64_t heartbeat_generation, TimePoint now) {
-    const Status validation = ValidateNode(node, heartbeat_generation);
+Status ResourceController::RegisterNode(const NodeDescriptor &node, const std::string &agent_instance_id,
+                                        std::uint64_t heartbeat_generation, TimePoint now) {
+    const Status validation = ValidateNode(node, agent_instance_id, heartbeat_generation);
     if (!validation.ok()) {
         return validation;
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
-    if (nodes_.find(node.node_id) != nodes_.end()) {
-        return Status::Error(StatusCode::kAlreadyExists, "node is already registered");
+    auto existing = nodes_.find(node.node_id);
+    if (existing != nodes_.end()) {
+        NodeRecord &record = existing->second;
+        const bool same_instance = record.agent_instance_id == agent_instance_id;
+        if (same_instance && heartbeat_generation < record.heartbeat_generation) {
+            return Status::Error(StatusCode::kFailedPrecondition, "heartbeat generation moved backwards");
+        }
+        if (!same_instance && record.health == NodeHealth::kHealthy) {
+            return Status::Error(StatusCode::kFailedPrecondition,
+                                 "node is owned by another healthy agent instance");
+        }
+        if (HasActiveAllocations(record) && (!same_instance || !NodeDescriptorEqual(record.descriptor, node))) {
+            return Status::Error(StatusCode::kFailedPrecondition,
+                                 "node inventory cannot change while allocations are active");
+        }
+
+        if (!NodeDescriptorEqual(record.descriptor, node)) {
+            record.descriptor = node;
+            record.compute_resources.clear();
+            record.network_channels.clear();
+            for (const auto &resource : node.compute_resources) {
+                record.compute_resources.emplace(resource.resource_id, ComputeResourceRecord{resource, {}});
+            }
+            for (const auto &channel : node.network_channels) {
+                record.network_channels.emplace(channel.channel_id, NetworkChannelRecord{channel, 0});
+            }
+        }
+        record.agent_instance_id = agent_instance_id;
+        record.heartbeat_generation = heartbeat_generation;
+        record.last_heartbeat = now;
+        record.health = NodeHealth::kHealthy;
+        return Status::Ok();
     }
 
     NodeRecord record;
     record.descriptor = node;
+    record.agent_instance_id = agent_instance_id;
     record.heartbeat_generation = heartbeat_generation;
     record.last_heartbeat = now;
     for (const auto &resource : node.compute_resources) {
@@ -254,15 +350,21 @@ Status ResourceController::RegisterNode(const NodeDescriptor &node, std::uint64_
     return Status::Ok();
 }
 
-Status ResourceController::Heartbeat(const std::string &node_id, std::uint64_t heartbeat_generation, TimePoint now) {
-    if (node_id.empty() || heartbeat_generation == 0) {
-        return Status::Error(StatusCode::kInvalidArgument, "node_id and heartbeat generation are required");
+Status ResourceController::Heartbeat(const std::string &node_id, const std::string &agent_instance_id,
+                                     std::uint64_t heartbeat_generation, TimePoint now) {
+    if (node_id.empty() || agent_instance_id.empty() || heartbeat_generation == 0) {
+        return Status::Error(StatusCode::kInvalidArgument,
+                             "node_id, agent_instance_id, and heartbeat generation are required");
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
     auto node = nodes_.find(node_id);
     if (node == nodes_.end()) {
         return Status::Error(StatusCode::kNotFound, "node is not registered");
+    }
+    if (agent_instance_id != node->second.agent_instance_id) {
+        return Status::Error(StatusCode::kFailedPrecondition,
+                             "heartbeat belongs to a different agent instance");
     }
     if (heartbeat_generation < node->second.heartbeat_generation) {
         return Status::Error(StatusCode::kFailedPrecondition, "heartbeat generation moved backwards");
@@ -592,6 +694,7 @@ std::optional<NodeSnapshot> ResourceController::GetNode(const std::string &node_
 
     NodeSnapshot snapshot;
     snapshot.descriptor = node->second.descriptor;
+    snapshot.agent_instance_id = node->second.agent_instance_id;
     snapshot.health = node->second.health;
     snapshot.heartbeat_generation = node->second.heartbeat_generation;
     snapshot.last_heartbeat = node->second.last_heartbeat;

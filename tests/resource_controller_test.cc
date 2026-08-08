@@ -28,6 +28,8 @@ using drex::controller::StatusCode;
 using drex::controller::TaskSpec;
 using drex::controller::TaskState;
 
+constexpr char kAgentInstance[] = "agent-instance-a";
+
 bool Expect(bool condition, const std::string &message) {
     if (!condition) {
         std::cerr << "FAIL: " << message << '\n';
@@ -97,7 +99,8 @@ bool TestAllocationAccountingAndIdempotentRelease() {
     const auto now = MonotonicClock::time_point{};
     bool ok = true;
 
-    ok &= ExpectStatus(controller.RegisterNode(MakeGpuNode(), 1, now), StatusCode::kOk, "node registration should succeed");
+    ok &= ExpectStatus(controller.RegisterNode(MakeGpuNode(), kAgentInstance, 1, now), StatusCode::kOk,
+                       "node registration should succeed");
     ok &= ExpectStatus(controller.SubmitTask(MakeGpuTask("task-1", 60)), StatusCode::kOk, "first task submission should succeed");
 
     const auto first = controller.Allocate("task-1", 30s, now);
@@ -154,7 +157,8 @@ bool TestLeaseRenewalAndExpiry() {
     const auto now = MonotonicClock::time_point{};
     bool ok = true;
 
-    ok &= ExpectStatus(controller.RegisterNode(MakeGpuNode(), 1, now), StatusCode::kOk, "node registration should succeed");
+    ok &= ExpectStatus(controller.RegisterNode(MakeGpuNode(), kAgentInstance, 1, now), StatusCode::kOk,
+                       "node registration should succeed");
     ok &= ExpectStatus(controller.SubmitTask(MakeGpuTask("leased-task", 40)), StatusCode::kOk, "leased task submission should succeed");
     const auto allocation = controller.Allocate("leased-task", 10ms, now);
     if (!allocation.allocation.has_value()) {
@@ -203,7 +207,8 @@ bool TestHeartbeatHealthAndGeneration() {
     const auto now = MonotonicClock::time_point{};
     bool ok = true;
 
-    ok &= ExpectStatus(controller.RegisterNode(MakeGpuNode(), 2, now), StatusCode::kOk, "node registration should succeed");
+    ok &= ExpectStatus(controller.RegisterNode(MakeGpuNode(), kAgentInstance, 2, now), StatusCode::kOk,
+                       "node registration should succeed");
     ok &= Expect(controller.MarkStaleNodes(now + 100ms, 100ms) == 1, "heartbeat timeout should mark node stale");
 
     const auto stale_node = controller.GetNode("node-a");
@@ -212,12 +217,70 @@ bool TestHeartbeatHealthAndGeneration() {
     ok &= ExpectStatus(controller.Allocate("waiting-task", 1s, now + 100ms).status, StatusCode::kResourceExhausted,
                        "stale node must not receive new work");
 
-    ok &= ExpectStatus(controller.Heartbeat("node-a", 1, now + 101ms), StatusCode::kFailedPrecondition,
+    ok &= ExpectStatus(controller.Heartbeat("node-a", kAgentInstance, 1, now + 101ms), StatusCode::kFailedPrecondition,
                        "heartbeat generation must not move backwards");
-    ok &= ExpectStatus(controller.Heartbeat("node-a", 3, now + 101ms), StatusCode::kOk,
+    ok &= ExpectStatus(controller.Heartbeat("node-a", kAgentInstance, 3, now + 101ms), StatusCode::kOk,
                        "new heartbeat generation should restore node health");
     ok &= ExpectStatus(controller.Allocate("waiting-task", 1s, now + 101ms).status, StatusCode::kOk,
                        "healthy node should receive pending work");
+    return ok;
+}
+
+bool TestAgentTakeoverAndInventoryReconciliation() {
+    ResourceController controller;
+    const auto now = MonotonicClock::time_point{};
+    bool ok = true;
+
+    NodeDescriptor inventory = MakeGpuNode();
+    ok &= ExpectStatus(controller.RegisterNode(inventory, "agent-instance-old", 1, now), StatusCode::kOk,
+                       "initial agent instance should register");
+    ok &= ExpectStatus(controller.RegisterNode(inventory, "agent-instance-old", 1, now + 1ms), StatusCode::kOk,
+                       "repeated registration from the same instance should be idempotent");
+
+    inventory.endpoint = "127.0.0.1:50061";
+    inventory.memory_bytes += 1'024;
+    ok &= ExpectStatus(controller.RegisterNode(inventory, "agent-instance-old", 2, now + 2ms), StatusCode::kOk,
+                       "the owning agent should reconcile idle inventory");
+    const auto reconciled = controller.GetNode("node-a");
+    ok &= Expect(reconciled.has_value() && reconciled->descriptor.endpoint == inventory.endpoint &&
+                     reconciled->agent_instance_id == "agent-instance-old",
+                 "reconciled inventory should retain its owning agent instance");
+
+    ok &= ExpectStatus(controller.RegisterNode(inventory, "agent-instance-new", 1, now + 3ms),
+                       StatusCode::kFailedPrecondition,
+                       "a second process must not take over a healthy device node");
+
+    ok &= ExpectStatus(controller.SubmitTask(MakeGpuTask("takeover-task", 20)), StatusCode::kOk,
+                       "takeover test task should be accepted");
+    const auto allocation = controller.Allocate("takeover-task", 10ms, now + 3ms);
+    if (!allocation.allocation.has_value()) {
+        return Expect(false, "takeover test task should allocate");
+    }
+    ok &= Expect(controller.MarkStaleNodes(now + 20ms, 10ms) == 1,
+                 "silent old agent should become stale");
+    ok &= ExpectStatus(controller.RegisterNode(inventory, "agent-instance-new", 1, now + 20ms),
+                       StatusCode::kFailedPrecondition,
+                       "new agent must not replace inventory while an allocation is active");
+
+    ok &= Expect(controller.ExpireLeases(now + 20ms) == 1,
+                 "lease expiry should clear the stale node's active allocation");
+    NodeDescriptor replacement = inventory;
+    replacement.endpoint = "127.0.0.1:50062";
+    replacement.cpu_core_count = 8;
+    ok &= ExpectStatus(controller.RegisterNode(replacement, "agent-instance-new", 1, now + 21ms), StatusCode::kOk,
+                       "new agent should take over a stale idle device node");
+    ok &= ExpectStatus(controller.Heartbeat("node-a", "agent-instance-old", 3, now + 22ms),
+                       StatusCode::kFailedPrecondition,
+                       "heartbeats from the replaced process should be fenced");
+    ok &= ExpectStatus(controller.Heartbeat("node-a", "agent-instance-new", 2, now + 22ms), StatusCode::kOk,
+                       "heartbeats from the replacement process should succeed");
+
+    const auto replaced = controller.GetNode("node-a");
+    ok &= Expect(replaced.has_value() && replaced->descriptor.endpoint == replacement.endpoint &&
+                     replaced->descriptor.cpu_core_count == 8 &&
+                     replaced->agent_instance_id == "agent-instance-new" &&
+                     replaced->heartbeat_generation == 2,
+                 "replacement inventory and session should be visible atomically");
     return ok;
 }
 
@@ -266,9 +329,9 @@ bool TestSixComputeKindsProfilesAndNetworkPooling() {
     gpu_edge.node_id = "gpu-edge-node";
     gpu_edge.endpoint = "127.0.0.1:50053";
     gpu_edge.network_channels.push_back(ethernet);
-    ok &= ExpectStatus(controller.RegisterNode(gpu_edge, 1, now), StatusCode::kOk,
+    ok &= ExpectStatus(controller.RegisterNode(gpu_edge, "gpu-edge-agent", 1, now), StatusCode::kOk,
                        "second simulated node should join the resource pool");
-    ok &= ExpectStatus(controller.RegisterNode(node, 1, now), StatusCode::kOk,
+    ok &= ExpectStatus(controller.RegisterNode(node, "heterogeneous-agent", 1, now), StatusCode::kOk,
                        "heterogeneous simulated inventory should register");
     const auto inventory = controller.GetNode("heterogeneous-node");
     if (!inventory.has_value()) {
@@ -377,9 +440,10 @@ bool TestValidationAndTaskTransitions() {
 
     NodeDescriptor duplicate_resources = MakeGpuNode();
     duplicate_resources.compute_resources.push_back(duplicate_resources.compute_resources.front());
-    ok &= ExpectStatus(controller.RegisterNode(duplicate_resources, 1, now), StatusCode::kInvalidArgument,
+    ok &= ExpectStatus(controller.RegisterNode(duplicate_resources, kAgentInstance, 1, now), StatusCode::kInvalidArgument,
                        "duplicate compute resource IDs should be rejected");
-    ok &= ExpectStatus(controller.RegisterNode(MakeGpuNode(), 1, now), StatusCode::kOk, "valid node should register");
+    ok &= ExpectStatus(controller.RegisterNode(MakeGpuNode(), kAgentInstance, 1, now), StatusCode::kOk,
+                       "valid node should register");
 
     TaskSpec invalid_custom_kind;
     invalid_custom_kind.task_id = "invalid-task";
@@ -405,8 +469,8 @@ bool TestValidationAndTaskTransitions() {
 
 int main() {
     const bool ok = TestAllocationAccountingAndIdempotentRelease() && TestLeaseRenewalAndExpiry() &&
-                    TestHeartbeatHealthAndGeneration() && TestSixComputeKindsProfilesAndNetworkPooling() &&
-                    TestValidationAndTaskTransitions();
+                    TestHeartbeatHealthAndGeneration() && TestAgentTakeoverAndInventoryReconciliation() &&
+                    TestSixComputeKindsProfilesAndNetworkPooling() && TestValidationAndTaskTransitions();
     if (ok) {
         std::cout << "resource_controller_test: PASS\n";
         return 0;

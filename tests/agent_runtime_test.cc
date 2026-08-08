@@ -1,0 +1,199 @@
+#include "agent/agent_runtime.h"
+#include "agent/controller_client.h"
+#include "controller/controller_service.h"
+
+#include "drex/control/v1/controller.pb.h"
+
+#include <brpc/server.h>
+
+#include <chrono>
+#include <cstdint>
+#include <deque>
+#include <iostream>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+namespace api = ::drex::control::v1;
+using namespace std::chrono_literals;
+using drex::agent::AgentSession;
+using drex::agent::AgentStepKind;
+using drex::agent::BrpcControllerClient;
+using drex::agent::BrpcControllerClientOptions;
+using drex::agent::ControllerCallResult;
+using drex::agent::ControllerClient;
+using drex::controller::ControllerServiceClock;
+using drex::controller::ControllerServiceImpl;
+using drex::controller::NodeHealth;
+using drex::controller::ResourceController;
+using drex::controller::TimePoint;
+using drex::resource::ComputeKind;
+using drex::resource::ComputeResourceDescriptor;
+using drex::resource::ComputeTier;
+using drex::resource::NodeDescriptor;
+
+bool Expect(bool condition, const std::string &message) {
+    if (!condition) {
+        std::cerr << "FAIL: " << message << '\n';
+    }
+    return condition;
+}
+
+NodeDescriptor MakeNode(std::string node_id, std::string endpoint, std::string resource_id) {
+    NodeDescriptor node;
+    node.node_id = std::move(node_id);
+    node.endpoint = std::move(endpoint);
+    node.cpu_core_count = 8;
+    node.memory_bytes = 64 * 1'024;
+
+    ComputeResourceDescriptor gpu;
+    gpu.resource_id = std::move(resource_id);
+    gpu.kind = ComputeKind::kGpu;
+    gpu.vendor = "NVIDIA";
+    gpu.model = "simulated-gpu";
+    gpu.profile = "gpu-medium";
+    gpu.tier = ComputeTier::kMedium;
+    gpu.capacity.memory_bytes = 16 * 1'024;
+    gpu.capacity.compute_units = 80;
+    gpu.capacity.utilization_percent = 100;
+    node.compute_resources.push_back(std::move(gpu));
+    return node;
+}
+
+class ScriptedControllerClient final : public ControllerClient {
+  public:
+    ControllerCallResult RegisterNode(const NodeDescriptor &, const std::string &,
+                                      std::uint64_t heartbeat_generation) override {
+        registration_generations.push_back(heartbeat_generation);
+        return Next(&registration_results);
+    }
+
+    ControllerCallResult Heartbeat(const std::string &, const std::string &,
+                                   std::uint64_t heartbeat_generation) override {
+        heartbeat_generations.push_back(heartbeat_generation);
+        return Next(&heartbeat_results);
+    }
+
+    std::deque<ControllerCallResult> registration_results;
+    std::deque<ControllerCallResult> heartbeat_results;
+    std::vector<std::uint64_t> registration_generations;
+    std::vector<std::uint64_t> heartbeat_generations;
+
+  private:
+    static ControllerCallResult Next(std::deque<ControllerCallResult> *results) {
+        if (results->empty()) {
+            return ControllerCallResult::Success();
+        }
+        ControllerCallResult result = std::move(results->front());
+        results->pop_front();
+        return result;
+    }
+};
+
+bool TestSessionRetriesAndControllerRestart() {
+    ScriptedControllerClient client;
+    client.registration_results.push_back(ControllerCallResult::Success());
+    client.registration_results.push_back(ControllerCallResult::Success());
+    client.heartbeat_results.push_back(ControllerCallResult::Success());
+    client.heartbeat_results.push_back(ControllerCallResult::Failure(111, "transport unavailable"));
+    client.heartbeat_results.push_back(
+        ControllerCallResult::Failure(api::ERROR_CODE_NOT_FOUND, "controller state was restarted"));
+
+    AgentSession session(MakeNode("node-a", "127.0.0.1:8063", "gpu-a"), "instance-a", client);
+    bool ok = true;
+    ok &= Expect(session.Step().kind == AgentStepKind::kRegistered && session.registered(),
+                 "first successful step should register the device node");
+    ok &= Expect(session.Step().kind == AgentStepKind::kHeartbeatSent &&
+                     session.heartbeat_generation() == 2,
+                 "successful heartbeat should advance the session generation");
+    ok &= Expect(session.Step().kind == AgentStepKind::kRetry && session.registered() &&
+                     session.heartbeat_generation() == 2,
+                 "transport failure should retry the same next generation without dropping registration");
+    ok &= Expect(session.Step().kind == AgentStepKind::kRetry && !session.registered(),
+                 "not-found response should detect lost Controller state");
+    ok &= Expect(session.Step().kind == AgentStepKind::kRegistered && session.registered(),
+                 "Agent should re-register after Controller state loss");
+    ok &= Expect(client.heartbeat_generations == std::vector<std::uint64_t>({2, 3, 3}),
+                 "failed heartbeat generation should be retried rather than skipped");
+    ok &= Expect(client.registration_generations == std::vector<std::uint64_t>({1, 2}),
+                 "re-registration should continue from the last acknowledged heartbeat generation");
+    return ok;
+}
+
+ControllerServiceClock MakeClock(TimePoint *monotonic_now, std::int64_t *unix_now_ms) {
+    ControllerServiceClock clock;
+    clock.monotonic_now = [monotonic_now]() { return *monotonic_now; };
+    clock.unix_now_ms = [unix_now_ms]() { return *unix_now_ms; };
+    return clock;
+}
+
+bool TestTwoDeviceAgentsUseOneController() {
+    ResourceController controller;
+    TimePoint monotonic_now{};
+    std::int64_t unix_now_ms = 1'700'000'000'000;
+    ControllerServiceImpl service(controller, MakeClock(&monotonic_now, &unix_now_ms));
+
+    brpc::Server server;
+    if (!Expect(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE) == 0,
+                "central Controller should register its bRPC service")) {
+        return false;
+    }
+    brpc::ServerOptions server_options;
+    if (!Expect(server.Start("127.0.0.1", brpc::PortRange(30'001, 40'000), &server_options) == 0,
+                "central Controller should start on an available loopback port")) {
+        return false;
+    }
+
+    BrpcControllerClientOptions options;
+    options.controller_address = "127.0.0.1:" + std::to_string(server.listen_address().port);
+    options.timeout_ms = 5'000;
+    BrpcControllerClient first_client(options);
+    BrpcControllerClient second_client(options);
+    bool ok = Expect(first_client.ready() && second_client.ready(),
+                     "both device Agents should connect to the same Controller address");
+    if (ok) {
+        AgentSession first(MakeNode("device-node-a", "10.0.0.11:8063", "gpu-a"),
+                           "device-agent-a", first_client);
+        AgentSession second(MakeNode("device-node-b", "10.0.0.12:8063", "gpu-b"),
+                            "device-agent-b", second_client);
+        ok &= Expect(first.Step().kind == AgentStepKind::kRegistered &&
+                         second.Step().kind == AgentStepKind::kRegistered,
+                     "two independent device Agents should register with one central Controller");
+
+        const auto first_node = controller.GetNode("device-node-a");
+        const auto second_node = controller.GetNode("device-node-b");
+        ok &= Expect(first_node.has_value() && second_node.has_value() &&
+                         first_node->agent_instance_id == "device-agent-a" &&
+                         second_node->agent_instance_id == "device-agent-b",
+                     "Controller should retain separate ownership and inventory for every device node");
+
+        monotonic_now += 100ms;
+        unix_now_ms += 100;
+        ok &= Expect(first.Step().kind == AgentStepKind::kHeartbeatSent,
+                     "first device Agent should heartbeat independently");
+        ok &= Expect(controller.MarkStaleNodes(monotonic_now, 50ms) == 1,
+                     "only the silent device node should become stale");
+        const auto healthy = controller.GetNode("device-node-a");
+        const auto stale = controller.GetNode("device-node-b");
+        ok &= Expect(healthy.has_value() && healthy->health == NodeHealth::kHealthy &&
+                         stale.has_value() && stale->health == NodeHealth::kStale,
+                     "one Agent heartbeat must not refresh another device node");
+    }
+
+    server.Stop(0);
+    server.Join();
+    return ok;
+}
+
+} // namespace
+
+int main() {
+    const bool ok = TestSessionRetriesAndControllerRestart() && TestTwoDeviceAgentsUseOneController();
+    if (ok) {
+        std::cout << "agent_runtime_test: PASS\n";
+        return 0;
+    }
+    return 1;
+}

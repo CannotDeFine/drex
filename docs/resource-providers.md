@@ -2,11 +2,12 @@
 
 ## Scope
 
-The agent inventory layer discovers node-local hardware and converts it into
-the shared DReX resource model. It does not register nodes, send heartbeats,
-enforce allocations, or assign scheduling tiers automatically. Those concerns
-remain separate so discovery can be tested without a controller or privileged
-runtime.
+The Agent inventory layer discovers node-local hardware and converts it into
+the shared DReX resource model. Discovery itself does not register nodes, send
+heartbeats, enforce allocations, or assign scheduling tiers automatically.
+Those concerns remain separate so providers can be tested without a Controller
+or privileged runtime. The `drex-agent` process composes the collector with the
+bRPC Controller client after a complete inventory has been produced.
 
 The current provider integration covers Linux CPU and NVIDIA GPU inventory.
 NPU, FPGA, DPU, and ASIC remain valid control-plane kinds, but their real
@@ -29,8 +30,15 @@ enforces these boundaries:
 - an optional provider failure preserves the remaining inventory and emits a
   warning.
 
-The node agent should register the Linux CPU provider as required and the
-NVIDIA GPU provider as optional unless its deployment policy requires a GPU.
+The node Agent registers the Linux CPU provider as required and the NVIDIA GPU
+provider as optional. This lets the same executable run on GPU and CPU-only
+device nodes while retaining explicit warnings when GPU discovery is
+unavailable.
+
+Each Agent process generates a new opaque instance ID, registers its complete
+inventory, and then advances a heartbeat generation. Inventory from multiple
+device nodes is never merged inside an Agent; it is pooled only by the central
+Controller under distinct stable node IDs.
 
 ## Linux CPU provider
 

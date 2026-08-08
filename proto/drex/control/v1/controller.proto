@@ -123,6 +123,7 @@ message NodeRecord {
     NodeHealth health = 2;
     uint64 heartbeat_generation = 3;
     int64 last_heartbeat_unix_ms = 4;
+    string agent_instance_id = 5;
 }
 
 message ComputeRequirement {
@@ -204,6 +205,7 @@ message TaskRecord {
 message RegisterNodeRequest {
     NodeDescriptor node = 1;
     uint64 heartbeat_generation = 2;
+    string agent_instance_id = 3;
 }
 
 message RegisterNodeResponse {
@@ -213,6 +215,7 @@ message RegisterNodeResponse {
 message HeartbeatRequest {
     string node_id = 1;
     uint64 heartbeat_generation = 2;
+    string agent_instance_id = 3;
 }
 
 message HeartbeatResponse {

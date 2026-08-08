@@ -1,0 +1,75 @@
+#pragma once
+
+#include "agent/controller_client.h"
+#include "common/resource_model.h"
+
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <thread>
+
+namespace drex::agent {
+
+enum class AgentStepKind {
+    kRegistered,
+    kHeartbeatSent,
+    kRetry,
+};
+
+struct AgentStepResult {
+    AgentStepKind kind{AgentStepKind::kRetry};
+    ControllerCallResult call;
+};
+
+class AgentSession {
+  public:
+    AgentSession(resource::NodeDescriptor inventory, std::string agent_instance_id,
+                 ControllerClient &controller_client);
+
+    [[nodiscard]] AgentStepResult Step();
+    [[nodiscard]] bool registered() const;
+    [[nodiscard]] std::uint64_t heartbeat_generation() const;
+    [[nodiscard]] const std::string &node_id() const;
+    [[nodiscard]] const std::string &agent_instance_id() const;
+
+  private:
+    resource::NodeDescriptor inventory_;
+    std::string agent_instance_id_;
+    ControllerClient &controller_client_;
+    std::uint64_t heartbeat_generation_{1};
+    bool registered_{false};
+};
+
+struct AgentRuntimeOptions {
+    std::chrono::milliseconds heartbeat_interval{5'000};
+    std::chrono::milliseconds retry_interval{1'000};
+};
+
+class AgentRuntime {
+  public:
+    AgentRuntime(AgentSession &session, AgentRuntimeOptions options = {});
+    ~AgentRuntime();
+
+    AgentRuntime(const AgentRuntime &) = delete;
+    AgentRuntime &operator=(const AgentRuntime &) = delete;
+
+    [[nodiscard]] bool Start();
+    void Stop();
+
+  private:
+    void Run();
+
+    AgentSession &session_;
+    AgentRuntimeOptions options_;
+    std::mutex mutex_;
+    std::condition_variable wakeup_;
+    bool running_{false};
+    bool stop_requested_{false};
+    std::thread thread_;
+};
+
+[[nodiscard]] std::string GenerateAgentInstanceId();
+
+} // namespace drex::agent

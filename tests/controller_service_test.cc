@@ -40,6 +40,7 @@ ControllerServiceClock MakeClock(TimePoint *monotonic_now, std::int64_t *unix_no
 api::RegisterNodeRequest MakeRegisterNodeRequest() {
     api::RegisterNodeRequest request;
     request.set_heartbeat_generation(1);
+    request.set_agent_instance_id("agent-instance-a");
     auto *node = request.mutable_node();
     node->set_node_id("node-a");
     node->mutable_endpoint()->set_host("127.0.0.1");
@@ -101,6 +102,32 @@ bool TestControllerServiceLifecycle() {
                  "registered node should preserve its agent endpoint");
     ok &= Expect(register_response.node().last_heartbeat_unix_ms() == unix_now_ms,
                  "node heartbeat time should be converted to Unix milliseconds");
+    ok &= Expect(register_response.node().agent_instance_id() == "agent-instance-a",
+                 "registered node should expose its owning Agent instance");
+
+    api::RegisterNodeResponse registration_retry_response;
+    ok &= RegisterNode(&service, &registration_retry_response);
+    ok &= Expect(registration_retry_response.node().agent_instance_id() == "agent-instance-a",
+                 "registration retry from the same Agent instance should be idempotent");
+
+    api::HeartbeatRequest heartbeat_request;
+    heartbeat_request.set_node_id("node-a");
+    heartbeat_request.set_agent_instance_id("agent-instance-a");
+    heartbeat_request.set_heartbeat_generation(2);
+    api::HeartbeatResponse heartbeat_response;
+    brpc::Controller heartbeat_rpc;
+    service.Heartbeat(&heartbeat_rpc, &heartbeat_request, &heartbeat_response, nullptr);
+    ok &= Expect(!heartbeat_rpc.Failed() && heartbeat_response.node().heartbeat_generation() == 2,
+                 "owning Agent instance should advance its heartbeat generation");
+
+    api::HeartbeatRequest fenced_heartbeat = heartbeat_request;
+    fenced_heartbeat.set_agent_instance_id("agent-instance-old");
+    fenced_heartbeat.set_heartbeat_generation(3);
+    api::HeartbeatResponse fenced_response;
+    brpc::Controller fenced_rpc;
+    service.Heartbeat(&fenced_rpc, &fenced_heartbeat, &fenced_response, nullptr);
+    ok &= ExpectRpcError(fenced_rpc, api::ERROR_CODE_FAILED_PRECONDITION,
+                         "heartbeat from a different Agent instance should be fenced");
 
     const api::SubmitTaskRequest submit_request = MakeSubmitTaskRequest("task-a");
     api::SubmitTaskResponse submit_response;
