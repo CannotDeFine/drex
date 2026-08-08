@@ -56,6 +56,53 @@ configure_xsched_preload() {
     export XSCHED_AUTO_XQUEUE_BATCH_SIZE=${XSCHED_AUTO_XQUEUE_BATCH_SIZE:-8}
 }
 
+detect_gpu_perf() {
+    local gpu_name=""
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        gpu_name=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n 1 || true)
+    fi
+
+    case "${gpu_name}" in
+        *A100*) printf '%s' "${GPU_TRANSPARENT_CUDA_PERF_A100:-15.0}" ;;
+        *V100*) printf '%s' "${GPU_TRANSPARENT_CUDA_PERF_V100:-7.6}" ;;
+        *) printf '%s' "" ;;
+    esac
+}
+
+calibrate_xsched_utilization() {
+    if [[ "${GPU_TRANSPARENT_CUDA_CALIBRATE_UTILIZATION:-1}" != "1" ]]; then
+        return
+    fi
+    if [[ -z "${XSCHED_AUTO_XQUEUE_UTILIZATION:-}" ]]; then
+        return
+    fi
+
+    local requested="${XSCHED_AUTO_XQUEUE_UTILIZATION}"
+    local device_perf
+    device_perf=$(detect_gpu_perf)
+    if [[ -z "${device_perf}" ]]; then
+        echo "[gpu_transparent_cuda] calibration skipped: unknown GPU model" >&2
+        return
+    fi
+
+    local baseline_perf="${GPU_TRANSPARENT_CUDA_BASELINE_PERF:-${GPU_TRANSPARENT_CUDA_PERF_V100:-7.6}}"
+    local calibrated
+    calibrated=$(awk -v req="${requested}" -v base="${baseline_perf}" -v dev="${device_perf}" '
+        BEGIN {
+            if (req <= 0 || base <= 0 || dev <= 0) {
+                print req;
+                exit;
+            }
+            value = int(req * base / dev + 0.999999);
+            if (value < 1) value = 1;
+            if (value > 100) value = 100;
+            print value;
+        }')
+
+    export XSCHED_AUTO_XQUEUE_UTILIZATION="${calibrated}"
+    echo "[gpu_transparent_cuda] calibrated utilization: requested=${requested} internal=${calibrated} baseline_perf=${baseline_perf} device_perf=${device_perf}"
+}
+
 if [[ "${GPU_TRANSPARENT_CUDA_FORCE_REBUILD:-1}" == "1" ]]; then
     make -C "${TESTCASE_ROOT}" clean >/dev/null 2>&1 || true
 fi
@@ -68,6 +115,7 @@ fi
 
 if [[ "${GPU_TRANSPARENT_CUDA_ENABLE_XSCHED:-1}" == "1" ]]; then
     configure_xsched_preload
+    calibrate_xsched_utilization
 else
     unset XSCHED_SCHEDULER
     unset XSCHED_AUTO_XQUEUE
