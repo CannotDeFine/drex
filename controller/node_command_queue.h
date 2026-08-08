@@ -1,0 +1,104 @@
+#pragma once
+
+#include "controller/resource_controller.h"
+
+#include <bthread/condition_variable.h>
+#include <bthread/mutex.h>
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace drex::controller {
+
+enum class NodeCommandKind {
+    kLaunchTask,
+    kCancelTask,
+};
+
+enum class NodeCommandOutcome {
+    kApplied,
+    kRejected,
+};
+
+struct NodeCommand {
+    std::string command_id;
+    std::uint64_t sequence{0};
+    std::string node_id;
+    std::string agent_instance_id;
+    NodeCommandKind kind{NodeCommandKind::kLaunchTask};
+    Allocation allocation;
+};
+
+struct NodeCommandTarget {
+    std::string node_id;
+    std::string agent_instance_id;
+};
+
+struct NodeCommandAcknowledgement {
+    NodeCommandTarget target;
+    std::string command_id;
+    std::uint64_t sequence{0};
+    NodeCommandOutcome outcome{NodeCommandOutcome::kApplied};
+};
+
+enum class AcknowledgementClaimState {
+    kClaimed,
+    kDuplicate,
+    kMissing,
+    kConflict,
+    kInProgress,
+};
+
+struct AcknowledgementClaim {
+    AcknowledgementClaimState state{AcknowledgementClaimState::kMissing};
+    std::optional<NodeCommand> command;
+};
+
+class NodeCommandQueue {
+  public:
+    void EnqueueLaunch(const Allocation &allocation, const std::string &agent_instance_id);
+    void EnqueueCancel(const Allocation &allocation, const std::string &agent_instance_id);
+
+    [[nodiscard]] std::vector<NodeCommand> Poll(const NodeCommandTarget &target,
+                                                std::size_t max_commands,
+                                                std::chrono::milliseconds wait_timeout);
+
+    [[nodiscard]] AcknowledgementClaim ClaimAcknowledgement(
+        const NodeCommandAcknowledgement &acknowledgement);
+    void CompleteAcknowledgement(const std::string &command_id,
+                                 NodeCommandOutcome outcome);
+    void ReleaseAcknowledgement(const std::string &command_id);
+    void Discard(const std::string &command_id);
+
+  private:
+    struct PendingCommand {
+        NodeCommand command;
+        bool acknowledgement_in_progress{false};
+    };
+
+    struct CompletedCommand {
+        NodeCommand command;
+        NodeCommandOutcome outcome{NodeCommandOutcome::kApplied};
+    };
+
+    void Enqueue(NodeCommandKind kind, const Allocation &allocation,
+                 const std::string &agent_instance_id);
+    [[nodiscard]] std::vector<NodeCommand> SelectCommands(
+        const NodeCommandTarget &target, std::size_t max_commands) const;
+
+    bthread::Mutex mutex_;
+    bthread::ConditionVariable wakeup_;
+    std::map<std::string, std::deque<PendingCommand>> pending_by_node_;
+    std::map<std::string, CompletedCommand> completed_by_id_;
+    std::map<std::string, std::uint64_t> next_sequence_by_node_;
+    std::set<std::string> known_command_ids_;
+};
+
+} // namespace drex::controller

@@ -376,6 +376,29 @@ Status ResourceController::Heartbeat(const std::string &node_id, const std::stri
     return Status::Ok();
 }
 
+Status ResourceController::ValidateAgentSession(const std::string &node_id,
+                                                const std::string &agent_instance_id) const {
+    if (node_id.empty() || agent_instance_id.empty()) {
+        return Status::Error(StatusCode::kInvalidArgument,
+                             "node_id and agent_instance_id are required");
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto node = nodes_.find(node_id);
+    if (node == nodes_.end()) {
+        return Status::Error(StatusCode::kNotFound, "node is not registered");
+    }
+    if (node->second.agent_instance_id != agent_instance_id) {
+        return Status::Error(StatusCode::kFailedPrecondition,
+                             "node command request belongs to a different agent instance");
+    }
+    if (node->second.health != NodeHealth::kHealthy) {
+        return Status::Error(StatusCode::kFailedPrecondition,
+                             "stale node cannot poll commands");
+    }
+    return Status::Ok();
+}
+
 std::size_t ResourceController::MarkStaleNodes(TimePoint now, std::chrono::milliseconds heartbeat_timeout) {
     if (heartbeat_timeout <= std::chrono::milliseconds::zero()) {
         return 0;

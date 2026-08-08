@@ -17,6 +17,7 @@ add_library(drex::controller_core ALIAS drex_controller_core)
 
 add_library(drex_controller_service
     controller_service.cc
+    node_command_queue.cc
 )
 target_include_directories(drex_controller_service
     PUBLIC

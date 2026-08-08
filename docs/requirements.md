@@ -102,6 +102,10 @@ results.
 3. Real local GPU and CPU providers with atomic inventory collection.
 4. Controller bRPC registration, per-device Agent heartbeats, and safe inventory
    reconciliation for one Controller with multiple device nodes.
-5. Network topology graph and multi-node scheduling.
-6. Additional real providers and hardware-specific enforcement as devices
+5. Per-node outbound command pulling with fenced, at-least-once launch and
+   cancellation delivery.
+6. Agent process execution, isolation, local lease enforcement, and XSched
+   application.
+7. Network topology graph and multi-node scheduling.
+8. Additional real providers and hardware-specific enforcement as devices
    become available.

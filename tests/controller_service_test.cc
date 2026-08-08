@@ -6,8 +6,10 @@
 
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <iostream>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -37,26 +39,33 @@ ControllerServiceClock MakeClock(TimePoint *monotonic_now, std::int64_t *unix_no
     return clock;
 }
 
-api::RegisterNodeRequest MakeRegisterNodeRequest() {
+struct TestNodeIdentity {
+    std::string node_id{"node-a"};
+    std::string agent_instance_id{"agent-instance-a"};
+    std::uint32_t port{8063};
+    std::string gpu_id{"gpu-0"};
+};
+
+api::RegisterNodeRequest MakeRegisterNodeRequest(TestNodeIdentity identity = {}) {
     api::RegisterNodeRequest request;
     request.set_heartbeat_generation(1);
-    request.set_agent_instance_id("agent-instance-a");
+    request.set_agent_instance_id(identity.agent_instance_id);
     auto *node = request.mutable_node();
-    node->set_node_id("node-a");
+    node->set_node_id(identity.node_id);
     node->mutable_endpoint()->set_host("127.0.0.1");
-    node->mutable_endpoint()->set_port(8063);
+    node->mutable_endpoint()->set_port(identity.port);
     node->set_cpu_core_count(8);
-    node->set_memory_bytes(64 * 1024);
+    node->set_memory_bytes(64ULL * 1024ULL);
 
     auto *gpu = node->add_compute_resources();
-    gpu->set_resource_id("gpu-0");
+    gpu->set_resource_id(identity.gpu_id);
     gpu->set_kind(api::COMPUTE_KIND_GPU);
     gpu->set_vendor("NVIDIA");
     gpu->set_model("simulated-gpu");
     gpu->set_profile("gpu-medium");
     gpu->set_tier(api::COMPUTE_TIER_MEDIUM);
     (*gpu->mutable_labels())["backend"] = "simulated";
-    gpu->mutable_capacity()->set_memory_bytes(16 * 1024);
+    gpu->mutable_capacity()->set_memory_bytes(16ULL * 1024ULL);
     gpu->mutable_capacity()->set_compute_units(80);
     gpu->mutable_capacity()->set_utilization_percent(100);
     return request;
@@ -234,6 +243,267 @@ bool TestErrorsAndPendingSubmissionRetry() {
     return ok;
 }
 
+bool TestNodeCommandPullLifecycle() {
+    ResourceController controller;
+    TimePoint monotonic_now{};
+    std::int64_t unix_now_ms = 1'700'000'000'000;
+    ControllerServiceImpl service(controller, MakeClock(&monotonic_now, &unix_now_ms));
+    bool ok = true;
+
+    const api::RegisterNodeRequest register_a = MakeRegisterNodeRequest();
+    api::RegisterNodeResponse register_a_response;
+    brpc::Controller register_a_rpc;
+    service.RegisterNode(&register_a_rpc, &register_a, &register_a_response, nullptr);
+    ok &= Expect(!register_a_rpc.Failed(), "first command-pull node should register");
+
+    const api::RegisterNodeRequest register_b =
+        MakeRegisterNodeRequest({"node-b", "agent-instance-b", 8064, "gpu-1"});
+    api::RegisterNodeResponse register_b_response;
+    brpc::Controller register_b_rpc;
+    service.RegisterNode(&register_b_rpc, &register_b, &register_b_response, nullptr);
+    ok &= Expect(!register_b_rpc.Failed(), "second command-pull node should register");
+
+    const api::SubmitTaskRequest submit_a = MakeSubmitTaskRequest("pull-task-a");
+    api::SubmitTaskResponse submit_a_response;
+    brpc::Controller submit_a_rpc;
+    service.SubmitTask(&submit_a_rpc, &submit_a, &submit_a_response, nullptr);
+    ok &= Expect(!submit_a_rpc.Failed() &&
+                     submit_a_response.task().allocation().node_id() == "node-a",
+                 "first pulled task should allocate on the first node");
+
+    api::SubmitTaskRequest submit_b = MakeSubmitTaskRequest("pull-task-b");
+    submit_b.mutable_task()
+        ->mutable_resources()
+        ->mutable_compute_resources(0)
+        ->set_utilization_percent(60);
+    api::SubmitTaskResponse submit_b_response;
+    brpc::Controller submit_b_rpc;
+    service.SubmitTask(&submit_b_rpc, &submit_b, &submit_b_response, nullptr);
+    ok &= Expect(!submit_b_rpc.Failed() &&
+                     submit_b_response.task().allocation().node_id() == "node-b",
+                 "second task should allocate on the other node when node-a lacks capacity");
+
+    monotonic_now += 5s;
+    unix_now_ms += 5'000;
+    api::RenewLeaseRequest renew_b;
+    renew_b.set_task_id("pull-task-b");
+    renew_b.set_lease_generation(submit_b_response.task().allocation().lease().generation());
+    renew_b.set_lease_duration_ms(40'000);
+    api::RenewLeaseResponse renew_b_response;
+    brpc::Controller renew_b_rpc;
+    service.RenewLease(&renew_b_rpc, &renew_b, &renew_b_response, nullptr);
+    ok &= Expect(!renew_b_rpc.Failed(), "queued task lease should renew before delivery");
+
+    auto poll = [&service](const TestNodeIdentity &identity,
+                           std::uint32_t wait_timeout_ms,
+                           api::PollNodeCommandsResponse *response,
+                           brpc::Controller *rpc) {
+        api::PollNodeCommandsRequest request;
+        request.set_node_id(identity.node_id);
+        request.set_agent_instance_id(identity.agent_instance_id);
+        request.set_max_commands(4);
+        request.set_wait_timeout_ms(wait_timeout_ms);
+        service.PollNodeCommands(rpc, &request, response, nullptr);
+    };
+
+    api::PollNodeCommandsResponse node_a_commands;
+    brpc::Controller node_a_poll_rpc;
+    poll({}, 0, &node_a_commands, &node_a_poll_rpc);
+    ok &= Expect(!node_a_poll_rpc.Failed() && node_a_commands.commands_size() == 1 &&
+                     node_a_commands.commands(0).launch_task().allocation().task_id() ==
+                         "pull-task-a",
+                 "node-a should receive only its launch command");
+
+    api::PollNodeCommandsResponse node_b_commands;
+    brpc::Controller node_b_poll_rpc;
+    poll({"node-b", "agent-instance-b", 8064, "gpu-1"}, 0, &node_b_commands,
+         &node_b_poll_rpc);
+    ok &= Expect(!node_b_poll_rpc.Failed() && node_b_commands.commands_size() == 1 &&
+                     node_b_commands.commands(0).launch_task().allocation().task_id() ==
+                         "pull-task-b",
+                 "node-b should receive only its launch command");
+    ok &= Expect(node_b_commands.commands(0)
+                         .launch_task()
+                         .allocation()
+                         .lease()
+                         .expires_at_unix_ms() == unix_now_ms + 40'000,
+                 "redelivered launch should contain the latest renewed lease deadline");
+
+    api::PollNodeCommandsResponse redelivery;
+    brpc::Controller redelivery_rpc;
+    poll({}, 0, &redelivery, &redelivery_rpc);
+    ok &= Expect(!redelivery_rpc.Failed() && redelivery.commands_size() == 1 &&
+                     redelivery.commands(0).command_id() ==
+                         node_a_commands.commands(0).command_id() &&
+                     redelivery.commands(0).sequence() == node_a_commands.commands(0).sequence(),
+                 "unacknowledged launch should be redelivered with the same identity");
+
+    api::PollNodeCommandsResponse fenced_commands;
+    brpc::Controller fenced_poll_rpc;
+    poll({"node-a", "agent-instance-old", 8063, "gpu-0"}, 0, &fenced_commands,
+         &fenced_poll_rpc);
+    ok &= ExpectRpcError(fenced_poll_rpc, api::ERROR_CODE_FAILED_PRECONDITION,
+                         "an old Agent instance must not pull node commands");
+
+    api::AckNodeCommandRequest launch_ack;
+    launch_ack.set_node_id("node-a");
+    launch_ack.set_agent_instance_id("agent-instance-a");
+    launch_ack.set_command_id(node_a_commands.commands(0).command_id());
+    launch_ack.set_sequence(node_a_commands.commands(0).sequence());
+    launch_ack.set_result(api::NODE_COMMAND_RESULT_APPLIED);
+    launch_ack.set_message("fake executor started task");
+    api::AckNodeCommandResponse launch_ack_response;
+    brpc::Controller launch_ack_rpc;
+    service.AckNodeCommand(&launch_ack_rpc, &launch_ack, &launch_ack_response, nullptr);
+    ok &= Expect(!launch_ack_rpc.Failed() && !launch_ack_response.duplicate(),
+                 "first launch acknowledgement should be applied");
+    const auto running_task = controller.GetTask("pull-task-a");
+    ok &= Expect(running_task.has_value() &&
+                     running_task->state == drex::controller::TaskState::kRunning,
+                 "applied launch acknowledgement should move the task to running");
+
+    api::AckNodeCommandResponse duplicate_ack_response;
+    brpc::Controller duplicate_ack_rpc;
+    service.AckNodeCommand(&duplicate_ack_rpc, &launch_ack, &duplicate_ack_response,
+                           nullptr);
+    ok &= Expect(!duplicate_ack_rpc.Failed() && duplicate_ack_response.duplicate(),
+                 "repeated launch acknowledgement should be idempotent");
+
+    api::PollNodeCommandsResponse cancellation_commands;
+    brpc::Controller cancellation_poll_rpc;
+    std::promise<void> poll_started;
+    auto poll_started_future = poll_started.get_future();
+    std::thread waiting_poll([&]() {
+        poll_started.set_value();
+        poll({}, 2'000, &cancellation_commands, &cancellation_poll_rpc);
+    });
+    poll_started_future.wait();
+
+    api::CancelTaskRequest cancel_request;
+    cancel_request.set_task_id("pull-task-a");
+    api::CancelTaskResponse cancel_response;
+    brpc::Controller cancel_rpc;
+    service.CancelTask(&cancel_rpc, &cancel_request, &cancel_response, nullptr);
+    waiting_poll.join();
+    ok &= Expect(!cancel_rpc.Failed() &&
+                     cancel_response.task().state() == api::TASK_STATE_CANCELED,
+                 "client cancellation should update Controller task state");
+    ok &= Expect(!cancellation_poll_rpc.Failed() &&
+                     cancellation_commands.commands_size() == 1 &&
+                     cancellation_commands.commands(0).has_cancel_task() &&
+                     cancellation_commands.commands(0).sequence() >
+                         node_a_commands.commands(0).sequence(),
+                 "cancellation should wake the node's long poll with a later command");
+
+    api::AckNodeCommandRequest cancel_ack;
+    cancel_ack.set_node_id("node-a");
+    cancel_ack.set_agent_instance_id("agent-instance-a");
+    cancel_ack.set_command_id(cancellation_commands.commands(0).command_id());
+    cancel_ack.set_sequence(cancellation_commands.commands(0).sequence());
+    cancel_ack.set_result(api::NODE_COMMAND_RESULT_REJECTED);
+    cancel_ack.set_message("fake executor could not stop task yet");
+    api::AckNodeCommandResponse rejected_cancel_response;
+    brpc::Controller rejected_cancel_rpc;
+    service.AckNodeCommand(&rejected_cancel_rpc, &cancel_ack,
+                           &rejected_cancel_response, nullptr);
+    ok &= ExpectRpcError(rejected_cancel_rpc, api::ERROR_CODE_FAILED_PRECONDITION,
+                         "rejected cancellation should remain pending");
+
+    api::PollNodeCommandsResponse cancellation_retry;
+    brpc::Controller cancellation_retry_rpc;
+    poll({}, 0, &cancellation_retry, &cancellation_retry_rpc);
+    ok &= Expect(!cancellation_retry_rpc.Failed() &&
+                     cancellation_retry.commands_size() == 1 &&
+                     cancellation_retry.commands(0).command_id() ==
+                         cancellation_commands.commands(0).command_id(),
+                 "rejected cancellation should be redelivered unchanged");
+
+    const auto heartbeat_b =
+        controller.Heartbeat("node-b", "agent-instance-b", 2, monotonic_now);
+    ok &= Expect(heartbeat_b.ok(), "second node should remain healthy during restart test");
+    ok &= Expect(controller.MarkStaleNodes(monotonic_now, 1s) == 1,
+                 "only the silent first Agent instance should become stale");
+    const api::RegisterNodeRequest replacement_a =
+        MakeRegisterNodeRequest({"node-a", "agent-instance-a2", 8063, "gpu-0"});
+    api::RegisterNodeResponse replacement_a_response;
+    brpc::Controller replacement_a_rpc;
+    service.RegisterNode(&replacement_a_rpc, &replacement_a,
+                         &replacement_a_response, nullptr);
+    ok &= Expect(!replacement_a_rpc.Failed(),
+                 "replacement Agent should register after its predecessor becomes stale");
+
+    api::PollNodeCommandsResponse replacement_commands;
+    brpc::Controller replacement_poll_rpc;
+    poll({"node-a", "agent-instance-a2", 8063, "gpu-0"}, 0,
+         &replacement_commands, &replacement_poll_rpc);
+    ok &= Expect(!replacement_poll_rpc.Failed() &&
+                     replacement_commands.commands_size() == 1 &&
+                     replacement_commands.commands(0).command_id() ==
+                         cancellation_commands.commands(0).command_id() &&
+                     replacement_commands.commands(0).agent_instance_id() ==
+                         "agent-instance-a2",
+                 "replacement Agent should inherit the node's pending cancellation");
+
+    cancel_ack.set_agent_instance_id("agent-instance-a2");
+    cancel_ack.set_result(api::NODE_COMMAND_RESULT_APPLIED);
+    api::AckNodeCommandResponse applied_cancel_response;
+    brpc::Controller applied_cancel_rpc;
+    service.AckNodeCommand(&applied_cancel_rpc, &cancel_ack, &applied_cancel_response,
+                           nullptr);
+    ok &= Expect(!applied_cancel_rpc.Failed(),
+                 "applied cancellation acknowledgement should remove the command");
+
+    const api::SubmitTaskRequest rejected_submit =
+        MakeSubmitTaskRequest("pull-task-rejected");
+    api::SubmitTaskResponse rejected_submit_response;
+    brpc::Controller rejected_submit_rpc;
+    service.SubmitTask(&rejected_submit_rpc, &rejected_submit,
+                       &rejected_submit_response, nullptr);
+    ok &= Expect(!rejected_submit_rpc.Failed(),
+                 "released node capacity should accept another queued task");
+
+    api::PollNodeCommandsResponse rejected_launch_commands;
+    brpc::Controller rejected_launch_poll_rpc;
+    poll({"node-a", "agent-instance-a2", 8063, "gpu-0"}, 0,
+         &rejected_launch_commands, &rejected_launch_poll_rpc);
+    ok &= Expect(!rejected_launch_poll_rpc.Failed() &&
+                     rejected_launch_commands.commands_size() == 1 &&
+                     rejected_launch_commands.commands(0).has_launch_task(),
+                 "newly allocated task should produce another launch command");
+    if (rejected_launch_commands.commands_size() == 1) {
+        api::AckNodeCommandRequest rejected_launch_ack;
+        rejected_launch_ack.set_node_id("node-a");
+        rejected_launch_ack.set_agent_instance_id("agent-instance-a2");
+        rejected_launch_ack.set_command_id(
+            rejected_launch_commands.commands(0).command_id());
+        rejected_launch_ack.set_sequence(rejected_launch_commands.commands(0).sequence());
+        rejected_launch_ack.set_result(api::NODE_COMMAND_RESULT_REJECTED);
+        rejected_launch_ack.set_message("fake executor rejected launch");
+        api::AckNodeCommandResponse rejected_launch_ack_response;
+        brpc::Controller rejected_launch_ack_rpc;
+        service.AckNodeCommand(&rejected_launch_ack_rpc, &rejected_launch_ack,
+                               &rejected_launch_ack_response, nullptr);
+        const auto rejected_task = controller.GetTask("pull-task-rejected");
+        ok &= Expect(!rejected_launch_ack_rpc.Failed() && rejected_task.has_value() &&
+                         rejected_task->state == drex::controller::TaskState::kFailed &&
+                         !rejected_task->allocation.has_value(),
+                     "rejected launch should fail the task and release its allocation");
+    }
+
+    monotonic_now += 40s;
+    unix_now_ms += 40'000;
+    api::PollNodeCommandsResponse expired_commands;
+    brpc::Controller expired_poll_rpc;
+    poll({"node-b", "agent-instance-b", 8064, "gpu-1"}, 0, &expired_commands,
+         &expired_poll_rpc);
+    const auto expired_task = controller.GetTask("pull-task-b");
+    ok &= Expect(!expired_poll_rpc.Failed() && expired_commands.commands_size() == 0 &&
+                     expired_task.has_value() &&
+                     expired_task->state == drex::controller::TaskState::kExpired,
+                 "launch must not be delivered at its exact lease deadline");
+    return ok;
+}
+
 bool TestBrpcRoundTrip() {
     ResourceController controller;
     TimePoint monotonic_now{};
@@ -276,6 +546,19 @@ bool TestBrpcRoundTrip() {
         ok &= Expect(!submit_rpc.Failed() && submit_response.task().state() == api::TASK_STATE_ALLOCATED,
                      "task submission should cross the real bRPC transport: " + submit_rpc.ErrorText());
 
+        api::PollNodeCommandsRequest poll_request;
+        poll_request.set_node_id("node-a");
+        poll_request.set_agent_instance_id("agent-instance-a");
+        poll_request.set_max_commands(1);
+        poll_request.set_wait_timeout_ms(0);
+        api::PollNodeCommandsResponse poll_response;
+        brpc::Controller poll_rpc;
+        stub.PollNodeCommands(&poll_rpc, &poll_request, &poll_response, nullptr);
+        ok &= Expect(!poll_rpc.Failed() && poll_response.commands_size() == 1 &&
+                         poll_response.commands(0).has_launch_task(),
+                     "node command pull should cross the real bRPC transport: " +
+                         poll_rpc.ErrorText());
+
         api::GetTaskRequest missing_request;
         missing_request.set_task_id("missing-network-task");
         api::GetTaskResponse missing_response;
@@ -293,7 +576,8 @@ bool TestBrpcRoundTrip() {
 } // namespace
 
 int main() {
-    const bool ok = TestControllerServiceLifecycle() && TestErrorsAndPendingSubmissionRetry() && TestBrpcRoundTrip();
+    const bool ok = TestControllerServiceLifecycle() && TestErrorsAndPendingSubmissionRetry() &&
+                    TestNodeCommandPullLifecycle() && TestBrpcRoundTrip();
     if (ok) {
         std::cout << "controller_service_test: PASS\n";
         return 0;

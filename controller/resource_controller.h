@@ -183,6 +183,8 @@ class ResourceController {
                         std::uint64_t heartbeat_generation, TimePoint now);
     Status Heartbeat(const std::string &node_id, const std::string &agent_instance_id,
                      std::uint64_t heartbeat_generation, TimePoint now);
+    [[nodiscard]] Status ValidateAgentSession(const std::string &node_id,
+                                              const std::string &agent_instance_id) const;
     std::size_t MarkStaleNodes(TimePoint now, std::chrono::milliseconds heartbeat_timeout);
 
     Status SubmitTask(const TaskSpec &task);

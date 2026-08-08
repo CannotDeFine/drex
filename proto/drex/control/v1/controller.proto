@@ -16,6 +16,8 @@ service ControllerService {
     rpc CancelTask(CancelTaskRequest) returns (CancelTaskResponse);
     rpc RenewLease(RenewLeaseRequest) returns (RenewLeaseResponse);
     rpc ReportTaskState(ReportTaskStateRequest) returns (ReportTaskStateResponse);
+    rpc PollNodeCommands(PollNodeCommandsRequest) returns (PollNodeCommandsResponse);
+    rpc AckNodeCommand(AckNodeCommandRequest) returns (AckNodeCommandResponse);
 }
 
 // ErrorCode values are carried by brpc::Controller::ErrorCode(). Keep these
@@ -74,6 +76,12 @@ enum NetworkKind {
     NETWORK_KIND_PCIE = 4;
     NETWORK_KIND_CXL = 5;
     NETWORK_KIND_CUSTOM = 6;
+}
+
+enum NodeCommandResult {
+    NODE_COMMAND_RESULT_UNSPECIFIED = 0;
+    NODE_COMMAND_RESULT_APPLIED = 1;
+    NODE_COMMAND_RESULT_REJECTED = 2;
 }
 
 message AgentEndpoint {
@@ -266,4 +274,50 @@ message ReportTaskStateRequest {
 
 message ReportTaskStateResponse {
     TaskRecord task = 1;
+}
+
+message LaunchTaskCommand {
+    Allocation allocation = 1;
+}
+
+message CancelTaskCommand {
+    string task_id = 1;
+    string allocation_id = 2;
+    uint64 lease_generation = 3;
+}
+
+message NodeCommand {
+    string command_id = 1;
+    uint64 sequence = 2;
+    string node_id = 3;
+    string agent_instance_id = 4;
+    oneof payload {
+        LaunchTaskCommand launch_task = 10;
+        CancelTaskCommand cancel_task = 11;
+    }
+}
+
+message PollNodeCommandsRequest {
+    string node_id = 1;
+    string agent_instance_id = 2;
+    uint32 max_commands = 3;
+    uint32 wait_timeout_ms = 4;
+}
+
+message PollNodeCommandsResponse {
+    repeated NodeCommand commands = 1;
+}
+
+message AckNodeCommandRequest {
+    string node_id = 1;
+    string agent_instance_id = 2;
+    string command_id = 3;
+    uint64 sequence = 4;
+    NodeCommandResult result = 5;
+    string message = 6;
+}
+
+message AckNodeCommandResponse {
+    uint64 acknowledged_sequence = 1;
+    bool duplicate = 2;
 }

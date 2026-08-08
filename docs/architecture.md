@@ -17,7 +17,7 @@ transport behavior, errors, clients, and servers remain bRPC-native.
                          resource-pool node
 drex-client ----------> drex-controller
                               |  |  |
-               registration, heartbeat, allocation, task state
+             registration, heartbeat, command pull, task state
                               |  |  |
                          +----+  |  +----+
                          v       v       v
@@ -44,6 +44,10 @@ The controller owns cluster-wide state:
 - task admission and placement;
 - allocation leases and resource accounting;
 - task state transitions and failure recovery.
+
+It also owns a per-node command queue. Agents pull launch and cancellation
+intent over an outbound bRPC long poll, so task dispatch does not require the
+Controller or Client to open an inbound connection to a device node.
 
 The controller must not manipulate a worker's local cgroups or device runtime.
 It records desired allocation and delegates enforcement to the agent.
@@ -140,8 +144,11 @@ The first controller runtime is implemented in `controller/`. It combines an
 in-memory, thread-safe domain core with a bRPC adapter for the public
 `drex.control.v1.ControllerService` contract. The `drex-controller` process
 serves node registration and heartbeats, task submission and lookup, lease
-renewal, cancellation, and agent task-state reports. A maintenance loop marks
-silent nodes stale and expires allocation leases.
+renewal, cancellation, agent task-state reports, and per-node command polling.
+Launch commands remain pending until acknowledged and are redelivered with a
+stable ID and sequence. Cancellation wakes the target node's long poll. A
+maintenance loop marks silent nodes stale and expires allocation leases. The
+Agent pull loop and executor are not connected yet.
 
 The first Agent runtime is implemented in `agent/`. A provider interface and
 atomic collector merge node-local capacity without depending on the Controller

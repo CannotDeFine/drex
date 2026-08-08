@@ -5,6 +5,7 @@
 
 #include <charconv>
 #include <chrono>
+#include <cstddef>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -14,6 +15,9 @@ namespace drex::controller {
 namespace {
 
 namespace api = ::drex::control::v1;
+
+constexpr std::uint32_t kMaximumPolledCommands = 16;
+constexpr std::uint32_t kMaximumPollWaitMilliseconds = 30'000;
 
 Status InvalidArgument(std::string message) {
     return Status::Error(StatusCode::kInvalidArgument, std::move(message));
@@ -542,6 +546,23 @@ void AllocationToProto(const Allocation &input, TimePoint monotonic_now, std::in
     }
 }
 
+void NodeCommandToProto(const NodeCommand &input, TimePoint monotonic_now,
+                        std::int64_t unix_now_ms, api::NodeCommand *output) {
+    output->set_command_id(input.command_id);
+    output->set_sequence(input.sequence);
+    output->set_node_id(input.node_id);
+    output->set_agent_instance_id(input.agent_instance_id);
+    if (input.kind == NodeCommandKind::kLaunchTask) {
+        AllocationToProto(input.allocation, monotonic_now, unix_now_ms,
+                          output->mutable_launch_task()->mutable_allocation());
+        return;
+    }
+    auto *cancel = output->mutable_cancel_task();
+    cancel->set_task_id(input.allocation.task_id);
+    cancel->set_allocation_id(input.allocation.allocation_id);
+    cancel->set_lease_generation(input.allocation.lease.generation);
+}
+
 void TaskToProto(const TaskSnapshot &input, TimePoint monotonic_now, std::int64_t unix_now_ms, api::TaskRecord *output) {
     TaskSpecToProto(input.spec, output->mutable_spec());
     output->set_state(ToProto(input.state));
@@ -681,6 +702,14 @@ void ControllerServiceImpl::SubmitTask(google::protobuf::RpcController *rpc_cont
         FailInternal(rpc_controller, "allocated task is missing from controller state");
         return;
     }
+    if (snapshot->state == TaskState::kAllocated && snapshot->allocation.has_value()) {
+        const auto node = controller_.GetNode(snapshot->allocation->node_id);
+        if (!node.has_value()) {
+            FailInternal(rpc_controller, "allocated task belongs to a missing node");
+            return;
+        }
+        command_queue_.EnqueueLaunch(*snapshot->allocation, node->agent_instance_id);
+    }
     TaskToProto(*snapshot, now.monotonic, now.unix_ms, response->mutable_task());
 }
 
@@ -711,10 +740,23 @@ void ControllerServiceImpl::CancelTask(google::protobuf::RpcController *rpc_cont
         FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT, "cancel-task request and response are required");
         return;
     }
+    const auto task_before_cancel = controller_.GetTask(request->task_id());
+    std::optional<Allocation> allocation;
+    std::string agent_instance_id;
+    if (task_before_cancel.has_value() && task_before_cancel->allocation.has_value()) {
+        allocation = task_before_cancel->allocation;
+        const auto node = controller_.GetNode(allocation->node_id);
+        if (node.has_value()) {
+            agent_instance_id = node->agent_instance_id;
+        }
+    }
     const Status status = controller_.CancelTask(request->task_id(), "canceled by client");
     if (!status.ok()) {
         FailRpc(rpc_controller, status);
         return;
+    }
+    if (allocation.has_value() && !agent_instance_id.empty()) {
+        command_queue_.EnqueueCancel(*allocation, agent_instance_id);
     }
     const auto snapshot = controller_.GetTask(request->task_id());
     if (!snapshot.has_value()) {
@@ -781,6 +823,148 @@ void ControllerServiceImpl::ReportTaskState(google::protobuf::RpcController *rpc
         return;
     }
     TaskToProto(*snapshot, now.monotonic, now.unix_ms, response->mutable_task());
+}
+
+void ControllerServiceImpl::PollNodeCommands(
+    google::protobuf::RpcController *rpc_controller,
+    const api::PollNodeCommandsRequest *request,
+    api::PollNodeCommandsResponse *response, google::protobuf::Closure *done) {
+    brpc::ClosureGuard done_guard(done);
+    if (request == nullptr || response == nullptr || request->node_id().empty() ||
+        request->agent_instance_id().empty() || request->max_commands() == 0 ||
+        request->max_commands() > kMaximumPolledCommands ||
+        request->wait_timeout_ms() > kMaximumPollWaitMilliseconds) {
+        FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT,
+                "node_id, agent_instance_id, max_commands 1..16, and wait_timeout_ms <= 30000 are required");
+        return;
+    }
+    Status status =
+        controller_.ValidateAgentSession(request->node_id(), request->agent_instance_id());
+    if (!status.ok()) {
+        FailRpc(rpc_controller, status);
+        return;
+    }
+
+    CurrentTime now = Now();
+    controller_.ExpireLeases(now.monotonic);
+    const NodeCommandTarget target{request->node_id(), request->agent_instance_id()};
+    const auto commands = command_queue_.Poll(
+        target, request->max_commands(),
+        std::chrono::milliseconds(request->wait_timeout_ms()));
+
+    status = controller_.ValidateAgentSession(request->node_id(), request->agent_instance_id());
+    if (!status.ok()) {
+        FailRpc(rpc_controller, status);
+        return;
+    }
+    now = Now();
+    controller_.ExpireLeases(now.monotonic);
+    for (const auto &command : commands) {
+        NodeCommand delivery = command;
+        if (command.kind == NodeCommandKind::kLaunchTask) {
+            const auto task = controller_.GetTask(command.allocation.task_id);
+            const bool current = task.has_value() && task->allocation.has_value() &&
+                                 (task->state == TaskState::kAllocated ||
+                                  task->state == TaskState::kRunning) &&
+                                 task->allocation->allocation_id == command.allocation.allocation_id &&
+                                 task->allocation->lease.generation ==
+                                     command.allocation.lease.generation &&
+                                 now.monotonic < task->allocation->lease.expires_at;
+            if (!current) {
+                command_queue_.Discard(command.command_id);
+                continue;
+            }
+            delivery.allocation = *task->allocation;
+        }
+        NodeCommandToProto(delivery, now.monotonic, now.unix_ms,
+                           response->add_commands());
+    }
+}
+
+void ControllerServiceImpl::AckNodeCommand(
+    google::protobuf::RpcController *rpc_controller,
+    const api::AckNodeCommandRequest *request,
+    api::AckNodeCommandResponse *response, google::protobuf::Closure *done) {
+    brpc::ClosureGuard done_guard(done);
+    if (request == nullptr || response == nullptr || request->node_id().empty() ||
+        request->agent_instance_id().empty() || request->command_id().empty() ||
+        request->sequence() == 0 ||
+        request->result() == api::NODE_COMMAND_RESULT_UNSPECIFIED) {
+        FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT,
+                "node, agent instance, command identity, sequence, and result are required");
+        return;
+    }
+    if (request->result() != api::NODE_COMMAND_RESULT_APPLIED &&
+        request->result() != api::NODE_COMMAND_RESULT_REJECTED) {
+        FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT,
+                "node command result is invalid");
+        return;
+    }
+    Status status =
+        controller_.ValidateAgentSession(request->node_id(), request->agent_instance_id());
+    if (!status.ok()) {
+        FailRpc(rpc_controller, status);
+        return;
+    }
+
+    const NodeCommandOutcome outcome =
+        request->result() == api::NODE_COMMAND_RESULT_APPLIED
+            ? NodeCommandOutcome::kApplied
+            : NodeCommandOutcome::kRejected;
+    const NodeCommandAcknowledgement acknowledgement{
+        {request->node_id(), request->agent_instance_id()}, request->command_id(), request->sequence(), outcome};
+    const AcknowledgementClaim claim =
+        command_queue_.ClaimAcknowledgement(acknowledgement);
+    if (claim.state == AcknowledgementClaimState::kDuplicate) {
+        response->set_acknowledged_sequence(request->sequence());
+        response->set_duplicate(true);
+        return;
+    }
+    if (claim.state == AcknowledgementClaimState::kMissing) {
+        FailRpc(rpc_controller, api::ERROR_CODE_NOT_FOUND, "node command is not pending");
+        return;
+    }
+    if (claim.state == AcknowledgementClaimState::kConflict) {
+        FailRpc(rpc_controller, api::ERROR_CODE_FAILED_PRECONDITION,
+                "node command acknowledgement does not match its delivery");
+        return;
+    }
+    if (claim.state == AcknowledgementClaimState::kInProgress || !claim.command.has_value()) {
+        FailRpc(rpc_controller, api::ERROR_CODE_FAILED_PRECONDITION,
+                "node command acknowledgement is already in progress");
+        return;
+    }
+
+    const NodeCommand &command = *claim.command;
+    if (command.kind == NodeCommandKind::kCancelTask &&
+        outcome == NodeCommandOutcome::kRejected) {
+        command_queue_.ReleaseAcknowledgement(command.command_id);
+        FailRpc(rpc_controller, api::ERROR_CODE_FAILED_PRECONDITION,
+                "a rejected cancellation remains pending for retry");
+        return;
+    }
+    if (command.kind == NodeCommandKind::kLaunchTask) {
+        const TaskState state = outcome == NodeCommandOutcome::kApplied
+                                    ? TaskState::kRunning
+                                    : TaskState::kFailed;
+        const std::string message = request->message().empty()
+                                        ? (outcome == NodeCommandOutcome::kApplied
+                                               ? "node command applied"
+                                               : "node command rejected")
+                                        : request->message();
+        status = controller_.ReportTaskState(command.allocation.task_id,
+                                             command.allocation.lease.generation, state,
+                                             Now().monotonic, message);
+        if (!status.ok()) {
+            command_queue_.ReleaseAcknowledgement(command.command_id);
+            FailRpc(rpc_controller, status);
+            return;
+        }
+    }
+
+    command_queue_.CompleteAcknowledgement(command.command_id, outcome);
+    response->set_acknowledged_sequence(command.sequence);
+    response->set_duplicate(false);
 }
 
 } // namespace drex::controller

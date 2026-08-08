@@ -11,6 +11,8 @@ Controller、Agent 和 Client 三层架构，并独立实现资源发现、准�
 - `drex-agent` 在通告的节点端点提供版本化的
   `drex.agent.v1.AgentService` 状态接口；
 - Controller 支持节点注册与健康状态、任务生命周期、资源放置和租约回收；
+- Controller 提供按设备节点隔离的长轮询指令队列，支持 launch/cancel
+  至少一次投递和幂等确认；
 - 资源模型覆盖 CPU、GPU、NPU、FPGA、DPU、ASIC 和自定义算力；
 - 网络通道作为可核算资源参与放置；
 - Agent Provider 层可以发现 Linux CPU 和 NVIDIA GPU；
@@ -18,8 +20,9 @@ Controller、Agent 和 Client 三层架构，并独立实现资源发现、准�
   XSched 透明调度启动配置；
 - 标准、sanitizer、静态分析和仓库策略统一由 `scripts/check.sh` 执行。
 
-Client、任务执行与隔离、持久化、高可用和网络带宽强制执行仍是后续功能。
-XSched 适配边界已经建立，但要等 Agent 执行器实现后才会真正应用到任务子进程。
+Client、Agent 指令拉取循环、任务执行与隔离、持久化、高可用和网络带宽强制
+执行仍是后续功能。XSched 适配边界已经建立，但要等 Agent 执行器实现后才会
+真正应用到任务子进程。
 仓库不保留旧远程执行服务或迁移期客户端，以免形成第二套架构。
 
 ## 目录结构
@@ -66,9 +69,10 @@ cmake --preset standard -DRPC_THIRD_PARTY_PREFIX=/path/to/install
   --maintenance_interval_ms=1000
 ```
 
-Controller 提供节点注册、心跳、任务提交与查询、取消、租约续期和任务状态
-上报。节点失联检查和租约过期由维护线程周期执行。状态目前保存在内存中，
-不要将当前进程暴露到不可信网络。
+Controller 提供节点注册、心跳、任务提交与查询、取消、租约续期、任务状态
+上报，以及 Agent 使用的 `PollNodeCommands`/`AckNodeCommand`。节点失联检查和
+租约过期由维护线程周期执行。状态目前保存在内存中，不要将当前进程暴露到
+不可信网络。
 
 ## 运行多个设备 Agent
 

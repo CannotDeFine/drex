@@ -1,5 +1,6 @@
 #pragma once
 
+#include "controller/node_command_queue.h"
 #include "controller/resource_controller.h"
 #include "drex/control/v1/controller.pb.h"
 
@@ -48,6 +49,14 @@ class ControllerServiceImpl final : public ::drex::control::v1::ControllerServic
                          const ::drex::control::v1::ReportTaskStateRequest *request,
                          ::drex::control::v1::ReportTaskStateResponse *response,
                          google::protobuf::Closure *done) override;
+    void PollNodeCommands(google::protobuf::RpcController *rpc_controller,
+                          const ::drex::control::v1::PollNodeCommandsRequest *request,
+                          ::drex::control::v1::PollNodeCommandsResponse *response,
+                          google::protobuf::Closure *done) override;
+    void AckNodeCommand(google::protobuf::RpcController *rpc_controller,
+                        const ::drex::control::v1::AckNodeCommandRequest *request,
+                        ::drex::control::v1::AckNodeCommandResponse *response,
+                        google::protobuf::Closure *done) override;
 
   private:
     struct CurrentTime {
@@ -59,6 +68,7 @@ class ControllerServiceImpl final : public ::drex::control::v1::ControllerServic
 
     ResourceController &controller_;
     ControllerServiceClock clock_;
+    NodeCommandQueue command_queue_;
 };
 
 } // namespace drex::controller

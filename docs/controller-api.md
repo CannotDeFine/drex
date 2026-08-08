@@ -39,6 +39,33 @@ no node currently satisfies a task, the task remains pending and the call
 returns `ERROR_CODE_RESOURCE_EXHAUSTED`; an identical retry may allocate it
 after capacity becomes available.
 
+## Node command pull
+
+Device Agents obtain execution intent through `PollNodeCommands`; Clients do
+not connect directly to device nodes. The RPC is a bounded unary long poll. A
+request supplies the registered `node_id`, current `agent_instance_id`, a batch
+limit from 1 through 16, and a wait of at most 30 seconds. Heartbeats remain a
+separate RPC so a waiting command request cannot delay node health updates.
+
+Each command has a stable `command_id` and a sequence that increases within one
+node. Launch commands carry the complete allocation. If its lease is renewed
+while queued, delivery uses the latest deadline. A launch at or after its exact
+lease deadline is discarded and the task expires. Cancellation uses the same
+queue and wakes a waiting poll.
+
+Delivery is at least once. Until `AckNodeCommand` succeeds, repeated polls
+return the same command ID and sequence. An identical acknowledgement is
+idempotent. Applying a launch moves the task to running; rejecting it fails the
+task and releases its allocation. A rejected cancellation remains queued for
+retry. Polls and acknowledgements from an Agent instance other than the current
+node owner are fenced. When a stale Agent is replaced, its unacknowledged node
+commands are retained and retargeted to the newly registered instance.
+
+The queue currently lives in Controller memory. This slice deliberately stops
+at the Controller boundary: `drex-agent` does not yet run the pull loop or
+execute these commands. Authentication must be added before remote execution is
+enabled; node and instance IDs provide fencing, not identity proof.
+
 ## Compute resource semantics
 
 A task requests node memory, a number of CPU cores, and zero or more compute
@@ -162,6 +189,11 @@ server semantics: an older v1 Agent that omits them receives
 `ERROR_CODE_INVALID_ARGUMENT` and must be upgraded. No existing field was
 renumbered, removed, or reused.
 
+`PollNodeCommands`, `AckNodeCommand`, their request/response messages, and
+`NodeCommandResult` are additions to v1. They reuse no field number and are
+wire-compatible with existing clients; older Agents simply do not call the new
+RPCs.
+
 Application failures use stable values from `drex.control.v1.ErrorCode` in
 `brpc::Controller::ErrorCode()`. Clients must treat other values as bRPC or
 operating-system transport failures and must not parse error text for control
@@ -175,5 +207,6 @@ topology-path or fairness policy. Registration reconciles node inventory, but
 running-task reconciliation and durable recovery are not implemented. Network
 reservations are controller accounting and are not yet enforced by traffic
 control or a fabric API. Authentication, high availability, persistence,
-and execution dispatch are later milestones. The XSched adapter boundary exists,
-but no task executor invokes it yet.
+and Agent-side execution remain later milestones. Node commands and their
+acknowledgement history are lost on Controller restart. The XSched adapter
+boundary exists, but no task executor invokes it yet.
