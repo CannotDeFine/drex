@@ -1,5 +1,6 @@
 add_library(drex_agent_inventory
     inventory_collector.cc
+    providers/linux_cpu_provider.cc
     resource_provider.cc
 )
 target_include_directories(drex_agent_inventory

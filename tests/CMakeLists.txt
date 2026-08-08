@@ -39,3 +39,17 @@ drex_enable_static_analysis(inventory_collector_test)
 
 add_test(NAME inventory_collector_test COMMAND inventory_collector_test)
 set_tests_properties(inventory_collector_test PROPERTIES TIMEOUT 15)
+
+add_executable(linux_cpu_provider_test
+    linux_cpu_provider_test.cc
+)
+target_link_libraries(linux_cpu_provider_test
+    PRIVATE
+        project_options
+        project_warnings
+        drex::agent_inventory
+)
+drex_enable_static_analysis(linux_cpu_provider_test)
+
+add_test(NAME linux_cpu_provider_test COMMAND linux_cpu_provider_test)
+set_tests_properties(linux_cpu_provider_test PROPERTIES TIMEOUT 15)
