@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  commit-policy:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install repository-check dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-format cmake ruby shellcheck
+
+      - name: Validate commit messages
+        env:
+          DREX_COMMIT_BASE: ${{ github.event.pull_request.base.sha }}
+          DREX_FORMAT_BASE: ${{ github.event.pull_request.base.sha }}
+        run: ./scripts/check.sh --repository-only
+
+  build-test-lint:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            clang-format \
+            clang-tidy \
+            cmake \
+            libgflags-dev \
+            libleveldb-dev \
+            libssl-dev \
+            ruby \
+            shellcheck
+
+      - name: Initialize direct submodules
+        run: |
+          git submodule update --init \
+            3rdparty/protobuf \
+            3rdparty/grpc \
+            3rdparty/brpc \
+            3rdparty/spdlog
+
+      - name: Cache dependency installation
+        id: dependency-cache
+        uses: actions/cache@v4
+        with:
+          path: 3rdparty/install
+          key: ${{ runner.os }}-rpc-deps-${{ hashFiles('.gitmodules', 'scripts/build_deps.sh', '3rdparty/protobuf/CMakeLists.txt', '3rdparty/grpc/CMakeLists.txt', '3rdparty/brpc/CMakeLists.txt') }}
+
+      - name: Build dependencies
+        if: steps.dependency-cache.outputs.cache-hit != 'true'
+        run: ./scripts/build_deps.sh
+
+      - name: Run project checks
+        env:
+          DREX_COMMIT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          DREX_FORMAT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: ./scripts/check.sh

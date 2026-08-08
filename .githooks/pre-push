@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DREX_ROOT="$(git rev-parse --show-toplevel)"
+readonly DREX_ROOT
+
+cd "$DREX_ROOT"
+exec ./scripts/check.sh

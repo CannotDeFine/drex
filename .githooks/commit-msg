@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DREX_ROOT="$(git rev-parse --show-toplevel)"
+readonly DREX_ROOT
+exec "$DREX_ROOT/scripts/check.sh" --commit-message-file "$1"
