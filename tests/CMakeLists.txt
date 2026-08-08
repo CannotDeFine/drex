@@ -53,3 +53,31 @@ drex_enable_static_analysis(linux_cpu_provider_test)
 
 add_test(NAME linux_cpu_provider_test COMMAND linux_cpu_provider_test)
 set_tests_properties(linux_cpu_provider_test PROPERTIES TIMEOUT 15)
+
+add_executable(nvidia_gpu_provider_test
+    nvidia_gpu_provider_test.cc
+)
+target_link_libraries(nvidia_gpu_provider_test
+    PRIVATE
+        project_options
+        project_warnings
+        drex::agent_inventory
+)
+drex_enable_static_analysis(nvidia_gpu_provider_test)
+
+add_test(NAME nvidia_gpu_provider_test COMMAND nvidia_gpu_provider_test)
+set_tests_properties(nvidia_gpu_provider_test PROPERTIES TIMEOUT 15)
+
+add_executable(nvidia_gpu_provider_hardware_test
+    nvidia_gpu_provider_hardware_test.cc
+)
+target_link_libraries(nvidia_gpu_provider_hardware_test
+    PRIVATE
+        project_options
+        project_warnings
+        drex::agent_inventory
+)
+drex_enable_static_analysis(nvidia_gpu_provider_hardware_test)
+
+add_test(NAME nvidia_gpu_provider_hardware_test COMMAND nvidia_gpu_provider_hardware_test)
+set_tests_properties(nvidia_gpu_provider_hardware_test PROPERTIES TIMEOUT 15 SKIP_RETURN_CODE 77)
