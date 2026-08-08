@@ -180,4 +180,3 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "[INFO] Benchmark finished\n");
     return 0;
 }
-

@@ -125,7 +125,6 @@ bool PrepareWorkspace(const ClientOptions &opts, std::vector<UploadFileSpec> *fi
     return true;
 }
 
-
 int RunUpdateUtilization(const ClientOptions &opts) {
     RemoteServiceClient client(opts.target);
     remote_service::UpdateUtilizationResponse response;
@@ -134,7 +133,6 @@ int RunUpdateUtilization(const ClientOptions &opts) {
         LogClientError("failed to update utilization: " + status.message);
         return 1;
     }
-
 
     std::ostringstream oss;
     oss << "utilization updated: workspace=" << opts.workspace_subdir

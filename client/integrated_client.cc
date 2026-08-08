@@ -404,7 +404,7 @@ ResourceAllocation QueryResourceAllocation(const std::string &controller_addr, c
 }
 
 ResourceAllocation ApplyResourceAndGetAllocation(const std::string &controller_addr, const std::string &resource_type, int resource_count, int mem_req, int core_req,
-                                 int pid, const XSchedConfig &xsched, std::string *task_id_out) {
+                                                 int pid, const XSchedConfig &xsched, std::string *task_id_out) {
     brpc::Channel channel;
     brpc::ChannelOptions options;
     options.protocol = "baidu_std";
@@ -534,7 +534,6 @@ int UpdateRunningTaskUtilization(const ProgramOptions &opts) {
         LogClientError("failed to update remote utilization: " + status.message);
         return 1;
     }
-
 
     LogClientInfo("updating resource pool utilization for task " + opts.task_id);
     return UpdateResourceUtilization(opts.controller_addr, opts.task_id, opts.xsched.xsched_utilization) ? 0 : 1;
