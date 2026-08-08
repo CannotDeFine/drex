@@ -117,6 +117,13 @@ in-memory, thread-safe model for node health, task state, allocation leases,
 and CPU, memory, compute-resource, and network-bandwidth accounting. The public
 control-plane contract is `drex.control.v1` under `proto/drex/control/v1/`.
 
+The first agent inventory layer is implemented in `agent/`. A provider
+interface and atomic collector merge node-local capacity without depending on
+the controller implementation. Linux CPU and NVIDIA GPU providers populate the
+shared resource model in `common/`; other accelerator providers remain future
+hardware-specific work. See [Resource Providers](resource-providers.md) for
+the discovery and validation boundaries.
+
 This core is intentionally independent of bRPC and wall-clock time. A later
 service layer will translate protobuf messages and stable transport errors to
 the domain API, inject monotonic time, and run heartbeat and lease-expiry

@@ -14,6 +14,12 @@ Optional developer tools:
 - AddressSanitizer and UndefinedBehaviorSanitizer support in the compiler;
 - a CUDA Toolkit when changing CUDA applications.
 
+The NVIDIA resource provider is compiled with NVML when `nvml.h` and
+`libnvidia-ml` are discoverable. The CUDA Driver API is also optional and adds
+streaming-multiprocessor counts when available. Missing GPU dependencies do not
+break CPU-only builds; the runtime provider reports that it is unavailable and
+the hardware test is skipped.
+
 ## CMake presets
 
 `standard` builds the normal release configuration and enables tests.

@@ -79,8 +79,12 @@ accelerator kinds or three physical models for three kinds. Therefore:
 
 - six-kind scheduling and the nine representative tier profiles are validated
   with simulated inventory;
-- the first real accelerator provider will target the local GPU;
-- CPU discovery and enforcement can use normal Linux facilities;
+- Linux CPU provider integration discovers online CPUs, host identity, and
+  node memory through normal Linux facilities;
+- NVIDIA GPU provider integration discovers stable GPU identity and capacity
+  through optional NVML and CUDA Driver APIs;
+- NVIDIA hardware validation passes only when the dedicated smoke test can
+  access a real driver and device; an explicit skip is not a validation claim;
 - NPU, FPGA, DPU, and ASIC hardware-validation claims remain pending until
   suitable devices or remote test agents are available;
 - non-Ethernet channel enforcement remains pending until a corresponding
@@ -95,8 +99,8 @@ results.
    accounting.
 2. Simulated multi-node catalog and test harness covering six compute kinds,
    three tiers for at least three kinds, and multiple network channels.
-3. Real local GPU and CPU providers with inventory reconciliation.
-4. Controller bRPC process and agent heartbeat integration.
+3. Real local GPU and CPU providers with atomic inventory collection.
+4. Controller bRPC registration, agent heartbeats, and inventory reconciliation.
 5. Network topology graph and multi-node scheduling.
 6. Additional real providers and hardware-specific enforcement as devices
    become available.

@@ -8,6 +8,8 @@ DReX 是一个基于 bRPC 的远程任务执行与异构资源调度验证系统
 
 - `client/`：客户端入口和共享上传、执行逻辑。
 - `controller/`：异构资源状态、资源核算、放置和租约管理。
+- `agent/`：节点资源发现、库存合并以及后续执行与资源约束。
+- `common/`：Controller 与 Agent 共用的资源模型。
 - `server/`：bRPC 服务端、任务执行器、工作区管理、配置管理和运行时控制。
 - `proto/`：bRPC 服务协议定义。
 - `config/`：服务端配置文件示例。
@@ -22,6 +24,7 @@ DReX 是一个基于 bRPC 的远程任务执行与异构资源调度验证系统
 - 贡献者环境和构建方式见 `docs/development.md`。
 - 控制器与代理的目标架构见 `docs/architecture.md`。
 - 异构算力与网络验收要求见 `docs/requirements.md`。
+- CPU/GPU 资源发现与 Provider 规则见 `docs/resource-providers.md`。
 - 版本化控制器接口及资源语义见 `docs/controller-api.md`。
 - 标准开发流程和完成定义见 `docs/workflow.md`。
 - 贡献和提交规则见 `CONTRIBUTING.md` 与 `docs/git-guidelines.md`。
