@@ -1,0 +1,624 @@
+#include "controller/resource_controller.h"
+
+#include <algorithm>
+#include <utility>
+
+namespace drex::controller {
+namespace {
+
+template <typename T>
+bool WouldExceed(T capacity, T used, T requested) {
+    return used > capacity || requested > capacity - used;
+}
+
+bool IsValidComputeKind(ComputeKind kind) {
+    switch (kind) {
+    case ComputeKind::kCpu:
+    case ComputeKind::kGpu:
+    case ComputeKind::kNpu:
+    case ComputeKind::kFpga:
+    case ComputeKind::kDpu:
+    case ComputeKind::kAsic:
+    case ComputeKind::kCustom:
+        return true;
+    }
+    return false;
+}
+
+bool IsValidNetworkKind(NetworkKind kind) {
+    switch (kind) {
+    case NetworkKind::kEthernet:
+    case NetworkKind::kInfiniBand:
+    case NetworkKind::kRoce:
+    case NetworkKind::kPcie:
+    case NetworkKind::kCxl:
+    case NetworkKind::kCustom:
+        return true;
+    }
+    return false;
+}
+
+int TierRank(ComputeTier tier) {
+    switch (tier) {
+    case ComputeTier::kLow:
+        return 1;
+    case ComputeTier::kMedium:
+        return 2;
+    case ComputeTier::kHigh:
+        return 3;
+    }
+    return 0;
+}
+
+bool HasRequiredLabels(const std::map<std::string, std::string> &available,
+                       const std::map<std::string, std::string> &required) {
+    return std::all_of(required.begin(), required.end(), [&available](const auto &label) {
+        const auto found = available.find(label.first);
+        return found != available.end() && found->second == label.second;
+    });
+}
+
+bool FitsComputeResource(const ComputeResourceDescriptor &descriptor, const ComputeUsage &used,
+                         const ComputeRequirement &requirement) {
+    return !WouldExceed(descriptor.capacity.memory_bytes, used.memory_bytes, requirement.memory_bytes) &&
+           !WouldExceed(descriptor.capacity.compute_units, used.compute_units, requirement.compute_units) &&
+           !WouldExceed(descriptor.capacity.utilization_percent, used.utilization_percent, requirement.utilization_percent);
+}
+
+bool MatchesComputeResource(const ComputeResourceDescriptor &descriptor, const ComputeUsage &used,
+                            const ComputeRequirement &requirement) {
+    if (descriptor.kind != requirement.kind ||
+        (requirement.kind == ComputeKind::kCustom && descriptor.custom_kind != requirement.custom_kind) ||
+        (!requirement.profile.empty() && descriptor.profile != requirement.profile) ||
+        (requirement.minimum_tier.has_value() && TierRank(descriptor.tier) < TierRank(*requirement.minimum_tier)) ||
+        !HasRequiredLabels(descriptor.labels, requirement.required_labels)) {
+        return false;
+    }
+    return FitsComputeResource(descriptor, used, requirement);
+}
+
+bool MatchesNetworkChannel(const NetworkChannelDescriptor &descriptor, std::uint64_t used_bandwidth_mbps,
+                           const NetworkRequirement &requirement) {
+    if ((requirement.kind.has_value() && descriptor.kind != *requirement.kind) ||
+        (requirement.kind == NetworkKind::kCustom && descriptor.custom_kind != requirement.custom_kind) ||
+        (!requirement.fabric_id.empty() && descriptor.fabric_id != requirement.fabric_id) ||
+        (requirement.max_latency_us != 0 && descriptor.latency_us > requirement.max_latency_us) ||
+        !HasRequiredLabels(descriptor.labels, requirement.required_labels)) {
+        return false;
+    }
+    return !WouldExceed(descriptor.bandwidth_mbps, used_bandwidth_mbps, requirement.bandwidth_mbps);
+}
+
+} // namespace
+
+Status::Status(StatusCode code, std::string message) : code_(code), message_(std::move(message)) {}
+
+Status Status::Ok() { return {}; }
+
+Status Status::Error(StatusCode code, std::string message) { return {code, std::move(message)}; }
+
+bool Status::ok() const { return code_ == StatusCode::kOk; }
+
+StatusCode Status::code() const { return code_; }
+
+const std::string &Status::message() const { return message_; }
+
+Status ResourceController::ValidateNode(const NodeDescriptor &node, std::uint64_t heartbeat_generation) {
+    if (node.node_id.empty()) {
+        return Status::Error(StatusCode::kInvalidArgument, "node_id must not be empty");
+    }
+    if (node.endpoint.empty()) {
+        return Status::Error(StatusCode::kInvalidArgument, "node endpoint must not be empty");
+    }
+    if (heartbeat_generation == 0) {
+        return Status::Error(StatusCode::kInvalidArgument, "heartbeat generation must be positive");
+    }
+    if (node.cpu_core_count == 0 && node.memory_bytes == 0 && node.compute_resources.empty() && node.network_channels.empty()) {
+        return Status::Error(StatusCode::kInvalidArgument, "node must advertise at least one resource");
+    }
+
+    std::set<std::string> resource_ids;
+    for (const auto &resource : node.compute_resources) {
+        if (resource.resource_id.empty()) {
+            return Status::Error(StatusCode::kInvalidArgument, "compute resource_id must not be empty");
+        }
+        if (!IsValidComputeKind(resource.kind) ||
+            (resource.kind == ComputeKind::kCustom && resource.custom_kind.empty()) ||
+            (resource.kind != ComputeKind::kCustom && !resource.custom_kind.empty())) {
+            return Status::Error(StatusCode::kInvalidArgument, "compute resource kind is invalid");
+        }
+        if (!resource_ids.insert(resource.resource_id).second) {
+            return Status::Error(StatusCode::kInvalidArgument, "compute resource_id must be unique within a node");
+        }
+        if (resource.profile.empty() || TierRank(resource.tier) == 0) {
+            return Status::Error(StatusCode::kInvalidArgument, "compute resource profile and tier are required");
+        }
+        if (resource.capacity.utilization_percent == 0 || resource.capacity.utilization_percent > 100) {
+            return Status::Error(StatusCode::kInvalidArgument, "compute utilization capacity must be between 1 and 100");
+        }
+        if (std::any_of(resource.labels.begin(), resource.labels.end(), [](const auto &label) { return label.first.empty(); })) {
+            return Status::Error(StatusCode::kInvalidArgument, "compute label keys must not be empty");
+        }
+    }
+
+    std::set<std::string> channel_ids;
+    for (const auto &channel : node.network_channels) {
+        if (channel.channel_id.empty() || channel.fabric_id.empty()) {
+            return Status::Error(StatusCode::kInvalidArgument, "network channel_id and fabric_id are required");
+        }
+        if (!IsValidNetworkKind(channel.kind) ||
+            (channel.kind == NetworkKind::kCustom && channel.custom_kind.empty()) ||
+            (channel.kind != NetworkKind::kCustom && !channel.custom_kind.empty())) {
+            return Status::Error(StatusCode::kInvalidArgument, "network channel kind is invalid");
+        }
+        if (!channel_ids.insert(channel.channel_id).second) {
+            return Status::Error(StatusCode::kInvalidArgument, "network channel_id must be unique within a node");
+        }
+        if (channel.bandwidth_mbps == 0 || channel.latency_us == 0) {
+            return Status::Error(StatusCode::kInvalidArgument, "network channel bandwidth and latency must be positive");
+        }
+        if (std::any_of(channel.labels.begin(), channel.labels.end(), [](const auto &label) { return label.first.empty(); })) {
+            return Status::Error(StatusCode::kInvalidArgument, "network label keys must not be empty");
+        }
+    }
+    return Status::Ok();
+}
+
+Status ResourceController::ValidateTask(const TaskSpec &task) {
+    if (task.task_id.empty()) {
+        return Status::Error(StatusCode::kInvalidArgument, "task_id must not be empty");
+    }
+    if (task.cpu_core_count == 0 && task.memory_bytes == 0 && task.compute_resources.empty() && !task.network.has_value()) {
+        return Status::Error(StatusCode::kInvalidArgument, "task must request at least one resource");
+    }
+
+    for (const auto &resource : task.compute_resources) {
+        if (!IsValidComputeKind(resource.kind) ||
+            (resource.kind == ComputeKind::kCustom && resource.custom_kind.empty()) ||
+            (resource.kind != ComputeKind::kCustom && !resource.custom_kind.empty())) {
+            return Status::Error(StatusCode::kInvalidArgument, "compute requirement kind is invalid");
+        }
+        if (resource.count == 0) {
+            return Status::Error(StatusCode::kInvalidArgument, "compute requirement count must be positive");
+        }
+        if (resource.minimum_tier.has_value() && TierRank(*resource.minimum_tier) == 0) {
+            return Status::Error(StatusCode::kInvalidArgument, "minimum compute tier is invalid");
+        }
+        if (resource.utilization_percent == 0 || resource.utilization_percent > 100) {
+            return Status::Error(StatusCode::kInvalidArgument, "compute utilization must be between 1 and 100");
+        }
+        if (std::any_of(resource.required_labels.begin(), resource.required_labels.end(),
+                        [](const auto &label) { return label.first.empty(); })) {
+            return Status::Error(StatusCode::kInvalidArgument, "required compute label keys must not be empty");
+        }
+    }
+
+    if (task.network.has_value()) {
+        const auto &network = *task.network;
+        if (network.kind.has_value() &&
+            (!IsValidNetworkKind(*network.kind) ||
+             (*network.kind == NetworkKind::kCustom && network.custom_kind.empty()) ||
+             (*network.kind != NetworkKind::kCustom && !network.custom_kind.empty()))) {
+            return Status::Error(StatusCode::kInvalidArgument, "network requirement kind is invalid");
+        }
+        if (!network.kind.has_value() && !network.custom_kind.empty()) {
+            return Status::Error(StatusCode::kInvalidArgument, "custom network kind requires a kind selector");
+        }
+        if (network.bandwidth_mbps == 0) {
+            return Status::Error(StatusCode::kInvalidArgument, "network bandwidth must be positive");
+        }
+        if (std::any_of(network.required_labels.begin(), network.required_labels.end(),
+                        [](const auto &label) { return label.first.empty(); })) {
+            return Status::Error(StatusCode::kInvalidArgument, "required network label keys must not be empty");
+        }
+    }
+    return Status::Ok();
+}
+
+bool ResourceController::IsTerminal(TaskState state) {
+    return state == TaskState::kSucceeded || state == TaskState::kFailed || state == TaskState::kCanceled || state == TaskState::kExpired;
+}
+
+bool ResourceController::CanReportTransition(TaskState from, TaskState to) {
+    if (from == TaskState::kAllocated) {
+        return to == TaskState::kRunning || to == TaskState::kSucceeded || to == TaskState::kFailed || to == TaskState::kCanceled;
+    }
+    if (from == TaskState::kRunning) {
+        return to == TaskState::kSucceeded || to == TaskState::kFailed || to == TaskState::kCanceled;
+    }
+    return false;
+}
+
+Status ResourceController::RegisterNode(const NodeDescriptor &node, std::uint64_t heartbeat_generation, TimePoint now) {
+    const Status validation = ValidateNode(node, heartbeat_generation);
+    if (!validation.ok()) {
+        return validation;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (nodes_.find(node.node_id) != nodes_.end()) {
+        return Status::Error(StatusCode::kAlreadyExists, "node is already registered");
+    }
+
+    NodeRecord record;
+    record.descriptor = node;
+    record.heartbeat_generation = heartbeat_generation;
+    record.last_heartbeat = now;
+    for (const auto &resource : node.compute_resources) {
+        record.compute_resources.emplace(resource.resource_id, ComputeResourceRecord{resource, {}});
+    }
+    for (const auto &channel : node.network_channels) {
+        record.network_channels.emplace(channel.channel_id, NetworkChannelRecord{channel, 0});
+    }
+    nodes_.emplace(node.node_id, std::move(record));
+    return Status::Ok();
+}
+
+Status ResourceController::Heartbeat(const std::string &node_id, std::uint64_t heartbeat_generation, TimePoint now) {
+    if (node_id.empty() || heartbeat_generation == 0) {
+        return Status::Error(StatusCode::kInvalidArgument, "node_id and heartbeat generation are required");
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto node = nodes_.find(node_id);
+    if (node == nodes_.end()) {
+        return Status::Error(StatusCode::kNotFound, "node is not registered");
+    }
+    if (heartbeat_generation < node->second.heartbeat_generation) {
+        return Status::Error(StatusCode::kFailedPrecondition, "heartbeat generation moved backwards");
+    }
+
+    node->second.heartbeat_generation = heartbeat_generation;
+    node->second.last_heartbeat = now;
+    node->second.health = NodeHealth::kHealthy;
+    return Status::Ok();
+}
+
+std::size_t ResourceController::MarkStaleNodes(TimePoint now, std::chrono::milliseconds heartbeat_timeout) {
+    if (heartbeat_timeout <= std::chrono::milliseconds::zero()) {
+        return 0;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::size_t stale_count = 0;
+    for (auto &[node_id, node] : nodes_) {
+        (void)node_id;
+        if (node.health == NodeHealth::kHealthy && now - node.last_heartbeat >= heartbeat_timeout) {
+            node.health = NodeHealth::kStale;
+            ++stale_count;
+        }
+    }
+    return stale_count;
+}
+
+Status ResourceController::SubmitTask(const TaskSpec &task) {
+    const Status validation = ValidateTask(task);
+    if (!validation.ok()) {
+        return validation;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (tasks_.find(task.task_id) != tasks_.end()) {
+        return Status::Error(StatusCode::kAlreadyExists, "task is already submitted");
+    }
+    TaskRecord record;
+    record.spec = task;
+    tasks_.emplace(task.task_id, std::move(record));
+    return Status::Ok();
+}
+
+bool ResourceController::TryCreateAllocation(const NodeRecord &node, const TaskSpec &task, Allocation *allocation) const {
+    if (node.health != NodeHealth::kHealthy || allocation == nullptr) {
+        return false;
+    }
+    if (node.allocated_cpu_cores.size() > node.descriptor.cpu_core_count ||
+        task.cpu_core_count > node.descriptor.cpu_core_count - static_cast<std::uint32_t>(node.allocated_cpu_cores.size())) {
+        return false;
+    }
+    if (WouldExceed(node.descriptor.memory_bytes, node.used_memory_bytes, task.memory_bytes)) {
+        return false;
+    }
+
+    Allocation candidate;
+    candidate.task_id = task.task_id;
+    candidate.node_id = node.descriptor.node_id;
+    candidate.memory_bytes = task.memory_bytes;
+
+    for (std::uint32_t core = 0; core < node.descriptor.cpu_core_count && candidate.cpu_core_ids.size() < task.cpu_core_count; ++core) {
+        if (node.allocated_cpu_cores.find(core) == node.allocated_cpu_cores.end()) {
+            candidate.cpu_core_ids.push_back(core);
+        }
+    }
+
+    std::set<std::string> selected_resources;
+    for (const auto &requirement : task.compute_resources) {
+        std::uint32_t selected_count = 0;
+        for (const auto &[resource_id, resource] : node.compute_resources) {
+            if (selected_resources.find(resource_id) != selected_resources.end() ||
+                !MatchesComputeResource(resource.descriptor, resource.used, requirement)) {
+                continue;
+            }
+            candidate.compute_resources.push_back(ComputeAllocation{resource_id,
+                                                                    resource.descriptor.kind,
+                                                                    resource.descriptor.custom_kind,
+                                                                    resource.descriptor.profile,
+                                                                    resource.descriptor.tier,
+                                                                    requirement.memory_bytes,
+                                                                    requirement.compute_units,
+                                                                    requirement.utilization_percent});
+            selected_resources.insert(resource_id);
+            ++selected_count;
+            if (selected_count == requirement.count) {
+                break;
+            }
+        }
+        if (selected_count != requirement.count) {
+            return false;
+        }
+    }
+
+    if (task.network.has_value()) {
+        for (const auto &[channel_id, channel] : node.network_channels) {
+            if (!MatchesNetworkChannel(channel.descriptor, channel.used_bandwidth_mbps, *task.network)) {
+                continue;
+            }
+            candidate.network = NetworkAllocation{channel_id,
+                                                  channel.descriptor.kind,
+                                                  channel.descriptor.custom_kind,
+                                                  channel.descriptor.fabric_id,
+                                                  task.network->bandwidth_mbps};
+            break;
+        }
+        if (!candidate.network.has_value()) {
+            return false;
+        }
+    }
+
+    *allocation = std::move(candidate);
+    return true;
+}
+
+void ResourceController::ReserveAllocation(NodeRecord *node, const Allocation &allocation) {
+    for (const std::uint32_t core : allocation.cpu_core_ids) {
+        node->allocated_cpu_cores.insert(core);
+    }
+    node->used_memory_bytes += allocation.memory_bytes;
+    for (const auto &allocation_resource : allocation.compute_resources) {
+        auto &resource = node->compute_resources.at(allocation_resource.resource_id);
+        resource.used.memory_bytes += allocation_resource.memory_bytes;
+        resource.used.compute_units += allocation_resource.compute_units;
+        resource.used.utilization_percent += allocation_resource.utilization_percent;
+    }
+    if (allocation.network.has_value()) {
+        node->network_channels.at(allocation.network->channel_id).used_bandwidth_mbps += allocation.network->bandwidth_mbps;
+    }
+}
+
+AllocationResult ResourceController::Allocate(const std::string &task_id, std::chrono::milliseconds lease_duration, TimePoint now) {
+    if (task_id.empty() || lease_duration <= std::chrono::milliseconds::zero()) {
+        return {Status::Error(StatusCode::kInvalidArgument, "task_id and a positive lease duration are required"), std::nullopt};
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto task = tasks_.find(task_id);
+    if (task == tasks_.end()) {
+        return {Status::Error(StatusCode::kNotFound, "task is not submitted"), std::nullopt};
+    }
+    if (task->second.state != TaskState::kPending) {
+        return {Status::Error(StatusCode::kFailedPrecondition, "only a pending task can be allocated"), std::nullopt};
+    }
+
+    for (auto &[node_id, node] : nodes_) {
+        (void)node_id;
+        Allocation allocation;
+        if (!TryCreateAllocation(node, task->second.spec, &allocation)) {
+            continue;
+        }
+
+        const std::uint64_t generation = next_allocation_generation_++;
+        allocation.allocation_id = "allocation-" + std::to_string(generation);
+        allocation.lease.lease_id = "lease-" + std::to_string(generation);
+        allocation.lease.generation = generation;
+        allocation.lease.expires_at = now + lease_duration;
+        ReserveAllocation(&node, allocation);
+
+        task->second.state = TaskState::kAllocated;
+        task->second.allocation = allocation;
+        task->second.last_allocation_generation = generation;
+        task->second.status_message.clear();
+        return {Status::Ok(), allocation};
+    }
+
+    return {Status::Error(StatusCode::kResourceExhausted, "no healthy node satisfies the task requirements"), std::nullopt};
+}
+
+void ResourceController::ReleaseAllocation(TaskRecord *task) {
+    if (!task->allocation.has_value()) {
+        return;
+    }
+
+    const Allocation &allocation = *task->allocation;
+    auto node = nodes_.find(allocation.node_id);
+    if (node != nodes_.end()) {
+        for (const std::uint32_t core : allocation.cpu_core_ids) {
+            node->second.allocated_cpu_cores.erase(core);
+        }
+        node->second.used_memory_bytes -= allocation.memory_bytes;
+        for (const auto &allocation_resource : allocation.compute_resources) {
+            auto resource = node->second.compute_resources.find(allocation_resource.resource_id);
+            if (resource == node->second.compute_resources.end()) {
+                continue;
+            }
+            resource->second.used.memory_bytes -= allocation_resource.memory_bytes;
+            resource->second.used.compute_units -= allocation_resource.compute_units;
+            resource->second.used.utilization_percent -= allocation_resource.utilization_percent;
+        }
+        if (allocation.network.has_value()) {
+            auto channel = node->second.network_channels.find(allocation.network->channel_id);
+            if (channel != node->second.network_channels.end()) {
+                channel->second.used_bandwidth_mbps -= allocation.network->bandwidth_mbps;
+            }
+        }
+    }
+    task->allocation.reset();
+}
+
+Status ResourceController::FinishTask(TaskRecord *task, TaskState state, std::string message) {
+    if (!IsTerminal(state)) {
+        return Status::Error(StatusCode::kInvalidArgument, "task finish state must be terminal");
+    }
+    if (IsTerminal(task->state)) {
+        if (task->state == state) {
+            return Status::Ok();
+        }
+        return Status::Error(StatusCode::kFailedPrecondition, "terminal task state cannot change");
+    }
+
+    ReleaseAllocation(task);
+    task->state = state;
+    task->status_message = std::move(message);
+    return Status::Ok();
+}
+
+LeaseResult ResourceController::RenewLease(const std::string &task_id, std::uint64_t generation,
+                                           std::chrono::milliseconds lease_duration, TimePoint now) {
+    if (task_id.empty() || generation == 0 || lease_duration <= std::chrono::milliseconds::zero()) {
+        return {Status::Error(StatusCode::kInvalidArgument, "task_id, generation, and a positive lease duration are required"), std::nullopt};
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto task = tasks_.find(task_id);
+    if (task == tasks_.end()) {
+        return {Status::Error(StatusCode::kNotFound, "task is not submitted"), std::nullopt};
+    }
+    if (!task->second.allocation.has_value()) {
+        return {Status::Error(StatusCode::kFailedPrecondition, "task has no active allocation"), std::nullopt};
+    }
+    if (task->second.allocation->lease.generation != generation) {
+        return {Status::Error(StatusCode::kFailedPrecondition, "lease generation does not match"), std::nullopt};
+    }
+    if (now >= task->second.allocation->lease.expires_at) {
+        FinishTask(&task->second, TaskState::kExpired, "allocation lease expired before renewal");
+        return {Status::Error(StatusCode::kFailedPrecondition, "allocation lease has expired"), std::nullopt};
+    }
+
+    task->second.allocation->lease.expires_at = now + lease_duration;
+    return {Status::Ok(), task->second.allocation->lease};
+}
+
+Status ResourceController::ReportTaskState(const std::string &task_id, std::uint64_t generation, TaskState state, TimePoint now,
+                                           std::string message) {
+    if (task_id.empty() || generation == 0) {
+        return Status::Error(StatusCode::kInvalidArgument, "task_id and allocation generation are required");
+    }
+    if (state != TaskState::kRunning && state != TaskState::kSucceeded && state != TaskState::kFailed && state != TaskState::kCanceled) {
+        return Status::Error(StatusCode::kInvalidArgument, "reported task state is not agent-controlled");
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto task = tasks_.find(task_id);
+    if (task == tasks_.end()) {
+        return Status::Error(StatusCode::kNotFound, "task is not submitted");
+    }
+    if (task->second.last_allocation_generation != generation) {
+        return Status::Error(StatusCode::kFailedPrecondition, "allocation generation does not match");
+    }
+    if (IsTerminal(task->second.state)) {
+        if (task->second.state == state) {
+            return Status::Ok();
+        }
+        return Status::Error(StatusCode::kFailedPrecondition, "terminal task state cannot change");
+    }
+    if (!task->second.allocation.has_value()) {
+        return Status::Error(StatusCode::kFailedPrecondition, "task has no active allocation");
+    }
+    if (now >= task->second.allocation->lease.expires_at) {
+        FinishTask(&task->second, TaskState::kExpired, "allocation lease expired before task state report");
+        return Status::Error(StatusCode::kFailedPrecondition, "allocation lease has expired");
+    }
+    if (task->second.state == state) {
+        return Status::Ok();
+    }
+    if (!CanReportTransition(task->second.state, state)) {
+        return Status::Error(StatusCode::kFailedPrecondition, "invalid task state transition");
+    }
+
+    if (IsTerminal(state)) {
+        return FinishTask(&task->second, state, std::move(message));
+    }
+    task->second.state = state;
+    task->second.status_message = std::move(message);
+    return Status::Ok();
+}
+
+Status ResourceController::CancelTask(const std::string &task_id, std::string message) {
+    if (task_id.empty()) {
+        return Status::Error(StatusCode::kInvalidArgument, "task_id must not be empty");
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto task = tasks_.find(task_id);
+    if (task == tasks_.end()) {
+        return Status::Error(StatusCode::kNotFound, "task is not submitted");
+    }
+    if (task->second.state == TaskState::kCanceled) {
+        return Status::Ok();
+    }
+    if (IsTerminal(task->second.state)) {
+        return Status::Error(StatusCode::kFailedPrecondition, "terminal task cannot be canceled");
+    }
+    return FinishTask(&task->second, TaskState::kCanceled, std::move(message));
+}
+
+std::size_t ResourceController::ExpireLeases(TimePoint now) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::size_t expired_count = 0;
+    for (auto &[task_id, task] : tasks_) {
+        (void)task_id;
+        if (task.allocation.has_value() && now >= task.allocation->lease.expires_at) {
+            FinishTask(&task, TaskState::kExpired, "allocation lease expired");
+            ++expired_count;
+        }
+    }
+    return expired_count;
+}
+
+std::optional<NodeSnapshot> ResourceController::GetNode(const std::string &node_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto node = nodes_.find(node_id);
+    if (node == nodes_.end()) {
+        return std::nullopt;
+    }
+
+    NodeSnapshot snapshot;
+    snapshot.descriptor = node->second.descriptor;
+    snapshot.health = node->second.health;
+    snapshot.heartbeat_generation = node->second.heartbeat_generation;
+    snapshot.last_heartbeat = node->second.last_heartbeat;
+    snapshot.used_cpu_core_count = static_cast<std::uint32_t>(node->second.allocated_cpu_cores.size());
+    snapshot.used_memory_bytes = node->second.used_memory_bytes;
+    for (const auto &[resource_id, resource] : node->second.compute_resources) {
+        (void)resource_id;
+        snapshot.compute_resources.push_back(ComputeResourceSnapshot{resource.descriptor, resource.used});
+    }
+    for (const auto &[channel_id, channel] : node->second.network_channels) {
+        (void)channel_id;
+        snapshot.network_channels.push_back(NetworkChannelSnapshot{channel.descriptor, channel.used_bandwidth_mbps});
+    }
+    return snapshot;
+}
+
+std::optional<TaskSnapshot> ResourceController::GetTask(const std::string &task_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto task = tasks_.find(task_id);
+    if (task == tasks_.end()) {
+        return std::nullopt;
+    }
+    return TaskSnapshot{task->second.spec,
+                        task->second.state,
+                        task->second.allocation,
+                        task->second.last_allocation_generation,
+                        task->second.status_message};
+}
+
+} // namespace drex::controller

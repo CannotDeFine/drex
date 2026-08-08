@@ -55,3 +55,34 @@ target_link_libraries(resource_control_proto
         project_paths
         ${PROTOBUF_LIB_TARGET}
 )
+
+set(controller_v1_proto "${CMAKE_CURRENT_SOURCE_DIR}/drex/control/v1/controller.proto")
+set(controller_v1_generated_dir "${CMAKE_CURRENT_BINARY_DIR}/drex/control/v1")
+set(controller_v1_proto_srcs "${controller_v1_generated_dir}/controller.pb.cc")
+set(controller_v1_proto_hdrs "${controller_v1_generated_dir}/controller.pb.h")
+add_custom_command(
+    OUTPUT
+        "${controller_v1_proto_srcs}"
+        "${controller_v1_proto_hdrs}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${controller_v1_generated_dir}"
+    COMMAND ${_PROTOBUF_PROTOC}
+    ARGS --cpp_out "${CMAKE_CURRENT_BINARY_DIR}"
+         -I "${CMAKE_CURRENT_SOURCE_DIR}"
+         "${controller_v1_proto}"
+    DEPENDS "${controller_v1_proto}"
+)
+
+add_library(drex_control_v1_proto
+    ${controller_v1_proto_srcs}
+    ${controller_v1_proto_hdrs}
+)
+target_include_directories(drex_control_v1_proto
+    PUBLIC
+        "${CMAKE_CURRENT_BINARY_DIR}"
+)
+target_link_libraries(drex_control_v1_proto
+    PUBLIC
+        project_options
+        project_paths
+        ${PROTOBUF_LIB_TARGET}
+)

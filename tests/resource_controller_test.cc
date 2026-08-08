@@ -1,0 +1,415 @@
+#include "controller/resource_controller.h"
+
+#include <algorithm>
+#include <chrono>
+#include <iostream>
+#include <map>
+#include <set>
+#include <string>
+#include <utility>
+
+namespace {
+
+using namespace std::chrono_literals;
+using drex::controller::ComputeCapacity;
+using drex::controller::ComputeKind;
+using drex::controller::ComputeRequirement;
+using drex::controller::ComputeResourceDescriptor;
+using drex::controller::ComputeTier;
+using drex::controller::MonotonicClock;
+using drex::controller::NetworkChannelDescriptor;
+using drex::controller::NetworkKind;
+using drex::controller::NetworkRequirement;
+using drex::controller::NodeDescriptor;
+using drex::controller::NodeHealth;
+using drex::controller::ResourceController;
+using drex::controller::Status;
+using drex::controller::StatusCode;
+using drex::controller::TaskSpec;
+using drex::controller::TaskState;
+
+bool Expect(bool condition, const std::string &message) {
+    if (!condition) {
+        std::cerr << "FAIL: " << message << '\n';
+    }
+    return condition;
+}
+
+bool ExpectStatus(const Status &status, StatusCode expected, const std::string &message) {
+    if (status.code() != expected) {
+        std::cerr << "FAIL: " << message << "; status message: " << status.message() << '\n';
+        return false;
+    }
+    return true;
+}
+
+ComputeResourceDescriptor MakeComputeResource(std::string resource_id, ComputeKind kind, std::string profile,
+                                              ComputeTier tier) {
+    ComputeResourceDescriptor resource;
+    resource.resource_id = std::move(resource_id);
+    resource.kind = kind;
+    resource.vendor = "simulated-vendor";
+    resource.model = resource.resource_id + "-model";
+    resource.profile = std::move(profile);
+    resource.tier = tier;
+    resource.labels.emplace("backend", "simulated");
+    if (tier == ComputeTier::kLow) {
+        resource.capacity = ComputeCapacity{4'096, 20, 100};
+    } else if (tier == ComputeTier::kMedium) {
+        resource.capacity = ComputeCapacity{16'384, 80, 100};
+    } else {
+        resource.capacity = ComputeCapacity{65'536, 240, 100};
+    }
+    return resource;
+}
+
+ComputeRequirement MakeComputeRequirement(ComputeKind kind, std::uint32_t utilization_percent) {
+    ComputeRequirement requirement;
+    requirement.kind = kind;
+    requirement.count = 1;
+    requirement.memory_bytes = 8'192;
+    requirement.compute_units = 20;
+    requirement.utilization_percent = utilization_percent;
+    return requirement;
+}
+
+NodeDescriptor MakeGpuNode() {
+    NodeDescriptor node;
+    node.node_id = "node-a";
+    node.endpoint = "127.0.0.1:50051";
+    node.cpu_core_count = 4;
+    node.memory_bytes = 16'384;
+    node.compute_resources.push_back(MakeComputeResource("gpu-0", ComputeKind::kGpu, "gpu-medium", ComputeTier::kMedium));
+    return node;
+}
+
+TaskSpec MakeGpuTask(std::string task_id, std::uint32_t utilization_percent) {
+    TaskSpec task;
+    task.task_id = std::move(task_id);
+    task.cpu_core_count = 2;
+    task.memory_bytes = 1'024;
+    task.compute_resources.push_back(MakeComputeRequirement(ComputeKind::kGpu, utilization_percent));
+    return task;
+}
+
+bool TestAllocationAccountingAndIdempotentRelease() {
+    ResourceController controller;
+    const auto now = MonotonicClock::time_point{};
+    bool ok = true;
+
+    ok &= ExpectStatus(controller.RegisterNode(MakeGpuNode(), 1, now), StatusCode::kOk, "node registration should succeed");
+    ok &= ExpectStatus(controller.SubmitTask(MakeGpuTask("task-1", 60)), StatusCode::kOk, "first task submission should succeed");
+
+    const auto first = controller.Allocate("task-1", 30s, now);
+    ok &= ExpectStatus(first.status, StatusCode::kOk, "first task should allocate");
+    if (!first.allocation.has_value()) {
+        return Expect(false, "successful allocation should include allocation data");
+    }
+    ok &= Expect(first.allocation->node_id == "node-a", "allocation should identify the selected node");
+    ok &= Expect(first.allocation->cpu_core_ids.size() == 2 && first.allocation->cpu_core_ids[0] == 0 &&
+                     first.allocation->cpu_core_ids[1] == 1,
+                 "allocation should include deterministic CPU core IDs");
+    ok &= Expect(first.allocation->compute_resources.size() == 1 && first.allocation->compute_resources[0].resource_id == "gpu-0",
+                 "allocation should include the concrete compute resource ID");
+
+    const auto allocated_node = controller.GetNode("node-a");
+    if (!allocated_node.has_value()) {
+        return Expect(false, "registered node should be queryable");
+    }
+    ok &= Expect(allocated_node->used_cpu_core_count == 2, "CPU usage should be reserved");
+    ok &= Expect(allocated_node->used_memory_bytes == 1'024, "node memory should be reserved");
+    ok &= Expect(allocated_node->compute_resources[0].used.utilization_percent == 60,
+                 "compute utilization should be reserved");
+
+    ok &= ExpectStatus(controller.SubmitTask(MakeGpuTask("task-2", 50)), StatusCode::kOk, "second task submission should succeed");
+    const auto overcommitted = controller.Allocate("task-2", 30s, now);
+    ok &= ExpectStatus(overcommitted.status, StatusCode::kResourceExhausted,
+                       "compute utilization must not be overcommitted");
+    ok &= Expect(!overcommitted.allocation.has_value(), "rejected allocation should not return allocation data");
+
+    const auto generation = first.allocation->lease.generation;
+    ok &= ExpectStatus(controller.ReportTaskState("task-1", generation, TaskState::kRunning, now), StatusCode::kOk,
+                       "allocated task should enter running state");
+    ok &= ExpectStatus(controller.ReportTaskState("task-1", generation, TaskState::kSucceeded, now), StatusCode::kOk,
+                       "running task should complete");
+    ok &= ExpectStatus(controller.ReportTaskState("task-1", generation, TaskState::kSucceeded, now), StatusCode::kOk,
+                       "repeated completion should be idempotent");
+
+    const auto released_node = controller.GetNode("node-a");
+    if (!released_node.has_value()) {
+        return Expect(false, "node should remain queryable after release");
+    }
+    ok &= Expect(released_node->used_cpu_core_count == 0, "completion should release CPU cores exactly once");
+    ok &= Expect(released_node->used_memory_bytes == 0, "completion should release node memory exactly once");
+    ok &= Expect(released_node->compute_resources[0].used.utilization_percent == 0,
+                 "completion should release compute capacity exactly once");
+
+    const auto second = controller.Allocate("task-2", 30s, now);
+    ok &= ExpectStatus(second.status, StatusCode::kOk, "released capacity should be reusable");
+    return ok;
+}
+
+bool TestLeaseRenewalAndExpiry() {
+    ResourceController controller;
+    const auto now = MonotonicClock::time_point{};
+    bool ok = true;
+
+    ok &= ExpectStatus(controller.RegisterNode(MakeGpuNode(), 1, now), StatusCode::kOk, "node registration should succeed");
+    ok &= ExpectStatus(controller.SubmitTask(MakeGpuTask("leased-task", 40)), StatusCode::kOk, "leased task submission should succeed");
+    const auto allocation = controller.Allocate("leased-task", 10ms, now);
+    if (!allocation.allocation.has_value()) {
+        return Expect(false, "leased task should allocate");
+    }
+
+    const auto generation = allocation.allocation->lease.generation;
+    const auto renewal = controller.RenewLease("leased-task", generation, 20ms, now + 5ms);
+    ok &= ExpectStatus(renewal.status, StatusCode::kOk, "active lease should renew");
+    ok &= Expect(renewal.lease.has_value() && renewal.lease->expires_at == now + 25ms, "renewal should extend from renewal time");
+    ok &= Expect(controller.ExpireLeases(now + 24ms) == 0, "renewed lease should remain active before its deadline");
+    ok &= Expect(controller.ExpireLeases(now + 25ms) == 1, "lease should expire at its deadline");
+    ok &= Expect(controller.ExpireLeases(now + 30ms) == 0, "expired lease should be released only once");
+
+    const auto task = controller.GetTask("leased-task");
+    if (!task.has_value()) {
+        return Expect(false, "expired task should remain queryable");
+    }
+    ok &= Expect(task->state == TaskState::kExpired, "lease expiry should move task to expired state");
+    ok &= Expect(!task->allocation.has_value(), "expired task should not retain an active allocation");
+
+    const auto node = controller.GetNode("node-a");
+    if (!node.has_value()) {
+        return Expect(false, "node should remain queryable after expiry");
+    }
+    ok &= Expect(node->used_cpu_core_count == 0 && node->compute_resources[0].used.utilization_percent == 0,
+                 "lease expiry should release all reserved resources");
+
+    ok &= ExpectStatus(controller.SubmitTask(MakeGpuTask("late-report-task", 40)), StatusCode::kOk,
+                       "late-report task submission should succeed");
+    const auto late_allocation = controller.Allocate("late-report-task", 10ms, now + 30ms);
+    if (!late_allocation.allocation.has_value()) {
+        return Expect(false, "late-report task should allocate");
+    }
+    ok &= ExpectStatus(controller.ReportTaskState("late-report-task", late_allocation.allocation->lease.generation,
+                                                  TaskState::kSucceeded, now + 40ms),
+                       StatusCode::kFailedPrecondition, "state report at the lease deadline should be rejected");
+    const auto late_task = controller.GetTask("late-report-task");
+    ok &= Expect(late_task.has_value() && late_task->state == TaskState::kExpired,
+                 "late state report should atomically expire its allocation");
+    return ok;
+}
+
+bool TestHeartbeatHealthAndGeneration() {
+    ResourceController controller;
+    const auto now = MonotonicClock::time_point{};
+    bool ok = true;
+
+    ok &= ExpectStatus(controller.RegisterNode(MakeGpuNode(), 2, now), StatusCode::kOk, "node registration should succeed");
+    ok &= Expect(controller.MarkStaleNodes(now + 100ms, 100ms) == 1, "heartbeat timeout should mark node stale");
+
+    const auto stale_node = controller.GetNode("node-a");
+    ok &= Expect(stale_node.has_value() && stale_node->health == NodeHealth::kStale, "node health should expose stale state");
+    ok &= ExpectStatus(controller.SubmitTask(MakeGpuTask("waiting-task", 10)), StatusCode::kOk, "waiting task submission should succeed");
+    ok &= ExpectStatus(controller.Allocate("waiting-task", 1s, now + 100ms).status, StatusCode::kResourceExhausted,
+                       "stale node must not receive new work");
+
+    ok &= ExpectStatus(controller.Heartbeat("node-a", 1, now + 101ms), StatusCode::kFailedPrecondition,
+                       "heartbeat generation must not move backwards");
+    ok &= ExpectStatus(controller.Heartbeat("node-a", 3, now + 101ms), StatusCode::kOk,
+                       "new heartbeat generation should restore node health");
+    ok &= ExpectStatus(controller.Allocate("waiting-task", 1s, now + 101ms).status, StatusCode::kOk,
+                       "healthy node should receive pending work");
+    return ok;
+}
+
+bool TestSixComputeKindsProfilesAndNetworkPooling() {
+    ResourceController controller;
+    const auto now = MonotonicClock::time_point{};
+    bool ok = true;
+
+    NodeDescriptor node;
+    node.node_id = "heterogeneous-node";
+    node.endpoint = "127.0.0.1:50052";
+    node.cpu_core_count = 32;
+    node.memory_bytes = 1'048'576;
+
+    const std::vector<std::pair<ComputeKind, std::string>> tiered_kinds = {
+        {ComputeKind::kCpu, "cpu"}, {ComputeKind::kGpu, "gpu"}, {ComputeKind::kNpu, "npu"}};
+    const std::vector<std::pair<ComputeTier, std::string>> profile_tiers = {
+        {ComputeTier::kLow, "low"}, {ComputeTier::kMedium, "medium"}, {ComputeTier::kHigh, "high"}};
+    for (const auto &[kind, name] : tiered_kinds) {
+        for (const auto &[tier, tier_name] : profile_tiers) {
+            node.compute_resources.push_back(MakeComputeResource(name + "-" + tier_name, kind, name + "-" + tier_name, tier));
+        }
+    }
+    node.compute_resources.push_back(MakeComputeResource("fpga-medium", ComputeKind::kFpga, "fpga-medium", ComputeTier::kMedium));
+    node.compute_resources.push_back(MakeComputeResource("dpu-medium", ComputeKind::kDpu, "dpu-medium", ComputeTier::kMedium));
+    node.compute_resources.push_back(MakeComputeResource("asic-medium", ComputeKind::kAsic, "asic-medium", ComputeTier::kMedium));
+
+    NetworkChannelDescriptor ethernet;
+    ethernet.channel_id = "eth0";
+    ethernet.kind = NetworkKind::kEthernet;
+    ethernet.fabric_id = "management";
+    ethernet.bandwidth_mbps = 10'000;
+    ethernet.latency_us = 100;
+    node.network_channels.push_back(ethernet);
+
+    NetworkChannelDescriptor infiniband;
+    infiniband.channel_id = "ib0";
+    infiniband.kind = NetworkKind::kInfiniBand;
+    infiniband.fabric_id = "compute-fabric";
+    infiniband.bandwidth_mbps = 100'000;
+    infiniband.latency_us = 2;
+    infiniband.labels.emplace("rdma", "true");
+    node.network_channels.push_back(infiniband);
+
+    NodeDescriptor gpu_edge = MakeGpuNode();
+    gpu_edge.node_id = "gpu-edge-node";
+    gpu_edge.endpoint = "127.0.0.1:50053";
+    gpu_edge.network_channels.push_back(ethernet);
+    ok &= ExpectStatus(controller.RegisterNode(gpu_edge, 1, now), StatusCode::kOk,
+                       "second simulated node should join the resource pool");
+    ok &= ExpectStatus(controller.RegisterNode(node, 1, now), StatusCode::kOk,
+                       "heterogeneous simulated inventory should register");
+    const auto inventory = controller.GetNode("heterogeneous-node");
+    if (!inventory.has_value()) {
+        return Expect(false, "heterogeneous inventory should be queryable");
+    }
+
+    std::map<ComputeKind, std::set<ComputeTier>> tiers_by_kind;
+    for (const auto &resource : inventory->compute_resources) {
+        tiers_by_kind[resource.descriptor.kind].insert(resource.descriptor.tier);
+    }
+    ok &= Expect(tiers_by_kind.size() == 6, "inventory should represent six built-in compute kinds");
+    ok &= Expect(tiers_by_kind[ComputeKind::kCpu].size() == 3 && tiers_by_kind[ComputeKind::kGpu].size() == 3 &&
+                     tiers_by_kind[ComputeKind::kNpu].size() == 3,
+                 "CPU, GPU, and NPU should each expose low, medium, and high profiles");
+
+    TaskSpec heterogeneous_task;
+    heterogeneous_task.task_id = "six-kind-task";
+    heterogeneous_task.cpu_core_count = 2;
+    heterogeneous_task.memory_bytes = 1'024;
+    const std::vector<ComputeKind> all_kinds = {ComputeKind::kCpu, ComputeKind::kGpu, ComputeKind::kNpu,
+                                                ComputeKind::kFpga, ComputeKind::kDpu, ComputeKind::kAsic};
+    for (const ComputeKind kind : all_kinds) {
+        ComputeRequirement requirement = MakeComputeRequirement(kind, 10);
+        requirement.memory_bytes = 512;
+        requirement.compute_units = 5;
+        requirement.required_labels.emplace("backend", "simulated");
+        if (kind == ComputeKind::kCpu || kind == ComputeKind::kGpu || kind == ComputeKind::kNpu) {
+            requirement.minimum_tier = ComputeTier::kHigh;
+        }
+        heterogeneous_task.compute_resources.push_back(std::move(requirement));
+    }
+    NetworkRequirement network;
+    network.kind = NetworkKind::kInfiniBand;
+    network.fabric_id = "compute-fabric";
+    network.required_labels.emplace("rdma", "true");
+    network.bandwidth_mbps = 60'000;
+    network.max_latency_us = 5;
+    heterogeneous_task.network = network;
+
+    ok &= ExpectStatus(controller.SubmitTask(heterogeneous_task), StatusCode::kOk,
+                       "six-kind task should pass validation");
+    const auto allocation = controller.Allocate("six-kind-task", 30s, now);
+    ok &= ExpectStatus(allocation.status, StatusCode::kOk,
+                       "compute and network resources should be allocated atomically");
+    if (!allocation.allocation.has_value()) {
+        return Expect(false, "six-kind task should include allocation data");
+    }
+    ok &= Expect(allocation.allocation->node_id == "heterogeneous-node",
+                 "scheduler should skip pooled nodes that cannot satisfy the complete request");
+    std::set<ComputeKind> allocated_kinds;
+    for (const auto &resource : allocation.allocation->compute_resources) {
+        allocated_kinds.insert(resource.kind);
+        if (resource.kind == ComputeKind::kCpu || resource.kind == ComputeKind::kGpu || resource.kind == ComputeKind::kNpu) {
+            ok &= Expect(resource.tier == ComputeTier::kHigh, "minimum high tier should exclude lower profiles");
+        }
+    }
+    ok &= Expect(allocated_kinds.size() == 6, "allocation should contain all six compute kinds");
+    ok &= Expect(allocation.allocation->network.has_value() && allocation.allocation->network->channel_id == "ib0" &&
+                     allocation.allocation->network->bandwidth_mbps == 60'000,
+                 "allocation should contain the selected heterogeneous network channel");
+
+    for (const auto &[kind, name] : tiered_kinds) {
+        for (const auto &[tier, tier_name] : profile_tiers) {
+            TaskSpec profile_task;
+            profile_task.task_id = name + "-" + tier_name + "-profile-task";
+            ComputeRequirement requirement = MakeComputeRequirement(kind, 1);
+            requirement.profile = name + "-" + tier_name;
+            requirement.memory_bytes = 128;
+            requirement.compute_units = 1;
+            profile_task.compute_resources.push_back(requirement);
+            ok &= ExpectStatus(controller.SubmitTask(profile_task), StatusCode::kOk,
+                               "profile-specific task should pass validation");
+            const auto profile_allocation = controller.Allocate(profile_task.task_id, 30s, now);
+            ok &= ExpectStatus(profile_allocation.status, StatusCode::kOk,
+                               "each low, medium, and high profile should be schedulable");
+            if (!profile_allocation.allocation.has_value() || profile_allocation.allocation->compute_resources.size() != 1) {
+                return Expect(false, "profile-specific task should return one compute allocation");
+            }
+            ok &= Expect(profile_allocation.allocation->compute_resources[0].profile == requirement.profile &&
+                             profile_allocation.allocation->compute_resources[0].tier == tier,
+                         "profile-specific allocation should match the requested profile and tier");
+        }
+    }
+
+    TaskSpec competing_network_task;
+    competing_network_task.task_id = "competing-network-task";
+    network.bandwidth_mbps = 50'000;
+    competing_network_task.network = network;
+    ok &= ExpectStatus(controller.SubmitTask(competing_network_task), StatusCode::kOk,
+                       "network-only reservation should be accepted");
+    ok &= ExpectStatus(controller.Allocate("competing-network-task", 30s, now).status, StatusCode::kResourceExhausted,
+                       "network bandwidth must not be overcommitted");
+
+    ok &= ExpectStatus(controller.ReportTaskState("six-kind-task", allocation.allocation->lease.generation,
+                                                  TaskState::kSucceeded, now),
+                       StatusCode::kOk, "terminal task should release compute and network capacity");
+    const auto competing = controller.Allocate("competing-network-task", 30s, now);
+    ok &= ExpectStatus(competing.status, StatusCode::kOk, "released network bandwidth should be reusable");
+    return ok;
+}
+
+bool TestValidationAndTaskTransitions() {
+    ResourceController controller;
+    const auto now = MonotonicClock::time_point{};
+    bool ok = true;
+
+    NodeDescriptor duplicate_resources = MakeGpuNode();
+    duplicate_resources.compute_resources.push_back(duplicate_resources.compute_resources.front());
+    ok &= ExpectStatus(controller.RegisterNode(duplicate_resources, 1, now), StatusCode::kInvalidArgument,
+                       "duplicate compute resource IDs should be rejected");
+    ok &= ExpectStatus(controller.RegisterNode(MakeGpuNode(), 1, now), StatusCode::kOk, "valid node should register");
+
+    TaskSpec invalid_custom_kind;
+    invalid_custom_kind.task_id = "invalid-task";
+    invalid_custom_kind.compute_resources.push_back(MakeComputeRequirement(ComputeKind::kCustom, 10));
+    ok &= ExpectStatus(controller.SubmitTask(invalid_custom_kind), StatusCode::kInvalidArgument,
+                       "custom compute kind should require a stable name");
+
+    TaskSpec pending;
+    pending.task_id = "pending-task";
+    pending.cpu_core_count = 1;
+    ok &= ExpectStatus(controller.SubmitTask(pending), StatusCode::kOk, "CPU task should be accepted");
+    ok &= ExpectStatus(controller.CancelTask("pending-task", "client canceled"), StatusCode::kOk, "pending task should be cancelable");
+    ok &= ExpectStatus(controller.CancelTask("pending-task", "client canceled again"), StatusCode::kOk,
+                       "repeated cancellation should be idempotent");
+    ok &= ExpectStatus(controller.Allocate("pending-task", 1s, now).status, StatusCode::kFailedPrecondition,
+                       "canceled task must not be allocated");
+    ok &= ExpectStatus(controller.ReportTaskState("pending-task", 1, TaskState::kRunning, now), StatusCode::kFailedPrecondition,
+                       "task report must carry a matching allocation generation");
+    return ok;
+}
+
+} // namespace
+
+int main() {
+    const bool ok = TestAllocationAccountingAndIdempotentRelease() && TestLeaseRenewalAndExpiry() &&
+                    TestHeartbeatHealthAndGeneration() && TestSixComputeKindsProfilesAndNetworkPooling() &&
+                    TestValidationAndTaskTransitions();
+    if (ok) {
+        std::cout << "resource_controller_test: PASS\n";
+        return 0;
+    }
+    return 1;
+}

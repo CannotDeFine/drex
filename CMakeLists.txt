@@ -36,6 +36,7 @@ set(BRPC_DEPS
 )
 
 add_subdirectory(proto)
+add_subdirectory(controller)
 add_subdirectory(server)
 add_subdirectory(client)
 

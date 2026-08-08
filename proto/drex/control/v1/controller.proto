@@ -1,0 +1,252 @@
+syntax = "proto3";
+
+package drex.control.v1;
+
+option cc_enable_arenas = true;
+option cc_generic_services = true;
+
+// ControllerService is the versioned control-plane API shared by DReX
+// clients and node agents. Transport adapters map validation failures to
+// stable DReX error codes.
+service ControllerService {
+    rpc RegisterNode(RegisterNodeRequest) returns (RegisterNodeResponse);
+    rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+    rpc SubmitTask(SubmitTaskRequest) returns (SubmitTaskResponse);
+    rpc GetTask(GetTaskRequest) returns (GetTaskResponse);
+    rpc CancelTask(CancelTaskRequest) returns (CancelTaskResponse);
+    rpc RenewLease(RenewLeaseRequest) returns (RenewLeaseResponse);
+    rpc ReportTaskState(ReportTaskStateRequest) returns (ReportTaskStateResponse);
+}
+
+enum NodeHealth {
+    NODE_HEALTH_UNSPECIFIED = 0;
+    NODE_HEALTH_HEALTHY = 1;
+    NODE_HEALTH_STALE = 2;
+}
+
+enum TaskState {
+    TASK_STATE_UNSPECIFIED = 0;
+    TASK_STATE_PENDING = 1;
+    TASK_STATE_ALLOCATED = 2;
+    TASK_STATE_RUNNING = 3;
+    TASK_STATE_SUCCEEDED = 4;
+    TASK_STATE_FAILED = 5;
+    TASK_STATE_CANCELED = 6;
+    TASK_STATE_EXPIRED = 7;
+}
+
+enum ComputeKind {
+    COMPUTE_KIND_UNSPECIFIED = 0;
+    COMPUTE_KIND_CPU = 1;
+    COMPUTE_KIND_GPU = 2;
+    COMPUTE_KIND_NPU = 3;
+    COMPUTE_KIND_FPGA = 4;
+    COMPUTE_KIND_DPU = 5;
+    COMPUTE_KIND_ASIC = 6;
+    COMPUTE_KIND_CUSTOM = 7;
+}
+
+enum ComputeTier {
+    COMPUTE_TIER_UNSPECIFIED = 0;
+    COMPUTE_TIER_LOW = 1;
+    COMPUTE_TIER_MEDIUM = 2;
+    COMPUTE_TIER_HIGH = 3;
+}
+
+enum NetworkKind {
+    NETWORK_KIND_UNSPECIFIED = 0;
+    NETWORK_KIND_ETHERNET = 1;
+    NETWORK_KIND_INFINIBAND = 2;
+    NETWORK_KIND_ROCE = 3;
+    NETWORK_KIND_PCIE = 4;
+    NETWORK_KIND_CXL = 5;
+    NETWORK_KIND_CUSTOM = 6;
+}
+
+message AgentEndpoint {
+    string host = 1;
+    uint32 port = 2;
+}
+
+message ComputeCapacity {
+    uint64 memory_bytes = 1;
+    uint32 compute_units = 2;
+    uint32 utilization_percent = 3;
+}
+
+message ComputeResourceDescriptor {
+    string resource_id = 1;
+    ComputeKind kind = 2;
+    string custom_kind = 3;
+    string vendor = 4;
+    string model = 5;
+    string profile = 6;
+    ComputeTier tier = 7;
+    map<string, string> labels = 8;
+    ComputeCapacity capacity = 9;
+}
+
+message NetworkChannelDescriptor {
+    string channel_id = 1;
+    NetworkKind kind = 2;
+    string custom_kind = 3;
+    string fabric_id = 4;
+    uint64 bandwidth_mbps = 5;
+    uint32 latency_us = 6;
+    map<string, string> labels = 7;
+}
+
+message NodeDescriptor {
+    string node_id = 1;
+    AgentEndpoint endpoint = 2;
+    uint32 cpu_core_count = 3;
+    uint64 memory_bytes = 4;
+    repeated ComputeResourceDescriptor compute_resources = 5;
+    repeated NetworkChannelDescriptor network_channels = 6;
+}
+
+message NodeRecord {
+    NodeDescriptor node = 1;
+    NodeHealth health = 2;
+    uint64 heartbeat_generation = 3;
+    int64 last_heartbeat_unix_ms = 4;
+}
+
+message ComputeRequirement {
+    ComputeKind kind = 1;
+    string custom_kind = 2;
+    uint32 count = 3;
+    ComputeTier minimum_tier = 4;
+    string profile = 5;
+    map<string, string> required_labels = 6;
+    uint64 memory_bytes = 7;
+    uint32 compute_units = 8;
+    uint32 utilization_percent = 9;
+}
+
+message NetworkRequirement {
+    NetworkKind kind = 1;
+    string custom_kind = 2;
+    string fabric_id = 3;
+    map<string, string> required_labels = 4;
+    uint64 bandwidth_mbps = 5;
+    uint32 max_latency_us = 6;
+}
+
+message ResourceRequirements {
+    uint32 cpu_core_count = 1;
+    uint64 memory_bytes = 2;
+    repeated ComputeRequirement compute_resources = 3;
+    NetworkRequirement network = 4;
+}
+
+message TaskSpec {
+    string task_id = 1;
+    ResourceRequirements resources = 2;
+}
+
+message ComputeAllocation {
+    string resource_id = 1;
+    ComputeKind kind = 2;
+    string custom_kind = 3;
+    string profile = 4;
+    ComputeTier tier = 5;
+    uint64 memory_bytes = 6;
+    uint32 compute_units = 7;
+    uint32 utilization_percent = 8;
+}
+
+message NetworkAllocation {
+    string channel_id = 1;
+    NetworkKind kind = 2;
+    string custom_kind = 3;
+    string fabric_id = 4;
+    uint64 bandwidth_mbps = 5;
+}
+
+message Lease {
+    string lease_id = 1;
+    uint64 generation = 2;
+    int64 expires_at_unix_ms = 3;
+}
+
+message Allocation {
+    string allocation_id = 1;
+    string task_id = 2;
+    string node_id = 3;
+    repeated uint32 cpu_core_ids = 4;
+    uint64 memory_bytes = 5;
+    repeated ComputeAllocation compute_resources = 6;
+    Lease lease = 7;
+    NetworkAllocation network = 8;
+}
+
+message TaskRecord {
+    TaskSpec spec = 1;
+    TaskState state = 2;
+    Allocation allocation = 3;
+}
+
+message RegisterNodeRequest {
+    NodeDescriptor node = 1;
+    uint64 heartbeat_generation = 2;
+}
+
+message RegisterNodeResponse {
+    NodeRecord node = 1;
+}
+
+message HeartbeatRequest {
+    string node_id = 1;
+    uint64 heartbeat_generation = 2;
+}
+
+message HeartbeatResponse {
+    NodeRecord node = 1;
+}
+
+message SubmitTaskRequest {
+    TaskSpec task = 1;
+    uint64 lease_duration_ms = 2;
+}
+
+message SubmitTaskResponse {
+    TaskRecord task = 1;
+}
+
+message GetTaskRequest {
+    string task_id = 1;
+}
+
+message GetTaskResponse {
+    TaskRecord task = 1;
+}
+
+message CancelTaskRequest {
+    string task_id = 1;
+}
+
+message CancelTaskResponse {
+    TaskRecord task = 1;
+}
+
+message RenewLeaseRequest {
+    string task_id = 1;
+    uint64 lease_generation = 2;
+    uint64 lease_duration_ms = 3;
+}
+
+message RenewLeaseResponse {
+    Lease lease = 1;
+}
+
+message ReportTaskStateRequest {
+    string task_id = 1;
+    uint64 lease_generation = 2;
+    TaskState state = 3;
+    string message = 4;
+}
+
+message ReportTaskStateResponse {
+    TaskRecord task = 1;
+}

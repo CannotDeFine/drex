@@ -1,0 +1,102 @@
+# Heterogeneous Resource Requirements
+
+## Target capability
+
+DReX must abstract, pool, and schedule at least these six compute kinds:
+
+1. CPU;
+2. GPU;
+3. NPU;
+4. FPGA;
+5. DPU;
+6. ASIC.
+
+The type system also accepts a stable, named custom kind so a new accelerator
+does not require weakening validation or pretending that it is one of the six
+built-in kinds.
+
+At least three compute kinds must each expose three distinct resource profiles
+covering low, medium, and high tiers. The control-plane test catalog currently
+uses CPU, GPU, and NPU as the representative three kinds. This choice is test
+data, not scheduler policy; DPU or another kind can use the same profile model
+without changing the controller.
+
+## Meaning of support
+
+The project reports support at three separate levels:
+
+| Level | Evidence | Meaning |
+| --- | --- | --- |
+| Control plane | Deterministic simulated inventory and unit tests | The type can be registered, matched, capacity-checked, allocated, leased, and released. |
+| Provider integration | Agent provider plus integration tests | DReX can discover the real device and translate an allocation into provider-specific actions. |
+| Hardware validation | Tests on the named device and driver | Discovery, isolation, execution, failure handling, and accounting are verified on physical hardware. |
+
+Passing a simulated control-plane test is not hardware validation. Each
+provider and profile records whether it is simulated or hardware-backed, and
+user-facing status must preserve that distinction.
+
+## Compute resource acceptance
+
+Every compute resource has:
+
+- a stable node-local resource ID;
+- a built-in or named custom kind;
+- vendor and model identity;
+- a stable profile name and low/medium/high tier;
+- extensible capability labels;
+- memory, compute-unit, and utilization capacities;
+- current reservations for every capacity dimension.
+
+A successful allocation returns the concrete resource IDs and requested
+capacity. A request either reserves all CPU, node memory, compute, and network
+resources or changes no accounting. Concurrent tasks must not exceed any
+capacity dimension.
+
+## Heterogeneous network acceptance
+
+Network channels are first-class pooled resources rather than implicit RPC
+configuration. The initial model recognizes Ethernet, InfiniBand, RoCE, PCIe,
+CXL, and named custom channels. Each channel advertises:
+
+- a stable node-local channel ID;
+- channel and fabric identity;
+- bandwidth and latency;
+- extensible capabilities such as RDMA;
+- currently reserved bandwidth.
+
+The scheduler must jointly satisfy compute and channel requirements and return
+the selected channel in the allocation. Bandwidth cannot be overcommitted and
+is released with the task lease.
+
+Multi-node topology paths, switch capacity, and gang allocation are required
+for remote multi-device jobs but are a later milestone. The node-local channel
+reservation implemented first is the accounting foundation for that graph.
+
+## Current hardware boundary
+
+The present development machine has a usable GPU but does not provide all six
+accelerator kinds or three physical models for three kinds. Therefore:
+
+- six-kind scheduling and the nine representative tier profiles are validated
+  with simulated inventory;
+- the first real accelerator provider will target the local GPU;
+- CPU discovery and enforcement can use normal Linux facilities;
+- NPU, FPGA, DPU, and ASIC hardware-validation claims remain pending until
+  suitable devices or remote test agents are available;
+- non-Ethernet channel enforcement remains pending until a corresponding
+  fabric or a controlled emulator is available.
+
+This boundary is part of the acceptance report and must not be hidden by mock
+results.
+
+## Delivery milestones
+
+1. Versioned compute/profile/network protocol and transactional controller
+   accounting.
+2. Simulated multi-node catalog and test harness covering six compute kinds,
+   three tiers for at least three kinds, and multiple network channels.
+3. Real local GPU and CPU providers with inventory reconciliation.
+4. Controller bRPC process and agent heartbeat integration.
+5. Network topology graph and multi-node scheduling.
+6. Additional real providers and hardware-specific enforcement as devices
+   become available.

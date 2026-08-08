@@ -11,3 +11,17 @@ drex_enable_static_analysis(client_api_test)
 
 add_test(NAME client_api_test COMMAND client_api_test)
 set_tests_properties(client_api_test PROPERTIES TIMEOUT 15)
+
+add_executable(resource_controller_test
+    resource_controller_test.cc
+)
+target_link_libraries(resource_controller_test
+    PRIVATE
+        project_options
+        project_warnings
+        drex::controller_core
+)
+drex_enable_static_analysis(resource_controller_test)
+
+add_test(NAME resource_controller_test COMMAND resource_controller_test)
+set_tests_properties(resource_controller_test PROPERTIES TIMEOUT 15)

@@ -1,0 +1,293 @@
+#pragma once
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace drex::controller {
+
+using MonotonicClock = std::chrono::steady_clock;
+using TimePoint = MonotonicClock::time_point;
+
+enum class StatusCode {
+    kOk,
+    kInvalidArgument,
+    kAlreadyExists,
+    kNotFound,
+    kFailedPrecondition,
+    kResourceExhausted,
+};
+
+class Status {
+  public:
+    Status() = default;
+    Status(StatusCode code, std::string message);
+
+    static Status Ok();
+    static Status Error(StatusCode code, std::string message);
+
+    [[nodiscard]] bool ok() const;
+    [[nodiscard]] StatusCode code() const;
+    [[nodiscard]] const std::string &message() const;
+
+  private:
+    StatusCode code_{StatusCode::kOk};
+    std::string message_;
+};
+
+enum class NodeHealth {
+    kHealthy,
+    kStale,
+};
+
+enum class TaskState {
+    kPending,
+    kAllocated,
+    kRunning,
+    kSucceeded,
+    kFailed,
+    kCanceled,
+    kExpired,
+};
+
+enum class ComputeKind {
+    kCpu,
+    kGpu,
+    kNpu,
+    kFpga,
+    kDpu,
+    kAsic,
+    kCustom,
+};
+
+enum class ComputeTier {
+    kLow,
+    kMedium,
+    kHigh,
+};
+
+enum class NetworkKind {
+    kEthernet,
+    kInfiniBand,
+    kRoce,
+    kPcie,
+    kCxl,
+    kCustom,
+};
+
+struct ComputeCapacity {
+    std::uint64_t memory_bytes{0};
+    std::uint32_t compute_units{0};
+    std::uint32_t utilization_percent{100};
+};
+
+struct ComputeResourceDescriptor {
+    std::string resource_id;
+    ComputeKind kind{ComputeKind::kCustom};
+    std::string custom_kind;
+    std::string vendor;
+    std::string model;
+    std::string profile;
+    ComputeTier tier{ComputeTier::kMedium};
+    std::map<std::string, std::string> labels;
+    ComputeCapacity capacity;
+};
+
+struct NetworkChannelDescriptor {
+    std::string channel_id;
+    NetworkKind kind{NetworkKind::kEthernet};
+    std::string custom_kind;
+    std::string fabric_id;
+    std::uint64_t bandwidth_mbps{0};
+    std::uint32_t latency_us{0};
+    std::map<std::string, std::string> labels;
+};
+
+struct NodeDescriptor {
+    std::string node_id;
+    std::string endpoint;
+    std::uint32_t cpu_core_count{0};
+    std::uint64_t memory_bytes{0};
+    std::vector<ComputeResourceDescriptor> compute_resources;
+    std::vector<NetworkChannelDescriptor> network_channels;
+};
+
+struct ComputeRequirement {
+    ComputeKind kind{ComputeKind::kCustom};
+    std::string custom_kind;
+    std::uint32_t count{0};
+    std::optional<ComputeTier> minimum_tier;
+    std::string profile;
+    std::map<std::string, std::string> required_labels;
+    std::uint64_t memory_bytes{0};
+    std::uint32_t compute_units{0};
+    std::uint32_t utilization_percent{0};
+};
+
+struct NetworkRequirement {
+    std::optional<NetworkKind> kind;
+    std::string custom_kind;
+    std::string fabric_id;
+    std::map<std::string, std::string> required_labels;
+    std::uint64_t bandwidth_mbps{0};
+    std::uint32_t max_latency_us{0};
+};
+
+struct TaskSpec {
+    std::string task_id;
+    std::uint32_t cpu_core_count{0};
+    std::uint64_t memory_bytes{0};
+    std::vector<ComputeRequirement> compute_resources;
+    std::optional<NetworkRequirement> network;
+};
+
+struct ComputeAllocation {
+    std::string resource_id;
+    ComputeKind kind{ComputeKind::kCustom};
+    std::string custom_kind;
+    std::string profile;
+    ComputeTier tier{ComputeTier::kMedium};
+    std::uint64_t memory_bytes{0};
+    std::uint32_t compute_units{0};
+    std::uint32_t utilization_percent{0};
+};
+
+struct NetworkAllocation {
+    std::string channel_id;
+    NetworkKind kind{NetworkKind::kEthernet};
+    std::string custom_kind;
+    std::string fabric_id;
+    std::uint64_t bandwidth_mbps{0};
+};
+
+struct Lease {
+    std::string lease_id;
+    std::uint64_t generation{0};
+    TimePoint expires_at;
+};
+
+struct Allocation {
+    std::string allocation_id;
+    std::string task_id;
+    std::string node_id;
+    std::vector<std::uint32_t> cpu_core_ids;
+    std::uint64_t memory_bytes{0};
+    std::vector<ComputeAllocation> compute_resources;
+    std::optional<NetworkAllocation> network;
+    Lease lease;
+};
+
+struct ComputeUsage {
+    std::uint64_t memory_bytes{0};
+    std::uint32_t compute_units{0};
+    std::uint32_t utilization_percent{0};
+};
+
+struct ComputeResourceSnapshot {
+    ComputeResourceDescriptor descriptor;
+    ComputeUsage used;
+};
+
+struct NetworkChannelSnapshot {
+    NetworkChannelDescriptor descriptor;
+    std::uint64_t used_bandwidth_mbps{0};
+};
+
+struct NodeSnapshot {
+    NodeDescriptor descriptor;
+    NodeHealth health{NodeHealth::kHealthy};
+    std::uint64_t heartbeat_generation{0};
+    TimePoint last_heartbeat;
+    std::uint32_t used_cpu_core_count{0};
+    std::uint64_t used_memory_bytes{0};
+    std::vector<ComputeResourceSnapshot> compute_resources;
+    std::vector<NetworkChannelSnapshot> network_channels;
+};
+
+struct TaskSnapshot {
+    TaskSpec spec;
+    TaskState state{TaskState::kPending};
+    std::optional<Allocation> allocation;
+    std::uint64_t last_allocation_generation{0};
+    std::string status_message;
+};
+
+struct AllocationResult {
+    Status status;
+    std::optional<Allocation> allocation;
+};
+
+struct LeaseResult {
+    Status status;
+    std::optional<Lease> lease;
+};
+
+class ResourceController {
+  public:
+    Status RegisterNode(const NodeDescriptor &node, std::uint64_t heartbeat_generation, TimePoint now);
+    Status Heartbeat(const std::string &node_id, std::uint64_t heartbeat_generation, TimePoint now);
+    std::size_t MarkStaleNodes(TimePoint now, std::chrono::milliseconds heartbeat_timeout);
+
+    Status SubmitTask(const TaskSpec &task);
+    AllocationResult Allocate(const std::string &task_id, std::chrono::milliseconds lease_duration, TimePoint now);
+    LeaseResult RenewLease(const std::string &task_id, std::uint64_t generation, std::chrono::milliseconds lease_duration, TimePoint now);
+    Status ReportTaskState(const std::string &task_id, std::uint64_t generation, TaskState state, TimePoint now, std::string message = {});
+    Status CancelTask(const std::string &task_id, std::string message = {});
+    std::size_t ExpireLeases(TimePoint now);
+
+    [[nodiscard]] std::optional<NodeSnapshot> GetNode(const std::string &node_id) const;
+    [[nodiscard]] std::optional<TaskSnapshot> GetTask(const std::string &task_id) const;
+
+  private:
+    struct ComputeResourceRecord {
+        ComputeResourceDescriptor descriptor;
+        ComputeUsage used;
+    };
+
+    struct NetworkChannelRecord {
+        NetworkChannelDescriptor descriptor;
+        std::uint64_t used_bandwidth_mbps{0};
+    };
+
+    struct NodeRecord {
+        NodeDescriptor descriptor;
+        NodeHealth health{NodeHealth::kHealthy};
+        std::uint64_t heartbeat_generation{0};
+        TimePoint last_heartbeat;
+        std::set<std::uint32_t> allocated_cpu_cores;
+        std::uint64_t used_memory_bytes{0};
+        std::map<std::string, ComputeResourceRecord> compute_resources;
+        std::map<std::string, NetworkChannelRecord> network_channels;
+    };
+
+    struct TaskRecord {
+        TaskSpec spec;
+        TaskState state{TaskState::kPending};
+        std::optional<Allocation> allocation;
+        std::uint64_t last_allocation_generation{0};
+        std::string status_message;
+    };
+
+    static Status ValidateNode(const NodeDescriptor &node, std::uint64_t heartbeat_generation);
+    static Status ValidateTask(const TaskSpec &task);
+    static bool IsTerminal(TaskState state);
+    static bool CanReportTransition(TaskState from, TaskState to);
+
+    bool TryCreateAllocation(const NodeRecord &node, const TaskSpec &task, Allocation *allocation) const;
+    void ReserveAllocation(NodeRecord *node, const Allocation &allocation);
+    void ReleaseAllocation(TaskRecord *task);
+    Status FinishTask(TaskRecord *task, TaskState state, std::string message);
+
+    mutable std::mutex mutex_;
+    std::map<std::string, NodeRecord> nodes_;
+    std::map<std::string, TaskRecord> tasks_;
+    std::uint64_t next_allocation_generation_{1};
+};
+
+} // namespace drex::controller

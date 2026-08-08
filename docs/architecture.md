@@ -1,0 +1,124 @@
+# DReX Architecture
+
+## Mission
+
+DReX is an independently implemented heterogeneous resource management and
+remote execution system. It owns resource discovery, admission, allocation,
+execution, accounting, and task lifecycle. Device schedulers such as XSched are
+optional backends rather than sources of DReX control-plane state.
+
+## Runtime components
+
+```text
+drex-client
+    |
+    v
+drex-controller  <---- heartbeats and task state ----  drex-agent
+    |                                                  |
+    +---- allocation and lease ----------------------->+---- process/cgroup
+                                                       +---- device binding
+                                                       +---- XSched adapter
+```
+
+### Controller
+
+The controller owns cluster-wide state:
+
+- node membership and health;
+- compute-resource and network-channel inventory and allocatable capacity;
+- task admission and placement;
+- allocation leases and resource accounting;
+- task state transitions and failure recovery.
+
+The controller must not manipulate a worker's local cgroups or device runtime.
+It records desired allocation and delegates enforcement to the agent.
+
+### Agent
+
+One agent runs on each worker node. The existing `remote_server` is the starting
+point for this component. The agent owns node-local behavior:
+
+- compute-provider and network-channel discovery with periodic heartbeats;
+- allocation-token validation;
+- workspace upload and lifecycle;
+- process creation, cancellation, and output streaming;
+- CPU affinity, cgroup, memory, and device enforcement;
+- allocated network-channel configuration and bandwidth enforcement;
+- optional scheduling-backend integration.
+
+### Client
+
+Clients submit declarative task and resource requirements to the controller.
+They do not choose a worker, mutate controller accounting directly, or rely on
+machine-specific paths.
+
+### Scheduling adapters
+
+An adapter translates DReX allocation intent into a node-local scheduling
+backend. The XSched adapter may configure task environment and send supported
+hints, but DReX remains correct when the adapter is disabled.
+
+## Core data model
+
+The control plane uses DReX-owned, versioned types:
+
+- `Node`: identity, endpoint, health, and heartbeat generation;
+- `ComputeResource`: stable node-local identity, built-in or custom kind,
+  model, profile, tier, capabilities, and capacity;
+- `NetworkChannel`: stable node-local identity, transport kind, fabric,
+  bandwidth, latency, and capabilities;
+- `Task`: requested work and lifecycle state;
+- `Allocation`: assigned node, compute resource IDs, CPU cores, memory,
+  network channel, bandwidth, and utilization;
+- `Lease`: allocation ownership, generation, and expiry.
+
+An agent must receive the complete allocation, including assigned compute
+resource and network-channel IDs. Selecting only a node is insufficient because
+it cannot enforce the resource decision.
+
+Built-in compute kinds are CPU, GPU, NPU, FPGA, DPU, and ASIC. A named custom
+kind preserves extensibility without weakening validation for the built-in
+set. Resource profiles are inventory data rather than hard-coded product
+models, and every profile declares a low, medium, or high tier.
+
+## Required invariants
+
+1. A successful allocation is released exactly once or expires by lease.
+2. Controller accounting changes and allocation generations are monotonic.
+3. An agent starts work only for a valid allocation issued to that node.
+4. Assigned compute, CPU, and network resources are applied before user code
+   executes.
+5. Task cancellation terminates the complete process group.
+6. User-provided paths never escape the agent workspace.
+7. External scheduler failures do not silently corrupt DReX accounting.
+
+## Source layout
+
+Current code remains in `client/`, `server/`, and `proto/` while it is migrated.
+New control-plane work should converge on:
+
+```text
+client/       command-line clients and client libraries
+controller/   global APIs, state, placement, leases, and persistence
+agent/        node service, discovery, enforcement, and execution
+common/       small shared domain types and utilities
+proto/        versioned public RPC contracts
+adapters/     optional external integrations
+tests/        unit and integration tests
+```
+
+Directories are introduced only with working code; empty architecture folders
+are not committed.
+
+## Current migration state
+
+The first controller core is implemented in `controller/`. It provides an
+in-memory, thread-safe model for node health, task state, allocation leases,
+and CPU, memory, compute-resource, and network-bandwidth accounting. The public
+control-plane contract is `drex.control.v1` under `proto/drex/control/v1/`.
+
+This core is intentionally independent of bRPC and wall-clock time. A later
+service layer will translate protobuf messages and stable transport errors to
+the domain API, inject monotonic time, and run heartbeat and lease-expiry
+sweeps. See [Controller API](controller-api.md) for the current semantics and
+compatibility rules.

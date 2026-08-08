@@ -1,9 +1,9 @@
 # Security Policy
 
 DReX executes uploaded code on remote nodes. The current transport uses
-insecure gRPC credentials and does not yet provide authentication or workload
-sandboxing. Do not expose the service to an untrusted network or run it with
-more operating-system privileges than required.
+unencrypted bRPC connections and does not yet provide authentication or
+workload sandboxing. Do not expose the service to an untrusted network or run
+it with more operating-system privileges than required.
 
 Security-sensitive changes must consider:
 
