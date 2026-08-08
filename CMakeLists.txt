@@ -38,3 +38,8 @@ set(BRPC_DEPS
 add_subdirectory(proto)
 add_subdirectory(server)
 add_subdirectory(client)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_subdirectory(tests)
+endif()
