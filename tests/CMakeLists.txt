@@ -25,3 +25,17 @@ drex_enable_static_analysis(resource_controller_test)
 
 add_test(NAME resource_controller_test COMMAND resource_controller_test)
 set_tests_properties(resource_controller_test PROPERTIES TIMEOUT 15)
+
+add_executable(inventory_collector_test
+    inventory_collector_test.cc
+)
+target_link_libraries(inventory_collector_test
+    PRIVATE
+        project_options
+        project_warnings
+        drex::agent_inventory
+)
+drex_enable_static_analysis(inventory_collector_test)
+
+add_test(NAME inventory_collector_test COMMAND inventory_collector_test)
+set_tests_properties(inventory_collector_test PROPERTIES TIMEOUT 15)
