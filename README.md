@@ -7,13 +7,25 @@ DReX 是一个基于 bRPC 的远程任务执行与异构资源调度验证系统
 ## 目录结构
 
 - `client/`：客户端入口和共享上传、执行逻辑。
+- `controller/`：异构资源状态、资源核算、放置和租约管理。
 - `server/`：bRPC 服务端、任务执行器、工作区管理、配置管理和运行时控制。
 - `proto/`：bRPC 服务协议定义。
 - `config/`：服务端配置文件示例。
 - `application/`：GPU、DPU 等测试负载示例。
+- `tests/`：确定性的单元测试和集成测试。
 - `scripts/`：三方依赖构建脚本。
 - `3rdparty/`：三方依赖源码和本地安装目录。
 - `workspace/`：默认服务端运行工作区和日志目录。
+
+## 项目文档
+
+- 贡献者环境和构建方式见 `docs/development.md`。
+- 控制器与代理的目标架构见 `docs/architecture.md`。
+- 异构算力与网络验收要求见 `docs/requirements.md`。
+- 版本化控制器接口及资源语义见 `docs/controller-api.md`。
+- 标准开发流程和完成定义见 `docs/workflow.md`。
+- 贡献和提交规则见 `CONTRIBUTING.md` 与 `docs/git-guidelines.md`。
+- 实验负载说明见 `application/README.md`。
 
 ## 构建
 
@@ -23,10 +35,12 @@ DReX 是一个基于 bRPC 的远程任务执行与异构资源调度验证系统
 ./scripts/build_deps.sh
 ```
 
-再构建 DReX：
+再使用标准 CMake preset 构建并测试 DReX：
 
 ```bash
-./compile.sh
+cmake --preset standard
+cmake --build --preset standard
+ctest --preset standard
 ```
 
 构建产物默认位于：
@@ -36,11 +50,15 @@ DReX 是一个基于 bRPC 的远程任务执行与异构资源调度验证系统
 - `build/client/integrated_client`
 - `build/client/resource_client`
 
-`compile.sh` 使用 `RPC_THIRD_PARTY_PREFIX` 指定三方依赖安装前缀，默认是 `3rdparty/install`。
+如需使用自定义三方依赖安装前缀，可在配置 preset 时设置
+`RPC_THIRD_PARTY_PREFIX`：
 
 ```bash
-RPC_THIRD_PARTY_PREFIX=/path/to/install ./compile.sh
+cmake --preset standard -DRPC_THIRD_PARTY_PREFIX=/path/to/install
 ```
+
+提交前统一运行 `./scripts/check.sh`。完整开发流程见
+`docs/development.md`。
 
 ## 服务端配置
 

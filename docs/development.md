@@ -1,0 +1,98 @@
+# Development Guide
+
+## Toolchain
+
+DReX requires CMake 3.22 or newer and a C++17 compiler. The current dependency
+bootstrap installs pinned protobuf, bRPC, and Abseil artifacts under
+`3rdparty/install`; spdlog builds from its submodule, while OpenSSL, gflags,
+and LevelDB are system dependencies.
+
+Optional developer tools:
+
+- clang-format 14 or newer;
+- clang-tidy 14 or newer;
+- AddressSanitizer and UndefinedBehaviorSanitizer support in the compiler;
+- a CUDA Toolkit when changing CUDA applications.
+
+## CMake presets
+
+`standard` builds the normal release configuration and enables tests.
+
+```sh
+cmake --preset standard
+cmake --build --preset standard
+ctest --preset standard
+```
+
+`sanitizer` builds a debug configuration with AddressSanitizer and
+UndefinedBehaviorSanitizer. LeakSanitizer is disabled in the shared preset
+because it cannot run under ptrace-based managed environments; enable
+`detect_leaks=1` explicitly on a compatible release-validation host.
+
+```sh
+cmake --preset sanitizer
+cmake --build --preset sanitizer
+ctest --preset sanitizer
+```
+
+`lint` attaches the repository clang-tidy configuration to first-party
+targets. It requires `clang-tidy` to be installed.
+
+```sh
+cmake --preset lint
+cmake --build --preset lint
+```
+
+Use `CMakeUserPresets.json` for local-only overrides; it is intentionally
+ignored by Git.
+
+## Formatting
+
+`scripts/format.sh` operates on changed first-party source files by default.
+`--all` covers the complete core system source set; CUDA application sources
+are additionally enforced by `scripts/check_cuda.sh`.
+
+```sh
+./scripts/format.sh
+./scripts/format.sh --check
+./scripts/format.sh --all --check
+```
+
+The unified `scripts/check.sh` entrypoint always checks the complete core source
+formatting baseline. CI, Git hooks, and local validation call this entrypoint so
+the check policy has one implementation.
+
+## Unified checks
+
+`scripts/check.sh` is the only supported check orchestrator. Its default mode
+runs:
+
+1. whitespace, conflict-marker, and generated-artifact policy;
+2. CMake preset, CI YAML, and documentation validation;
+3. commit-message validation when `DREX_COMMIT_BASE` is set;
+4. Bash syntax and ShellCheck when available;
+5. complete core source formatting;
+6. standard build and unit tests;
+7. ASan/UBSan build and unit tests;
+8. clang-tidy when available;
+9. formatting and warning-clean compilation of standalone CUDA sources when
+   `nvcc` is available.
+
+`--repository-only` runs items 1–5 for fast CI policy feedback.
+`--commit-message-file <path>` is used by the managed Git hook.
+
+## Testing policy
+
+- Unit tests must not require a network service, accelerator, or root access.
+- Integration tests may start loopback services but must use isolated temporary
+  workspaces and deterministic timeouts.
+- Accelerator tests must declare their hardware and driver prerequisites and
+  report a skip when the environment does not satisfy them.
+- Bug fixes require a regression test whenever the behavior can be reproduced
+  deterministically.
+
+## Generated and experimental artifacts
+
+Generated protobuf sources belong in the build tree. Models, engine files,
+benchmark results, logs, and compiled application outputs are local artifacts
+and must not be added to source control.
