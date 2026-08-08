@@ -119,6 +119,9 @@ fi
 echo "==> repository artifact policy"
 check_changed_artifacts
 
+echo "==> RPC stack policy"
+python3 ./scripts/check_rpc_stack.py
+
 echo "==> project configuration"
 cmake --list-presets >/dev/null
 if command -v ruby >/dev/null 2>&1; then

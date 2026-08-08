@@ -62,7 +62,6 @@ jobs:
         run: |
           git submodule update --init \
             3rdparty/protobuf \
-            3rdparty/grpc \
             3rdparty/brpc \
             3rdparty/spdlog
 
@@ -71,7 +70,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: 3rdparty/install
-          key: ${{ runner.os }}-rpc-deps-${{ hashFiles('.gitmodules', 'scripts/build_deps.sh', '3rdparty/protobuf/CMakeLists.txt', '3rdparty/grpc/CMakeLists.txt', '3rdparty/brpc/CMakeLists.txt') }}
+          key: ${{ runner.os }}-rpc-deps-${{ hashFiles('.gitmodules', 'scripts/build_deps.sh', '3rdparty/protobuf/CMakeLists.txt', '3rdparty/brpc/CMakeLists.txt') }}
 
       - name: Build dependencies
         if: steps.dependency-cache.outputs.cache-hit != 'true'

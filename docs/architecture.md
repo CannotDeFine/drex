@@ -7,6 +7,10 @@ remote execution system. It owns resource discovery, admission, allocation,
 execution, accounting, and task lifecycle. Device schedulers such as XSched are
 optional backends rather than sources of DReX control-plane state.
 
+bRPC is the sole RPC transport for DReX first-party services. Protocol
+definitions continue to use protobuf messages and generic services, while
+transport behavior, errors, clients, and servers remain bRPC-native.
+
 ## Runtime components
 
 ```text

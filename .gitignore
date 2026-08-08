@@ -8,7 +8,6 @@
 /worklog.md
 /3rdparty/build
 /3rdparty/install
-/3rdparty/grpc/
 /Heterogenous-ResourcePool/
 /xsched/
 /application/**/build/

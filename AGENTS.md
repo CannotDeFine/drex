@@ -6,6 +6,8 @@ These instructions apply to the entire repository.
 
 - DReX is an independently implemented heterogeneous resource management and
   remote execution system.
+- Use bRPC as the only RPC transport in DReX first-party code. Do not introduce
+  a second RPC runtime or code-generation toolchain.
 - Keep the runtime split into a global controller, per-node agents, and clients.
 - Treat XSched as an optional external scheduling backend behind a DReX-owned
   adapter. Do not vendor or modify XSched as part of ordinary DReX changes.
