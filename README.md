@@ -67,9 +67,12 @@ cmake --preset standard -DRPC_THIRD_PARTY_PREFIX=/path/to/install
 ```conf
 address = 0.0.0.0
 port = 8063
-workspace_root = /home/cdf/drex/workspace
-xsched_xcli = /home/cdf/xsched/output/bin/xcli
+workspace_root = workspace
+xsched_xcli =
 ```
+
+`xsched_xcli` 为空时，服务端依次使用 `XSCHED_XCLI`、`XSCHED_ROOT`、
+`XSCHED_BUILD_DIR` 和 `PATH` 查找 `xcli`；也可在配置文件中指定明确路径。
 
 启动服务端：
 

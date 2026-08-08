@@ -3,5 +3,8 @@
 
 address = 0.0.0.0
 port = 8063
-workspace_root = /home/cdf/drex/workspace
-xsched_xcli = /home/cdf/xsched/output/bin/xcli
+workspace_root = workspace
+
+# Leave empty to discover xcli through XSCHED_XCLI, XSCHED_ROOT,
+# XSCHED_BUILD_DIR, or PATH.
+xsched_xcli =

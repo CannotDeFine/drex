@@ -86,14 +86,39 @@ std::vector<pid_t> FindPidsInProcessGroup(pid_t pgid) {
 }
 
 std::string GetXcliPath() {
-    return GetServerConfig().xsched_xcli.string();
+    const fs::path &configured = GetServerConfig().xsched_xcli;
+    if (!configured.empty()) {
+        return configured.string();
+    }
+
+    const char *env = std::getenv("XSCHED_XCLI");
+    if (env != nullptr && env[0] != '\0') {
+        return env;
+    }
+
+    std::vector<fs::path> candidates;
+    const char *root = std::getenv("XSCHED_ROOT");
+    if (root != nullptr && root[0] != '\0') {
+        candidates.emplace_back(fs::path(root) / "output" / "bin" / "xcli");
+        candidates.emplace_back(fs::path(root) / "build" / "service" / "xcli");
+    }
+    const char *build_dir = std::getenv("XSCHED_BUILD_DIR");
+    if (build_dir != nullptr && build_dir[0] != '\0') {
+        candidates.emplace_back(fs::path(build_dir) / "service" / "xcli");
+    }
+    for (const auto &candidate : candidates) {
+        if (access(candidate.c_str(), X_OK) == 0) {
+            return candidate.string();
+        }
+    }
+    return "xcli";
 }
 
 bool RunXcliHint(pid_t pid, int utilization, std::string *error) {
     const std::string xcli = GetXcliPath();
-    if (!fs::exists(xcli)) {
+    if (xcli.find('/') != std::string::npos && access(xcli.c_str(), X_OK) != 0) {
         if (error != nullptr) {
-            *error = "xcli not found: " + xcli;
+            *error = "xcli is not executable: " + xcli;
         }
         return false;
     }
@@ -108,7 +133,7 @@ bool RunXcliHint(pid_t pid, int utilization, std::string *error) {
         return false;
     }
     if (child == 0) {
-        execl(xcli.c_str(), "xcli", "hint", "--pid", pid_arg.c_str(), "-u", util_arg.c_str(), static_cast<char *>(nullptr));
+        execlp(xcli.c_str(), "xcli", "hint", "--pid", pid_arg.c_str(), "-u", util_arg.c_str(), static_cast<char *>(nullptr));
         _exit(127);
     }
 

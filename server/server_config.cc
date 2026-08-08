@@ -127,7 +127,7 @@ ServerConfig DefaultServerConfig() {
     config.address = "0.0.0.0";
     config.port = 8063;
     config.workspace_root = kProjectRoot / "workspace";
-    config.xsched_xcli = "/home/cdf/xsched/output/bin/xcli";
+    config.xsched_xcli.clear();
     return config;
 }
 
