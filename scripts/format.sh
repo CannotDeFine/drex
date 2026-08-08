@@ -38,7 +38,7 @@ fi
 is_first_party_source() {
     local path="$1"
     case "$path" in
-    controller/* | agent/* | common/* | adapters/* | tests/*)
+    controller/* | agent/* | common/* | adapters/* | tests/* | application/*)
         case "$path" in
         *.c | *.cc | *.cpp | *.h | *.hpp | *.cu | *.cuh)
             return 0

@@ -36,7 +36,7 @@ Available presets are documented in [development.md](docs/development.md).
 
 ## Format and validate
 
-Format changed first-party C and C++ files:
+Format changed first-party C, C++, and CUDA files:
 
 ```sh
 ./scripts/format.sh
@@ -51,8 +51,8 @@ Run all locally available checks before requesting review:
 The check entrypoint validates repository policy, configuration, documentation,
 commit messages when a base revision is provided, shell scripts, and all core
 source formatting. It then builds and tests the standard and sanitizer
-configurations and runs clang-tidy when installed. Optional toolchain skips are
-reported.
+configurations, runs clang-tidy when installed, and compiles all standalone CUDA
+sources when `nvcc` is available. Optional toolchain skips are reported.
 
 ## Review expectations
 

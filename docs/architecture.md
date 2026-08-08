@@ -100,7 +100,8 @@ models, and every profile declares a low, medium, or high tier.
 
 ## Source layout
 
-The repository contains only implemented components of the target architecture:
+The production source tree contains only implemented components of the target
+architecture. Hardware experiments remain isolated from runtime code:
 
 ```text
 controller/   domain state, placement, leases, and the bRPC service
@@ -108,6 +109,7 @@ agent/        provider interfaces and atomic resource inventory
 common/       small shared domain types and utilities
 proto/        versioned DReX public RPC contracts
 tests/        unit and integration tests
+application/  standalone hardware experiment workloads
 ```
 
 Client and adapter directories will be introduced with their first working

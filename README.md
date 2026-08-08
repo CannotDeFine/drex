@@ -4,7 +4,7 @@ DReX 是一个使用 bRPC 构建的异构资源池化与调度系统。项目采
 Controller、Agent 和 Client 三层架构，并独立实现资源发现、准入、放置、
 租约与资源核算。
 
-当前仓库只保留新架构的有效实现：
+当前仓库的生产代码只保留新架构的有效实现：
 
 - `drex-controller` 提供版本化的 `drex.control.v1.ControllerService`；
 - Controller 支持节点注册与健康状态、任务生命周期、资源放置和租约回收；
@@ -23,6 +23,7 @@ Agent 进程、Client、任务执行与隔离、持久化、高可用和网络�
 - `common/`：Controller 与 Agent 共用的资源模型。
 - `proto/drex/control/v1/`：版本化公共控制面协议。
 - `tests/`：确定性的单元测试、集成测试和硬件探测测试。
+- `application/`：独立的 CPU、GPU 和 DPU 实验负载，不参与核心运行时构建。
 - `cmake/`、`scripts/`：构建、依赖和统一检查逻辑。
 - `docs/`：架构、接口、需求和开发规范。
 - `3rdparty/`：固定版本的 bRPC 与 Protobuf 子模块，以及本地依赖构建目录。
@@ -80,6 +81,9 @@ Controller 提供节点注册、心跳、任务提交与查询、取消、租约
 - [资源 Provider](docs/resource-providers.md)
 - [开发流程](docs/workflow.md)
 - [Git 规范](docs/git-guidelines.md)
+
+`application/` 中部分负载需要单独安装 CUDA、TensorRT、DOCA 或 XSched。
+它们用于硬件实验，不构成 DReX 控制面或 Agent 的实现依赖。
 
 ## 许可证
 
