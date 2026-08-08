@@ -53,8 +53,7 @@ It records desired allocation and delegates enforcement to the agent.
 One agent runs on each device node. The current implementation provides the
 resource-provider and atomic-inventory foundation plus the `drex-agent`
 registration and heartbeat process. The execution service is the next runtime
-slice. The agent owns node-local
-behavior:
+slice. The agent owns node-local behavior:
 
 - compute-provider and network-channel discovery with periodic heartbeats;
 - allocation-token validation;
@@ -73,8 +72,12 @@ machine-specific paths.
 ### Scheduling adapters
 
 An adapter translates DReX allocation intent into a node-local scheduling
-backend. The XSched adapter may configure task environment and send supported
-hints, but DReX remains correct when the adapter is disabled.
+backend. The first `XschedCudaBackend` prepares XSched's transparent CUDA
+environment and library path from a validated allocation lease. XQueue handles
+remain inside the workload process, so DReX does not call XSched's queue APIs
+from the Controller or Agent. DReX remains correct when the adapter is
+disabled. See [Node Scheduling Backends](scheduling-backends.md) for the exact
+boundary.
 
 ## Core data model
 
@@ -118,15 +121,15 @@ architecture. Hardware experiments remain isolated from runtime code:
 
 ```text
 controller/   domain state, placement, leases, and the bRPC service
-agent/        provider interfaces and atomic resource inventory
+agent/        providers, registration runtime, and node scheduling adapters
 common/       small shared domain types and utilities
 proto/        versioned DReX public RPC contracts
 tests/        unit and integration tests
 application/  standalone hardware experiment workloads
 ```
 
-Client and adapter directories will be introduced with their first working
-implementations. The removed direct client-to-worker RPC path is not a
+A Client source directory will be introduced with its first working
+implementation. The removed direct client-to-worker RPC path is not a
 compatibility surface and must not be restored alongside the target
 architecture.
 
@@ -147,6 +150,13 @@ sends monotonic heartbeats, retries transport failures, and re-registers after
 Controller state loss. Other accelerator providers remain future
 hardware-specific work. See [Resource Providers](resource-providers.md) for the
 discovery and validation boundaries.
+
+The first node-scheduling boundary is also implemented in `agent/`. A
+DReX-owned interface accepts only requests tied to a concrete allocation and
+lease. Its transparent CUDA adapter converts validated options and hints into a
+structured XSched launch environment without adding XSched as a source or build
+dependency. The future Agent executor will apply this configuration to child
+processes. See [Node Scheduling Backends](scheduling-backends.md).
 
 The domain core remains independent of bRPC and wall-clock time. The service
 layer validates protobuf enums, maps failures to stable DReX bRPC error codes,

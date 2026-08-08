@@ -47,6 +47,20 @@ drex_enable_static_analysis(agent_runtime_test)
 add_test(NAME agent_runtime_test COMMAND agent_runtime_test)
 set_tests_properties(agent_runtime_test PROPERTIES TIMEOUT 15)
 
+add_executable(xsched_cuda_backend_test
+    xsched_cuda_backend_test.cc
+)
+target_link_libraries(xsched_cuda_backend_test
+    PRIVATE
+        project_options
+        project_warnings
+        drex::agent_scheduling
+)
+drex_enable_static_analysis(xsched_cuda_backend_test)
+
+add_test(NAME xsched_cuda_backend_test COMMAND xsched_cuda_backend_test)
+set_tests_properties(xsched_cuda_backend_test PROPERTIES TIMEOUT 15)
+
 add_executable(inventory_collector_test
     inventory_collector_test.cc
 )

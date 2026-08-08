@@ -63,10 +63,12 @@ An allocation has these guarantees:
 5. Either the complete request is reserved or no resource is changed.
 
 The current placement policy is deterministic first-fit by node ID and then
-compute resource ID. Policy will move behind a scheduler interface before
-adding scoring, topology awareness, or pluggable scheduling. Resource
-correctness remains in the controller state layer and does not depend on
-XSched.
+compute resource ID. Future pool-level placement policy may move behind its own
+Controller interface before adding scoring or topology awareness. This is
+separate from the Agent's node scheduling backend: XSched orders and preempts
+device work only after the Controller has selected a node and issued an
+allocation lease. Resource correctness remains in the Controller state layer
+and does not depend on XSched.
 
 ## Network channel semantics
 

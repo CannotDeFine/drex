@@ -12,9 +12,12 @@ Controller、Agent 和 Client 三层架构，并独立实现资源发现、准�
 - 资源模型覆盖 CPU、GPU、NPU、FPGA、DPU、ASIC 和自定义算力；
 - 网络通道作为可核算资源参与放置；
 - Agent Provider 层可以发现 Linux CPU 和 NVIDIA GPU；
+- Agent 提供 DReX 自有的节点调度后端接口，并能为 CUDA 任务生成经过校验的
+  XSched 透明调度启动配置；
 - 标准、sanitizer、静态分析和仓库策略统一由 `scripts/check.sh` 执行。
 
 Client、任务执行与隔离、持久化、高可用和网络带宽强制执行仍是后续功能。
+XSched 适配边界已经建立，但要等 Agent 执行器实现后才会真正应用到任务子进程。
 仓库不保留旧远程执行服务或迁移期客户端，以免形成第二套架构。
 
 ## 目录结构
@@ -102,6 +105,7 @@ bRPC 失败；Controller 重启丢失内存状态后，Agent 会自动重新注�
 - [异构资源需求](docs/requirements.md)
 - [Controller API](docs/controller-api.md)
 - [资源 Provider](docs/resource-providers.md)
+- [节点调度后端](docs/scheduling-backends.md)
 - [开发流程](docs/workflow.md)
 - [Git 规范](docs/git-guidelines.md)
 
