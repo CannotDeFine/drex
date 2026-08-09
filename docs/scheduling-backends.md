@@ -41,8 +41,10 @@ The result is a structured process-launch configuration:
 - library directories that the future executor must prepend safely.
 
 It is not a shell command and does not mutate the Agent process environment.
-The execution layer will merge the configuration into a child environment
-immediately before starting the workload.
+`LocalProcessExecutor` merges the configuration into a child environment
+immediately before starting the workload. Backend values override task-provided
+values, and prepended library paths are applied without changing the Agent
+process environment.
 
 Cancellation remains an Agent process-lifecycle operation. Terminating the
 complete workload process group also removes its XSched queues; the Controller
@@ -93,10 +95,9 @@ fails closed when no readiness probe exists or the probe reports an unavailable
 
 ## Current limit
 
-The command channel now carries a shell-free executable task specification, but
-the production Agent does not yet launch workload processes. The next runtime
-slice will authenticate the Controller request, confine executable and working
-directory paths, revalidate its allocation at launch time, and apply this
-preparation through the Agent executor. A production `xserver` readiness probe
-will be added with that wiring. Additional XSched platform adapters should
-implement the same DReX interface without changing the Controller.
+The command channel carries a shell-free task specification, and the local
+process executor applies validated scheduling preparation. The production Agent
+does not enable this path until terminal-state reporting and authentication are
+available. A production `xserver` readiness probe will be added with that
+wiring. Additional XSched platform adapters should implement the same DReX
+interface without changing the Controller.

@@ -27,9 +27,10 @@ class NodeCommandExecutor {
     virtual ~NodeCommandExecutor() = default;
 
     // Implementations must make both operations idempotent by allocation ID
-    // and lease generation because delivery is at least once across restarts.
+    // and lease generation because delivery is at least once. A production
+    // executor must also persist or reconcile this identity across restarts.
     [[nodiscard]] virtual CommandExecutionResult Launch(
-        const ::drex::control::v1::Allocation &allocation) = 0;
+        const ::drex::control::v1::LaunchTaskCommand &launch) = 0;
     [[nodiscard]] virtual CommandExecutionResult Cancel(
         const ::drex::control::v1::CancelTaskCommand &cancellation) = 0;
 };

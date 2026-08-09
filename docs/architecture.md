@@ -56,10 +56,10 @@ It records desired allocation and delegates enforcement to the agent.
 
 One agent runs on each device node. The current implementation provides the
 resource-provider and atomic-inventory foundation, the `drex-agent`
-registration and heartbeat process, and a command-pull runtime with an executor
-interface. Its advertised bRPC endpoint exposes live runtime status. A real
-process executor and local enforcement remain the next runtime slice. The agent
-owns node-local behavior:
+registration and heartbeat process, a command-pull runtime, and a local process
+executor. Its advertised bRPC endpoint exposes live runtime status. Reliable
+terminal-state reporting and stronger cgroup/device enforcement remain the next
+runtime slice. The agent owns node-local behavior:
 
 - compute-provider and network-channel discovery with periodic heartbeats;
 - allocation-token validation;
@@ -162,8 +162,14 @@ long poll, dispatch commands through a replaceable executor, and acknowledge
 results. It caches an execution result while an acknowledgement is uncertain,
 so a network retry does not launch the same allocation twice. Cancellation
 rejections are deliberately executed again on redelivery. The production
-`drex-agent` process does not enable this runtime until a real process executor
-and local lease enforcement are available.
+`drex-agent` process does not enable this runtime until a durable process-exit
+reporter, authentication policy, and stronger isolation are available.
+
+The local process executor revalidates the allocation and deadline, confines
+canonical executable and working-directory paths to Agent policy roots, merges
+optional scheduling-backend launch configuration, and calls `execve` without a
+shell. It owns one process group per allocation, escalates cancellation from
+`SIGTERM` to `SIGKILL`, reaps children, and kills work at local lease expiry.
 
 The first Agent runtime is implemented in `agent/`. A provider interface and
 atomic collector merge node-local capacity without depending on the Controller

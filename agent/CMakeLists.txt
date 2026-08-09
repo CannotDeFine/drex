@@ -103,6 +103,24 @@ drex_enable_static_analysis(drex_agent_control)
 
 add_library(drex::agent_control ALIAS drex_agent_control)
 
+add_library(drex_agent_execution
+    local_process_executor.cc
+)
+target_include_directories(drex_agent_execution
+    PUBLIC
+        "${PROJECT_SOURCE_DIR}"
+)
+target_link_libraries(drex_agent_execution
+    PUBLIC
+        drex::agent_control
+        drex::agent_scheduling
+    PRIVATE
+        drex::project_warnings
+)
+drex_enable_static_analysis(drex_agent_execution)
+
+add_library(drex::agent_execution ALIAS drex_agent_execution)
+
 add_executable(drex_agent
     agent_main.cc
 )

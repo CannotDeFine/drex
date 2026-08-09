@@ -65,6 +65,20 @@ drex_enable_static_analysis(node_command_runtime_test)
 add_test(NAME node_command_runtime_test COMMAND node_command_runtime_test)
 set_tests_properties(node_command_runtime_test PROPERTIES TIMEOUT 15)
 
+add_executable(local_process_executor_test
+    local_process_executor_test.cc
+)
+target_link_libraries(local_process_executor_test
+    PRIVATE
+        project_options
+        project_warnings
+        drex::agent_execution
+)
+drex_enable_static_analysis(local_process_executor_test)
+
+add_test(NAME local_process_executor_test COMMAND local_process_executor_test)
+set_tests_properties(local_process_executor_test PROPERTIES TIMEOUT 15)
+
 add_executable(xsched_cuda_backend_test
     xsched_cuda_backend_test.cc
 )

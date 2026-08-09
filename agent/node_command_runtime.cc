@@ -86,7 +86,7 @@ CommandExecutionResult NodeCommandProcessor::Execute(
     const api::NodeCommand &command) const {
     try {
         if (command.payload_case() == api::NodeCommand::kLaunchTask) {
-            return executor_.Launch(command.launch_task().allocation());
+            return executor_.Launch(command.launch_task());
         }
         return executor_.Cancel(command.cancel_task());
     } catch (const std::exception &error) {

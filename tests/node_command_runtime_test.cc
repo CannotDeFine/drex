@@ -128,8 +128,8 @@ class ScriptedControllerClient final : public ControllerClient {
 
 class ScriptedExecutor final : public NodeCommandExecutor {
   public:
-    CommandExecutionResult Launch(const api::Allocation &allocation) override {
-        launched_allocations.push_back(allocation.allocation_id());
+    CommandExecutionResult Launch(const api::LaunchTaskCommand &launch) override {
+        launched_allocations.push_back(launch.allocation().allocation_id());
         if (launch_results.empty()) {
             return CommandExecutionResult::Applied("launch applied");
         }
@@ -264,9 +264,9 @@ ControllerServiceClock MakeClock(TimePoint *monotonic_now,
 
 class RecordingExecutor final : public NodeCommandExecutor {
   public:
-    CommandExecutionResult Launch(const api::Allocation &allocation) override {
+    CommandExecutionResult Launch(const api::LaunchTaskCommand &launch) override {
         std::lock_guard<std::mutex> lock(mutex_);
-        launched_task_ids_.push_back(allocation.task_id());
+        launched_task_ids_.push_back(launch.allocation().task_id());
         return CommandExecutionResult::Applied("fake process started");
     }
 
