@@ -8,6 +8,7 @@
 #include <csignal>
 #include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <fcntl.h>
 #include <map>
 #include <mutex>
@@ -576,7 +577,6 @@ class LocalProcessExecutor::Impl {
                 }
             }
 
-            std::vector<ProcessExitEvent> events;
             lock.lock();
             for (const auto &[allocation_id, status] : exited) {
                 const auto process = processes_.find(allocation_id);
@@ -584,22 +584,34 @@ class LocalProcessExecutor::Impl {
                     continue;
                 }
                 process->second.running = false;
-                events.push_back(MakeExitEvent(process->second, status));
+                pending_exit_events_.push_back(
+                    MakeExitEvent(process->second, status));
             }
-            if (!events.empty()) {
+            if (!exited.empty()) {
                 exited_.notify_all();
             }
             const ProcessExitObserver observer = options_.exit_observer;
+            const std::vector<ProcessExitEvent> events(
+                pending_exit_events_.begin(), pending_exit_events_.end());
             lock.unlock();
+            std::size_t delivered = observer ? 0 : events.size();
             if (observer) {
                 for (const auto &event : events) {
                     try {
-                        observer(event);
+                        if (!observer(event)) {
+                            break;
+                        }
+                        ++delivered;
                     } catch (...) {
+                        break;
                     }
                 }
             }
             lock.lock();
+            while (delivered > 0 && !pending_exit_events_.empty()) {
+                pending_exit_events_.pop_front();
+                --delivered;
+            }
             wakeup_.wait_for(lock, options_.reap_interval);
         }
     }
@@ -610,6 +622,7 @@ class LocalProcessExecutor::Impl {
     std::condition_variable wakeup_;
     std::condition_variable exited_;
     std::map<std::string, ChildProcess> processes_;
+    std::deque<ProcessExitEvent> pending_exit_events_;
     bool stop_requested_{false};
     std::thread reaper_;
 };

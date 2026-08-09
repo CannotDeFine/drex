@@ -109,8 +109,9 @@ results.
 7. Shell-free workload specification, path-confined local process execution,
    process-group cancellation, local lease enforcement, and scheduling-backend
    application.
-8. Restart-safe Agent exit-event outbox, production runtime composition,
-   authentication, cgroup and device isolation, and XSched readiness.
-9. Network topology graph and multi-node scheduling.
-10. Additional real providers and hardware-specific enforcement as devices
+8. Restart-safe Agent exit-event outbox and exact lease-expiry reporting.
+9. Production runtime composition, authentication, cgroup and device isolation,
+   and XSched readiness.
+10. Network topology graph and multi-node scheduling.
+11. Additional real providers and hardware-specific enforcement as devices
    become available.

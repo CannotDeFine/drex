@@ -105,6 +105,7 @@ add_library(drex::agent_control ALIAS drex_agent_control)
 
 add_library(drex_agent_execution
     local_process_executor.cc
+    task_result_outbox.cc
 )
 target_include_directories(drex_agent_execution
     PUBLIC

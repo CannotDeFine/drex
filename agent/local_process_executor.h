@@ -32,7 +32,8 @@ struct ProcessExitEvent {
     std::string message;
 };
 
-using ProcessExitObserver = std::function<void(const ProcessExitEvent &)>;
+// Returning false asks the executor to retry delivery while it remains active.
+using ProcessExitObserver = std::function<bool(const ProcessExitEvent &)>;
 using UnixTimeSource = std::function<std::int64_t()>;
 
 struct LocalProcessExecutorOptions {

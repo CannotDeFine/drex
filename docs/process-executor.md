@@ -43,8 +43,10 @@ continuing under an expired allocation.
 
 The executor applies environment produced by any `SchedulingBackend`, including
 the XSched CUDA adapter, but the production `drex-agent` does not instantiate it
-yet. Natural process completion still needs a durable retrying reporter before
-the Agent can safely translate exit events into Controller terminal states.
+yet. Exit observers can reject an event handoff and receive it again while the
+executor remains active. `DurableTaskResultOutbox` uses that contract to accept
+events only after local persistence, but production composition remains a
+separate step.
 
 CPU affinity, cgroups, device-node isolation, output capture, workspace
 provisioning, durable PID reconciliation, and authentication are not implemented

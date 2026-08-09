@@ -184,6 +184,7 @@ bool TestLocalProcessLifecycle(const std::filesystem::path &self) {
     options.unix_now_ms = [&now_ms]() { return now_ms.load(); };
     options.exit_observer = [&exits](const ProcessExitEvent &event) {
         exits.Record(event);
+        return true;
     };
 
     bool ok = true;

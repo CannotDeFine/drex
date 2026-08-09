@@ -184,6 +184,12 @@ state lock. A report at or after the deadline expires the task even when the
 periodic expiry sweep has not run yet, so correctness does not depend on sweep
 frequency.
 
+An Agent may explicitly report `TASK_STATE_EXPIRED`. The Controller rejects
+that state before its own monotonic lease deadline and acknowledges it at or
+after the exact deadline. This lets the local lease enforcer durably complete
+an expiry result without allowing a fast or skewed Agent clock to shorten the
+Controller lease.
+
 Succeeded, failed, canceled, and expired states release the allocation in the
 same controller critical section as the state transition. Repeating the same
 terminal report is idempotent and does not release capacity twice. A task in a
@@ -191,9 +197,9 @@ terminal state cannot move to a different state.
 
 The Agent-side `BrpcControllerClient` exposes `ReportTaskState` through a
 strongly typed `TaskStateReport` and propagates the Controller's stable error
-codes. This call is synchronous. Production process-exit handling must place a
-result in a durable local outbox before calling it, retry transient failures,
-and remove the result only after acknowledgement.
+codes. `DurableTaskResultOutbox` places terminal results on local storage before
+calling it, retries failures, and removes each result only after
+acknowledgement.
 
 The protobuf API expresses external deadlines as Unix milliseconds. The domain
 core uses a monotonic clock so host wall-clock adjustments cannot corrupt

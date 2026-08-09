@@ -16,6 +16,7 @@ Controller、Agent 和 Client 三层架构，并独立实现资源发现、准�
 - Agent 命令运行时通过独立线程拉取指令，在 Ack 失败时避免重复 launch，
   并通过可替换 Executor 边界隔离任务执行实现；
 - Agent 的 bRPC Controller 客户端支持带 allocation 代次的任务状态上报；
+- 任务终态先写入可重启恢复的 Agent 本地 outbox，Controller 确认后才删除；
 - 任务使用不经过 shell 的参数数组、环境变量和绝对工作目录描述本地进程；
 - 本地进程 Executor 在启动前复核 allocation 与租约，限制工作目录和可执行
   文件根目录，并负责进程组取消、子进程回收和租约到期终止；
@@ -28,8 +29,7 @@ Controller、Agent 和 Client 三层架构，并独立实现资源发现、准�
 
 Client、生产 Agent 执行器接线、cgroup/设备隔离、持久化、高可用和网络带宽
 强制执行仍是后续功能。Agent 拉取运行时、本地进程 Executor 和 XSched 适配
-边界已经建立，但生产 `drex-agent` 要等可靠的退出状态上报和认证策略实现后
-才会启用任务指令处理。
+边界以及任务结果 outbox 已经建立，但生产 `drex-agent` 尚未组合这些组件。
 仓库不保留旧远程执行服务或迁移期客户端，以免形成第二套架构。
 
 ## 目录结构
@@ -125,6 +125,7 @@ Controller 与 Agent 当前都没有认证，不应暴露到不可信网络。
 - [资源 Provider](docs/resource-providers.md)
 - [节点调度后端](docs/scheduling-backends.md)
 - [本地进程执行器](docs/process-executor.md)
+- [任务结果 outbox](docs/task-result-outbox.md)
 - [开发流程](docs/workflow.md)
 - [Git 规范](docs/git-guidelines.md)
 

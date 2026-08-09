@@ -201,6 +201,28 @@ bool TestLeaseRenewalAndExpiry() {
     const auto late_task = controller.GetTask("late-report-task");
     ok &= Expect(late_task.has_value() && late_task->state == TaskState::kExpired,
                  "late state report should atomically expire its allocation");
+
+    ok &= ExpectStatus(controller.SubmitTask(MakeGpuTask("expiry-report-task", 40)), StatusCode::kOk,
+                       "expiry-report task submission should succeed");
+    const auto expiry_report_allocation = controller.Allocate("expiry-report-task", 10ms, now + 40ms);
+    if (!expiry_report_allocation.allocation.has_value()) {
+        return Expect(false, "expiry-report task should allocate");
+    }
+    ok &= ExpectStatus(controller.ReportTaskState("expiry-report-task",
+                                                  expiry_report_allocation.allocation->lease.generation,
+                                                  TaskState::kExpired, now + 49ms),
+                       StatusCode::kFailedPrecondition,
+                       "Agent must not expire an allocation before the Controller deadline");
+    ok &= ExpectStatus(controller.ReportTaskState("expiry-report-task",
+                                                  expiry_report_allocation.allocation->lease.generation,
+                                                  TaskState::kExpired, now + 50ms,
+                                                  "local lease deadline reached"),
+                       StatusCode::kOk,
+                       "Agent expiry report should be acknowledged at the exact deadline");
+    const auto expiry_report_task = controller.GetTask("expiry-report-task");
+    ok &= Expect(expiry_report_task.has_value() && expiry_report_task->state == TaskState::kExpired &&
+                     expiry_report_task->status_message == "local lease deadline reached",
+                 "acknowledged expiry report should retain the Agent result");
     return ok;
 }
 

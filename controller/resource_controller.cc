@@ -685,7 +685,9 @@ Status ResourceController::ReportTaskState(const std::string &task_id, std::uint
     if (task_id.empty() || generation == 0) {
         return Status::Error(StatusCode::kInvalidArgument, "task_id and allocation generation are required");
     }
-    if (state != TaskState::kRunning && state != TaskState::kSucceeded && state != TaskState::kFailed && state != TaskState::kCanceled) {
+    if (state != TaskState::kRunning && state != TaskState::kSucceeded &&
+        state != TaskState::kFailed && state != TaskState::kCanceled &&
+        state != TaskState::kExpired) {
         return Status::Error(StatusCode::kInvalidArgument, "reported task state is not agent-controlled");
     }
 
@@ -707,8 +709,19 @@ Status ResourceController::ReportTaskState(const std::string &task_id, std::uint
         return Status::Error(StatusCode::kFailedPrecondition, "task has no active allocation");
     }
     if (now >= task->second.allocation->lease.expires_at) {
-        FinishTask(&task->second, TaskState::kExpired, "allocation lease expired before task state report");
+        Status expiration = FinishTask(
+            &task->second, TaskState::kExpired,
+            state == TaskState::kExpired
+                ? std::move(message)
+                : "allocation lease expired before task state report");
+        if (state == TaskState::kExpired) {
+            return expiration;
+        }
         return Status::Error(StatusCode::kFailedPrecondition, "allocation lease has expired");
+    }
+    if (state == TaskState::kExpired) {
+        return Status::Error(StatusCode::kFailedPrecondition,
+                             "allocation lease has not expired");
     }
     if (task->second.state == state) {
         return Status::Ok();
