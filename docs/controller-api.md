@@ -61,10 +61,13 @@ retry. Polls and acknowledgements from an Agent instance other than the current
 node owner are fenced. When a stale Agent is replaced, its unacknowledged node
 commands are retained and retargeted to the newly registered instance.
 
-The queue currently lives in Controller memory. This slice deliberately stops
-at the Controller boundary: `drex-agent` does not yet run the pull loop or
-execute these commands. Authentication must be added before remote execution is
-enabled; node and instance IDs provide fencing, not identity proof.
+The queue currently lives in Controller memory. The Agent command runtime can
+poll and acknowledge it through a replaceable executor boundary; an Ack retry
+reuses the cached execution result rather than launching twice. The production
+`drex-agent` process does not enable command handling until the real process
+executor and local lease enforcement exist. Authentication must be added before
+remote execution is enabled; node and instance IDs provide fencing, not
+identity proof.
 
 ## Compute resource semantics
 

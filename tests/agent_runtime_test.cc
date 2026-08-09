@@ -24,6 +24,7 @@ namespace {
 
 namespace api = ::drex::control::v1;
 using namespace std::chrono_literals;
+using drex::agent::AgentHeartbeat;
 using drex::agent::AgentRuntime;
 using drex::agent::AgentRuntimeOptions;
 using drex::agent::AgentServiceImpl;
@@ -33,6 +34,9 @@ using drex::agent::BrpcControllerClient;
 using drex::agent::BrpcControllerClientOptions;
 using drex::agent::ControllerCallResult;
 using drex::agent::ControllerClient;
+using drex::agent::NodeCommandAcknowledgement;
+using drex::agent::NodeCommandPollRequest;
+using drex::agent::NodeCommandPollResult;
 using drex::controller::ControllerServiceClock;
 using drex::controller::ControllerServiceImpl;
 using drex::controller::NodeHealth;
@@ -55,7 +59,7 @@ NodeDescriptor MakeNode(std::string node_id, std::string endpoint, std::string r
     node.node_id = std::move(node_id);
     node.endpoint = std::move(endpoint);
     node.cpu_core_count = 8;
-    node.memory_bytes = 64 * 1'024;
+    node.memory_bytes = 64ULL * 1'024ULL;
 
     ComputeResourceDescriptor gpu;
     gpu.resource_id = std::move(resource_id);
@@ -64,7 +68,7 @@ NodeDescriptor MakeNode(std::string node_id, std::string endpoint, std::string r
     gpu.model = "simulated-gpu";
     gpu.profile = "gpu-medium";
     gpu.tier = ComputeTier::kMedium;
-    gpu.capacity.memory_bytes = 16 * 1'024;
+    gpu.capacity.memory_bytes = 16ULL * 1'024ULL;
     gpu.capacity.compute_units = 80;
     gpu.capacity.utilization_percent = 100;
     node.compute_resources.push_back(std::move(gpu));
@@ -79,10 +83,18 @@ class ScriptedControllerClient final : public ControllerClient {
         return Next(&registration_results);
     }
 
-    ControllerCallResult Heartbeat(const std::string &, const std::string &,
-                                   std::uint64_t heartbeat_generation) override {
-        heartbeat_generations.push_back(heartbeat_generation);
+    ControllerCallResult Heartbeat(const AgentHeartbeat &heartbeat) override {
+        heartbeat_generations.push_back(heartbeat.generation);
         return Next(&heartbeat_results);
+    }
+
+    NodeCommandPollResult PollNodeCommands(const NodeCommandPollRequest &) override {
+        return {ControllerCallResult::Success(), {}};
+    }
+
+    ControllerCallResult AckNodeCommand(
+        const NodeCommandAcknowledgement &) override {
+        return ControllerCallResult::Success();
     }
 
     std::deque<ControllerCallResult> registration_results;

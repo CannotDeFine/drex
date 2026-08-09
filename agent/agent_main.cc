@@ -68,7 +68,7 @@ bool RunAgent(const sigset_t &signals) {
     drex::agent::BrpcControllerClientOptions client_options;
     client_options.controller_address = absl::GetFlag(FLAGS_controller_address);
     client_options.timeout_ms = absl::GetFlag(FLAGS_rpc_timeout_ms);
-    drex::agent::BrpcControllerClient client(std::move(client_options));
+    drex::agent::BrpcControllerClient client(client_options);
     if (!client.ready()) {
         std::cerr << "failed to initialize Controller client: " << client.initialization_error() << '\n';
         return false;

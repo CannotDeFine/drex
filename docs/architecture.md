@@ -55,10 +55,11 @@ It records desired allocation and delegates enforcement to the agent.
 ### Agent
 
 One agent runs on each device node. The current implementation provides the
-resource-provider and atomic-inventory foundation plus the `drex-agent`
-registration and heartbeat process. Its advertised bRPC endpoint exposes live
-runtime status; task execution remains the next runtime slice. The agent owns
-node-local behavior:
+resource-provider and atomic-inventory foundation, the `drex-agent`
+registration and heartbeat process, and a command-pull runtime with an executor
+interface. Its advertised bRPC endpoint exposes live runtime status. A real
+process executor and local enforcement remain the next runtime slice. The agent
+owns node-local behavior:
 
 - compute-provider and network-channel discovery with periodic heartbeats;
 - allocation-token validation;
@@ -147,8 +148,15 @@ serves node registration and heartbeats, task submission and lookup, lease
 renewal, cancellation, agent task-state reports, and per-node command polling.
 Launch commands remain pending until acknowledged and are redelivered with a
 stable ID and sequence. Cancellation wakes the target node's long poll. A
-maintenance loop marks silent nodes stale and expires allocation leases. The
-Agent pull loop and executor are not connected yet.
+maintenance loop marks silent nodes stale and expires allocation leases.
+
+The Agent command runtime uses a separate thread from heartbeats to perform the
+long poll, dispatch commands through a replaceable executor, and acknowledge
+results. It caches an execution result while an acknowledgement is uncertain,
+so a network retry does not launch the same allocation twice. Cancellation
+rejections are deliberately executed again on redelivery. The production
+`drex-agent` process does not enable this runtime until a real process executor
+and local lease enforcement are available.
 
 The first Agent runtime is implemented in `agent/`. A provider interface and
 atomic collector merge node-local capacity without depending on the Controller

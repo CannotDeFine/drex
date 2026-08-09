@@ -13,6 +13,8 @@ Controller、Agent 和 Client 三层架构，并独立实现资源发现、准�
 - Controller 支持节点注册与健康状态、任务生命周期、资源放置和租约回收；
 - Controller 提供按设备节点隔离的长轮询指令队列，支持 launch/cancel
   至少一次投递和幂等确认；
+- Agent 命令运行时通过独立线程拉取指令，在 Ack 失败时避免重复 launch，
+  并通过可替换 Executor 边界隔离任务执行实现；
 - 资源模型覆盖 CPU、GPU、NPU、FPGA、DPU、ASIC 和自定义算力；
 - 网络通道作为可核算资源参与放置；
 - Agent Provider 层可以发现 Linux CPU 和 NVIDIA GPU；
@@ -20,9 +22,9 @@ Controller、Agent 和 Client 三层架构，并独立实现资源发现、准�
   XSched 透明调度启动配置；
 - 标准、sanitizer、静态分析和仓库策略统一由 `scripts/check.sh` 执行。
 
-Client、Agent 指令拉取循环、任务执行与隔离、持久化、高可用和网络带宽强制
-执行仍是后续功能。XSched 适配边界已经建立，但要等 Agent 执行器实现后才会
-真正应用到任务子进程。
+Client、生产 Agent 执行器、任务进程与隔离、持久化、高可用和网络带宽强制
+执行仍是后续功能。Agent 拉取运行时和 XSched 适配边界已经建立，但生产
+`drex-agent` 要等真实执行器实现后才会启用任务指令处理。
 仓库不保留旧远程执行服务或迁移期客户端，以免形成第二套架构。
 
 ## 目录结构

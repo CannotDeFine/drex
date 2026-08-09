@@ -82,6 +82,7 @@ add_library(drex_agent_control
     agent_service.cc
     agent_runtime.cc
     controller_client.cc
+    node_command_runtime.cc
 )
 target_include_directories(drex_agent_control
     PUBLIC

@@ -1,0 +1,135 @@
+#pragma once
+
+#include "agent/controller_client.h"
+
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+
+namespace drex::agent {
+
+struct CommandExecutionResult {
+    bool applied{false};
+    std::string message;
+
+    static CommandExecutionResult Applied(std::string message = {});
+    static CommandExecutionResult Rejected(std::string message);
+};
+
+class NodeCommandExecutor {
+  public:
+    virtual ~NodeCommandExecutor() = default;
+
+    // Implementations must make both operations idempotent by allocation ID
+    // and lease generation because delivery is at least once across restarts.
+    [[nodiscard]] virtual CommandExecutionResult Launch(
+        const ::drex::control::v1::Allocation &allocation) = 0;
+    [[nodiscard]] virtual CommandExecutionResult Cancel(
+        const ::drex::control::v1::CancelTaskCommand &cancellation) = 0;
+};
+
+enum class NodeCommandStepKind {
+    kIdle,
+    kProcessed,
+    kRetry,
+};
+
+struct NodeCommandStepResult {
+    NodeCommandStepKind kind{NodeCommandStepKind::kRetry};
+    ControllerCallResult call;
+    std::size_t acknowledged_commands{0};
+};
+
+struct NodeCommandProcessorOptions {
+    std::string node_id;
+    std::string agent_instance_id;
+    std::uint32_t max_commands{4};
+    std::uint32_t poll_wait_timeout_ms{1'000};
+};
+
+class NodeCommandProcessor {
+  public:
+    NodeCommandProcessor(NodeCommandProcessorOptions options,
+                         ControllerClient &controller_client,
+                         NodeCommandExecutor &executor);
+
+    [[nodiscard]] NodeCommandStepResult Step();
+
+  private:
+    struct CachedExecution {
+        std::uint64_t sequence{0};
+        ::drex::control::v1::NodeCommand::PayloadCase payload_case{
+            ::drex::control::v1::NodeCommand::PAYLOAD_NOT_SET};
+        CommandExecutionResult result;
+    };
+
+    [[nodiscard]] ControllerCallResult ValidateOptions() const;
+    [[nodiscard]] ControllerCallResult ValidateCommand(
+        const ::drex::control::v1::NodeCommand &command) const;
+    [[nodiscard]] ControllerCallResult Acknowledge(
+        const std::string &command_id, const CachedExecution &execution);
+    [[nodiscard]] CommandExecutionResult Execute(
+        const ::drex::control::v1::NodeCommand &command) const;
+
+    NodeCommandProcessorOptions options_;
+    ControllerClient &controller_client_;
+    NodeCommandExecutor &executor_;
+    std::map<std::string, CachedExecution> pending_acknowledgements_;
+};
+
+enum class NodeCommandRuntimeState {
+    kStarting,
+    kPolling,
+    kRetrying,
+    kStopped,
+};
+
+struct NodeCommandRuntimeSnapshot {
+    NodeCommandRuntimeState state{NodeCommandRuntimeState::kStarting};
+    std::uint64_t acknowledged_commands{0};
+    int last_error_code{0};
+    std::string last_error;
+};
+
+struct NodeCommandRuntimeOptions {
+    std::chrono::milliseconds retry_interval{1'000};
+    std::chrono::milliseconds idle_interval{10};
+};
+
+using NodeCommandStepObserver = std::function<void(const NodeCommandStepResult &)>;
+
+class NodeCommandRuntime {
+  public:
+    NodeCommandRuntime(NodeCommandProcessor &processor,
+                       NodeCommandRuntimeOptions options = {},
+                       NodeCommandStepObserver observer = {});
+    ~NodeCommandRuntime();
+
+    NodeCommandRuntime(const NodeCommandRuntime &) = delete;
+    NodeCommandRuntime &operator=(const NodeCommandRuntime &) = delete;
+
+    [[nodiscard]] bool Start();
+    void Stop();
+    [[nodiscard]] NodeCommandRuntimeSnapshot Snapshot() const;
+
+  private:
+    void Run();
+
+    NodeCommandProcessor &processor_;
+    NodeCommandRuntimeOptions options_;
+    NodeCommandStepObserver observer_;
+    mutable std::mutex mutex_;
+    std::condition_variable wakeup_;
+    NodeCommandRuntimeSnapshot snapshot_;
+    bool running_{false};
+    bool stop_requested_{false};
+    std::thread thread_;
+};
+
+} // namespace drex::agent

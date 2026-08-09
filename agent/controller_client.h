@@ -1,11 +1,13 @@
 #pragma once
 
 #include "common/resource_model.h"
+#include "drex/control/v1/controller.pb.h"
 
 #include <brpc/channel.h>
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace drex::agent {
 
@@ -19,6 +21,34 @@ struct ControllerCallResult {
     static ControllerCallResult Failure(int error_code, std::string message);
 };
 
+struct NodeCommandPollRequest {
+    std::string node_id;
+    std::string agent_instance_id;
+    std::uint32_t max_commands{1};
+    std::uint32_t wait_timeout_ms{0};
+};
+
+struct NodeCommandPollResult {
+    ControllerCallResult call;
+    std::vector<::drex::control::v1::NodeCommand> commands;
+};
+
+struct NodeCommandAcknowledgement {
+    std::string node_id;
+    std::string agent_instance_id;
+    std::string command_id;
+    std::uint64_t sequence{0};
+    ::drex::control::v1::NodeCommandResult result{
+        ::drex::control::v1::NODE_COMMAND_RESULT_UNSPECIFIED};
+    std::string message;
+};
+
+struct AgentHeartbeat {
+    std::string node_id;
+    std::string agent_instance_id;
+    std::uint64_t generation{0};
+};
+
 class ControllerClient {
   public:
     virtual ~ControllerClient() = default;
@@ -26,9 +56,12 @@ class ControllerClient {
     [[nodiscard]] virtual ControllerCallResult RegisterNode(const resource::NodeDescriptor &node,
                                                             const std::string &agent_instance_id,
                                                             std::uint64_t heartbeat_generation) = 0;
-    [[nodiscard]] virtual ControllerCallResult Heartbeat(const std::string &node_id,
-                                                         const std::string &agent_instance_id,
-                                                         std::uint64_t heartbeat_generation) = 0;
+    [[nodiscard]] virtual ControllerCallResult Heartbeat(
+        const AgentHeartbeat &heartbeat) = 0;
+    [[nodiscard]] virtual NodeCommandPollResult PollNodeCommands(
+        const NodeCommandPollRequest &request) = 0;
+    [[nodiscard]] virtual ControllerCallResult AckNodeCommand(
+        const NodeCommandAcknowledgement &acknowledgement) = 0;
 };
 
 struct BrpcControllerClientOptions {
@@ -39,7 +72,7 @@ struct BrpcControllerClientOptions {
 
 class BrpcControllerClient final : public ControllerClient {
   public:
-    explicit BrpcControllerClient(BrpcControllerClientOptions options);
+    explicit BrpcControllerClient(const BrpcControllerClientOptions &options);
 
     [[nodiscard]] bool ready() const;
     [[nodiscard]] const std::string &initialization_error() const;
@@ -47,13 +80,17 @@ class BrpcControllerClient final : public ControllerClient {
     [[nodiscard]] ControllerCallResult RegisterNode(const resource::NodeDescriptor &node,
                                                     const std::string &agent_instance_id,
                                                     std::uint64_t heartbeat_generation) override;
-    [[nodiscard]] ControllerCallResult Heartbeat(const std::string &node_id,
-                                                 const std::string &agent_instance_id,
-                                                 std::uint64_t heartbeat_generation) override;
+    [[nodiscard]] ControllerCallResult Heartbeat(
+        const AgentHeartbeat &heartbeat) override;
+    [[nodiscard]] NodeCommandPollResult PollNodeCommands(
+        const NodeCommandPollRequest &request) override;
+    [[nodiscard]] ControllerCallResult AckNodeCommand(
+        const NodeCommandAcknowledgement &acknowledgement) override;
 
   private:
     brpc::Channel channel_;
     std::string initialization_error_;
+    std::int32_t timeout_ms_{3'000};
 };
 
 } // namespace drex::agent

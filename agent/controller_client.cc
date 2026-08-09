@@ -4,6 +4,7 @@
 
 #include <brpc/controller.h>
 
+#include <algorithm>
 #include <charconv>
 #include <cstdint>
 #include <string>
@@ -148,7 +149,8 @@ ControllerCallResult ControllerCallResult::Failure(int error_code, std::string m
     return {error_code, std::move(message)};
 }
 
-BrpcControllerClient::BrpcControllerClient(BrpcControllerClientOptions options) {
+BrpcControllerClient::BrpcControllerClient(
+    const BrpcControllerClientOptions &options) {
     if (options.controller_address.empty()) {
         initialization_error_ = "controller address must not be empty";
         return;
@@ -162,6 +164,7 @@ BrpcControllerClient::BrpcControllerClient(BrpcControllerClientOptions options) 
     channel_options.protocol = "baidu_std";
     channel_options.timeout_ms = options.timeout_ms;
     channel_options.max_retry = options.max_retry;
+    timeout_ms_ = options.timeout_ms;
     if (channel_.Init(options.controller_address.c_str(), "", &channel_options) != 0) {
         initialization_error_ = "failed to initialize bRPC channel to " + options.controller_address;
     }
@@ -193,22 +196,81 @@ ControllerCallResult BrpcControllerClient::RegisterNode(const resource::NodeDesc
     return RpcResult(rpc);
 }
 
-ControllerCallResult BrpcControllerClient::Heartbeat(const std::string &node_id,
-                                                     const std::string &agent_instance_id,
-                                                     std::uint64_t heartbeat_generation) {
+ControllerCallResult BrpcControllerClient::Heartbeat(
+    const AgentHeartbeat &heartbeat) {
     if (!ready()) {
         return ControllerCallResult::Failure(-1, initialization_error_);
     }
 
     api::HeartbeatRequest request;
-    request.set_node_id(node_id);
-    request.set_agent_instance_id(agent_instance_id);
-    request.set_heartbeat_generation(heartbeat_generation);
+    request.set_node_id(heartbeat.node_id);
+    request.set_agent_instance_id(heartbeat.agent_instance_id);
+    request.set_heartbeat_generation(heartbeat.generation);
 
     api::HeartbeatResponse response;
     brpc::Controller rpc;
     api::ControllerService_Stub stub(&channel_);
     stub.Heartbeat(&rpc, &request, &response, nullptr);
+    return RpcResult(rpc);
+}
+
+NodeCommandPollResult BrpcControllerClient::PollNodeCommands(
+    const NodeCommandPollRequest &input) {
+    if (!ready()) {
+        return {ControllerCallResult::Failure(-1, initialization_error_), {}};
+    }
+    if (input.wait_timeout_ms > 30'000) {
+        return {ControllerCallResult::Failure(api::ERROR_CODE_INVALID_ARGUMENT,
+                                              "command poll wait must not exceed 30000 ms"),
+                {}};
+    }
+
+    api::PollNodeCommandsRequest request;
+    request.set_node_id(input.node_id);
+    request.set_agent_instance_id(input.agent_instance_id);
+    request.set_max_commands(input.max_commands);
+    request.set_wait_timeout_ms(input.wait_timeout_ms);
+
+    api::PollNodeCommandsResponse response;
+    brpc::Controller rpc;
+    constexpr std::int32_t kPollTransportAllowanceMilliseconds = 1'000;
+    const auto poll_timeout =
+        static_cast<std::int32_t>(input.wait_timeout_ms) +
+        kPollTransportAllowanceMilliseconds;
+    rpc.set_timeout_ms(std::max(timeout_ms_, poll_timeout));
+    api::ControllerService_Stub stub(&channel_);
+    stub.PollNodeCommands(&rpc, &request, &response, nullptr);
+    ControllerCallResult call = RpcResult(rpc);
+    if (!call.ok()) {
+        return {std::move(call), {}};
+    }
+
+    std::vector<api::NodeCommand> commands;
+    commands.reserve(static_cast<std::size_t>(response.commands_size()));
+    for (const auto &command : response.commands()) {
+        commands.push_back(command);
+    }
+    return {std::move(call), std::move(commands)};
+}
+
+ControllerCallResult BrpcControllerClient::AckNodeCommand(
+    const NodeCommandAcknowledgement &input) {
+    if (!ready()) {
+        return ControllerCallResult::Failure(-1, initialization_error_);
+    }
+
+    api::AckNodeCommandRequest request;
+    request.set_node_id(input.node_id);
+    request.set_agent_instance_id(input.agent_instance_id);
+    request.set_command_id(input.command_id);
+    request.set_sequence(input.sequence);
+    request.set_result(input.result);
+    request.set_message(input.message);
+
+    api::AckNodeCommandResponse response;
+    brpc::Controller rpc;
+    api::ControllerService_Stub stub(&channel_);
+    stub.AckNodeCommand(&rpc, &request, &response, nullptr);
     return RpcResult(rpc);
 }
 

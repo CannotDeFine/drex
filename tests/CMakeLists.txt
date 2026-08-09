@@ -47,6 +47,24 @@ drex_enable_static_analysis(agent_runtime_test)
 add_test(NAME agent_runtime_test COMMAND agent_runtime_test)
 set_tests_properties(agent_runtime_test PROPERTIES TIMEOUT 15)
 
+add_executable(node_command_runtime_test
+    node_command_runtime_test.cc
+)
+target_link_libraries(node_command_runtime_test
+    PRIVATE
+        project_options
+        project_warnings
+        drex::agent_control
+        drex::controller_service
+        ${BRPC_LIB}
+        ${BRPC_DEPS}
+        ${ABSL_LIBRARIES}
+)
+drex_enable_static_analysis(node_command_runtime_test)
+
+add_test(NAME node_command_runtime_test COMMAND node_command_runtime_test)
+set_tests_properties(node_command_runtime_test PROPERTIES TIMEOUT 15)
+
 add_executable(xsched_cuda_backend_test
     xsched_cuda_backend_test.cc
 )

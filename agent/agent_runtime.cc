@@ -36,8 +36,8 @@ AgentStepResult AgentSession::Step() {
     }
 
     const std::uint64_t next_generation = heartbeat_generation_ + 1;
-    ControllerCallResult call =
-        controller_client_.Heartbeat(inventory_.node_id, agent_instance_id_, next_generation);
+    ControllerCallResult call = controller_client_.Heartbeat(
+        {inventory_.node_id, agent_instance_id_, next_generation});
     if (call.ok()) {
         heartbeat_generation_ = next_generation;
         return {AgentStepKind::kHeartbeatSent, std::move(call)};

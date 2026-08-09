@@ -104,8 +104,10 @@ results.
    reconciliation for one Controller with multiple device nodes.
 5. Per-node outbound command pulling with fenced, at-least-once launch and
    cancellation delivery.
-6. Agent process execution, isolation, local lease enforcement, and XSched
+6. Agent command pull runtime with idempotent dispatch and a replaceable
+   executor boundary.
+7. Agent process execution, isolation, local lease enforcement, and XSched
    application.
-7. Network topology graph and multi-node scheduling.
-8. Additional real providers and hardware-specific enforcement as devices
+8. Network topology graph and multi-node scheduling.
+9. Additional real providers and hardware-specific enforcement as devices
    become available.
