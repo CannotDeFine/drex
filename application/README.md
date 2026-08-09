@@ -1,123 +1,35 @@
-# Application Tests
+# Hardware Experiments
 
-## gpu_transparent_up
+This directory contains standalone workloads used to investigate accelerator
+behavior and validate external scheduling mechanisms. These programs are not
+part of the DReX Controller, Agent, or Client runtime.
 
-Start `xserver`:
+## Contents
 
-```bash
-cd /home/cdf/xsched
-./output/bin/xserver UP 50000
-```
+| Directory | Purpose |
+| --- | --- |
+| `cpu/` | CPU priority and contention workloads. |
+| `gpu/` | Basic CUDA priority workloads. |
+| `gpu_transparent_cuda/` | CUDA workload using XSched's transparent interception path. |
+| `gpu_transparent_up/` | TensorRT workload for transparent utilization scheduling. |
+| `gpu_dynamic_up/` | TensorRT workload for runtime utilization changes. |
+| `gpu_token_up/` | TensorRT workload for token-based throttling experiments. |
+| `dpu/` | DOCA DPA priority workloads. |
+| `dpu_ts/` | DPA time-slice microbenchmark; see its [experiment guide](dpu_ts/README.md). |
 
-Start `remote_server`:
+## Environment
 
-```bash
-cd /home/cdf/drex
-./build/server/remote_server --config=config/server.conf.example
-```
+Each experiment owns its build and run scripts and may require a separate CUDA,
+TensorRT, DOCA, or XSched installation. XSched is an external project and must
+not be copied into or built as part of DReX. Set the path variables consumed by
+the selected script, such as `XSCHED_ROOT` or `XSCHED_BUILD_DIR`, instead of
+embedding machine-specific paths in repository files.
 
-Submit `fg` first and `bg` second.
+Models, engine files, build directories, result files, and logs are local
+artifacts and must not be committed. Run an experiment directly on a compatible
+device host; these directories are not production remote-execution examples.
 
-## 2:1
-
-```bash
-cd /home/cdf/drex
-./build/client/remote_client \
-  --target=127.0.0.1:8063 \
-  --src_dir=/home/cdf/drex/application/gpu_transparent_up \
-  --workspace_subdir=gpu_transparent_up_fg \
-  --command="chmod +x run.sh && GPU_UP_RESET_SYNC=1 ./run.sh fg 1 smoke" \
-  --utilization=2
-```
-
-```bash
-cd /home/cdf/drex
-./build/client/remote_client \
-  --target=127.0.0.1:8063 \
-  --src_dir=/home/cdf/drex/application/gpu_transparent_up \
-  --workspace_subdir=gpu_transparent_up_bg \
-  --command="chmod +x run.sh && ./run.sh bg 1 smoke" \
-  --utilization=1
-```
-
-## 2:0
-
-```bash
-cd /home/cdf/drex
-./build/client/remote_client \
-  --target=127.0.0.1:8063 \
-  --src_dir=/home/cdf/drex/application/gpu_transparent_up \
-  --workspace_subdir=gpu_transparent_up_fg \
-  --command="chmod +x run.sh && GPU_UP_RESET_SYNC=1 ./run.sh fg 1 smoke" \
-  --utilization=2
-```
-
-```bash
-cd /home/cdf/drex
-./build/client/remote_client \
-  --target=127.0.0.1:8063 \
-  --src_dir=/home/cdf/drex/application/gpu_transparent_up \
-  --workspace_subdir=gpu_transparent_up_bg \
-  --command="chmod +x run.sh && ./run.sh bg 1 smoke" \
-  --utilization=0
-```
-
-## gpu_dynamic_up
-
-Start `xserver` with PUP:
-
-```bash
-cd /home/cdf/xsched
-./output/bin/xserver PUP 50000
-```
-
-Start `remote_server`:
-
-```bash
-cd /home/cdf/drex
-./build/server/remote_server --config=config/server.conf.example
-```
-
-Submit two long-running inference tasks with initial utilization `2:1`:
-
-```bash
-cd /home/cdf/drex
-./build/client/remote_client \
-  --target=127.0.0.1:8063 \
-  --src_dir=/home/cdf/drex/application/gpu_dynamic_up \
-  --workspace_subdir=gpu_dyn_fg \
-  --command="chmod +x run.sh && ./run.sh 1 fg 180 10" \
-  --utilization=2
-```
-
-```bash
-cd /home/cdf/drex
-./build/client/remote_client \
-  --target=127.0.0.1:8063 \
-  --src_dir=/home/cdf/drex/application/gpu_dynamic_up \
-  --workspace_subdir=gpu_dyn_bg \
-  --command="chmod +x run.sh && ./run.sh 1 bg 180 10" \
-  --utilization=1
-```
-
-Update the running ratio to `3:1`:
-
-```bash
-cd /home/cdf/drex
-./build/client/remote_client \
-  --target=127.0.0.1:8063 \
-  --workspace_subdir=gpu_dyn_fg \
-  --update_utilization \
-  --utilization=3
-```
-
-```bash
-cd /home/cdf/drex
-./build/client/remote_client \
-  --target=127.0.0.1:8063 \
-  --workspace_subdir=gpu_dyn_bg \
-  --update_utilization \
-  --utilization=1
-```
-
-Each task prints windowed throughput every 10 seconds. Compare the windows before and after the update.
+Production task execution uses the DReX Controller, Agent, and Client. See the
+[Agent API](../docs/agent-api.md) and
+[scheduling backend design](../docs/scheduling-backends.md) for the supported
+XSched integration boundary.

@@ -15,8 +15,8 @@ ControllerCallResult LocalFailure(std::string message) {
 }
 
 api::NodeCommandResult ToProtoResult(const CommandExecutionResult &result) {
-    return result.applied ? api::NODE_COMMAND_RESULT_APPLIED
-                          : api::NODE_COMMAND_RESULT_REJECTED;
+    return result.applied() ? api::NODE_COMMAND_RESULT_APPLIED
+                            : api::NODE_COMMAND_RESULT_REJECTED;
 }
 
 bool IsControllerApplicationError(int error_code) {
@@ -33,12 +33,24 @@ bool IsControllerApplicationError(int error_code) {
 
 } // namespace
 
+bool CommandExecutionResult::applied() const {
+    return disposition == CommandExecutionDisposition::kApplied;
+}
+
+bool CommandExecutionResult::retry_later() const {
+    return disposition == CommandExecutionDisposition::kRetryLater;
+}
+
 CommandExecutionResult CommandExecutionResult::Applied(std::string message) {
-    return {true, std::move(message)};
+    return {CommandExecutionDisposition::kApplied, std::move(message)};
 }
 
 CommandExecutionResult CommandExecutionResult::Rejected(std::string message) {
-    return {false, std::move(message)};
+    return {CommandExecutionDisposition::kRejected, std::move(message)};
+}
+
+CommandExecutionResult CommandExecutionResult::Retryable(std::string message) {
+    return {CommandExecutionDisposition::kRetryLater, std::move(message)};
 }
 
 NodeCommandProcessor::NodeCommandProcessor(NodeCommandProcessorOptions options,
@@ -126,6 +138,8 @@ NodeCommandStepResult NodeCommandProcessor::Step() {
     }
 
     std::size_t acknowledged = 0;
+    bool retry_later = false;
+    ControllerCallResult retry_result = ControllerCallResult::Success();
     for (const auto &command : poll.commands) {
         validation = ValidateCommand(command);
         if (!validation.ok()) {
@@ -141,11 +155,21 @@ NodeCommandStepResult NodeCommandProcessor::Step() {
                     acknowledged};
         }
         if (cached == pending_acknowledgements_.end()) {
+            CommandExecutionResult execution = Execute(command);
+            if (execution.retry_later()) {
+                if (!retry_later) {
+                    retry_result = ControllerCallResult::Failure(
+                        api::ERROR_CODE_RETRY_LATER,
+                        std::move(execution.message));
+                    retry_later = true;
+                }
+                continue;
+            }
             cached = pending_acknowledgements_
                          .emplace(command.command_id(),
                                   CachedExecution{command.sequence(),
                                                   command.payload_case(),
-                                                  Execute(command)})
+                                                  std::move(execution)})
                          .first;
         }
 
@@ -158,6 +182,10 @@ NodeCommandStepResult NodeCommandProcessor::Step() {
         }
         pending_acknowledgements_.erase(cached);
         ++acknowledged;
+    }
+    if (retry_later) {
+        return {NodeCommandStepKind::kRetry, std::move(retry_result),
+                acknowledged};
     }
     return {NodeCommandStepKind::kProcessed, ControllerCallResult::Success(),
             acknowledged};

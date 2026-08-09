@@ -49,7 +49,9 @@ configure_xsched_preload() {
         return
     fi
 
-    export LD_LIBRARY_PATH="$(prepend_path "${lib_dir}" "${LD_LIBRARY_PATH:-}")"
+    local library_path
+    library_path="$(prepend_path "${lib_dir}" "${LD_LIBRARY_PATH:-}")"
+    export LD_LIBRARY_PATH="${library_path}"
     export XSCHED_CUDA_LIB
     export XSCHED_AUTO_XQUEUE_LEVEL=${XSCHED_AUTO_XQUEUE_LEVEL:-1}
     export XSCHED_AUTO_XQUEUE_THRESHOLD=${XSCHED_AUTO_XQUEUE_THRESHOLD:-16}

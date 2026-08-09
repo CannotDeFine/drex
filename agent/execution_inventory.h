@@ -7,11 +7,17 @@
 
 namespace drex::agent {
 
-// Applies the capabilities of the current CPU-only execution composition to
-// discovered inventory before registration with the Controller.
-[[nodiscard]] resource::NodeDescriptor ConfigureCpuExecutionInventory(
-    resource::NodeDescriptor inventory, bool execution_enabled,
-    const std::vector<std::uint32_t> &delegated_cpu_ids,
-    std::uint64_t delegated_memory_bytes);
+struct ExecutionInventoryOptions {
+    bool execution_enabled{false};
+    bool gpu_execution_enabled{false};
+    std::vector<std::uint32_t> delegated_cpu_ids;
+    std::uint64_t delegated_memory_bytes{0};
+};
+
+// Restricts discovered inventory to resources enforced by the active Agent
+// execution composition before registration with the Controller.
+[[nodiscard]] resource::NodeDescriptor ConfigureExecutionInventory(
+    resource::NodeDescriptor inventory,
+    const ExecutionInventoryOptions &options);
 
 } // namespace drex::agent

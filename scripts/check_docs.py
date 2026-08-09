@@ -11,7 +11,7 @@ from urllib.parse import unquote
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-LINK_PATTERN = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
+LINK_PATTERN = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 CJK_CHARACTER_PATTERN = re.compile(
     r"[\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf"
     r"\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]"
@@ -27,11 +27,12 @@ def documentation_files() -> list[pathlib.Path]:
         "--exclude-standard",
         "-z",
         "--",
-        "README",
+        "README.md",
         "AGENTS.md",
         "CONTRIBUTING.md",
         "SECURITY.md",
         ":(glob)docs/**/*.md",
+        ":(glob)application/**/*.md",
         ":(glob).github/**/*.md",
     ]
     output = subprocess.check_output(command, cwd=ROOT)

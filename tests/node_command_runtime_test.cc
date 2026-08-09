@@ -225,6 +225,51 @@ bool TestExecutionAndAcknowledgementRetries() {
     return ok;
 }
 
+bool TestRetryableLaunchIsNotAcknowledged() {
+    ScriptedControllerClient client;
+    ScriptedExecutor executor;
+    const api::NodeCommand launch = MakeLaunchCommand();
+    api::NodeCommand cancel = MakeCancelCommand();
+    cancel.set_command_id("command-cancel-allocation-2-1");
+    cancel.mutable_cancel_task()->set_task_id("task-b");
+    cancel.mutable_cancel_task()->set_allocation_id("allocation-2");
+    client.poll_results.push_back(
+        {ControllerCallResult::Success(), {launch, cancel}});
+    client.poll_results.push_back(
+        {ControllerCallResult::Success(), {launch}});
+    executor.launch_results.push_back(
+        CommandExecutionResult::Retryable("scheduling backend is unavailable"));
+    executor.launch_results.push_back(
+        CommandExecutionResult::Applied("launch applied after recovery"));
+
+    NodeCommandProcessorOptions options;
+    options.node_id = "node-a";
+    options.agent_instance_id = "instance-a";
+    options.poll_wait_timeout_ms = 0;
+    NodeCommandProcessor processor(std::move(options), client, executor);
+
+    const auto unavailable = processor.Step();
+    bool ok = true;
+    ok &= Expect(unavailable.kind == NodeCommandStepKind::kRetry &&
+                     unavailable.call.error_code ==
+                         api::ERROR_CODE_RETRY_LATER &&
+                     unavailable.acknowledged_commands == 1 &&
+                     client.acknowledgements.size() == 1 &&
+                     client.acknowledgements.front().command_id ==
+                         cancel.command_id() &&
+                     executor.canceled_allocations.size() == 1,
+                 "retryable launch must remain unacknowledged without blocking later commands");
+
+    const auto recovered = processor.Step();
+    ok &= Expect(recovered.kind == NodeCommandStepKind::kProcessed &&
+                     executor.launched_allocations.size() == 2 &&
+                     client.acknowledgements.size() == 2 &&
+                     client.acknowledgements.back().result ==
+                         api::NODE_COMMAND_RESULT_APPLIED,
+                 "redelivered launch should execute and acknowledge after recovery");
+    return ok;
+}
+
 NodeDescriptor MakeNode() {
     NodeDescriptor node;
     node.node_id = "remote-node";
@@ -412,6 +457,7 @@ bool TestRemoteCommandRuntimeEndToEnd() {
 
 int main() {
     const bool ok = TestExecutionAndAcknowledgementRetries() &&
+                    TestRetryableLaunchIsNotAcknowledged() &&
                     TestRemoteCommandRuntimeEndToEnd();
     if (ok) {
         std::cout << "node_command_runtime_test: PASS\n";

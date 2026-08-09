@@ -63,8 +63,8 @@ the heterogeneous control-plane model with deterministic tests.
 | --- | --- |
 | Heterogeneous control plane | Implemented for six built-in compute kinds, custom resources, and network channels |
 | Multi-node CPU execution | Implemented with cgroup v2 enforcement and repeatable acceptance coverage |
-| NVIDIA GPU support | Hardware discovery implemented; production execution integration remains in progress |
-| XSched integration | Adapter and validation boundary implemented; production Agent composition remains in progress |
+| NVIDIA GPU support | Discovery and opt-in XSched execution composition implemented; hardware acceptance remains pending |
+| XSched integration | Production Agent wiring and node-server readiness probe implemented; CUDA hardware validation remains pending |
 | NPU, FPGA, DPU, and ASIC | Control-plane modeling implemented; hardware providers and validation require suitable devices |
 | Persistence, authentication, and high availability | Planned |
 

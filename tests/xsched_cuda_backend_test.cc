@@ -1,18 +1,30 @@
 #include "agent/scheduling/allocation_validator.h"
 #include "agent/scheduling/scheduling_backend.h"
+#include "agent/scheduling/scheduling_backend_factory.h"
+#include "agent/scheduling/scheduling_backend_health.h"
 #include "agent/scheduling/xsched_cuda_backend.h"
 
 #include "drex/control/v1/controller.pb.h"
 
 #include "common/resource_model.h"
 
+#include <brpc/closure_guard.h>
+#include <brpc/controller.h>
+#include <brpc/server.h>
+
 #include <unistd.h>
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <mutex>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 
 namespace {
@@ -20,10 +32,13 @@ namespace {
 namespace api = ::drex::control::v1;
 using drex::agent::NodeAllocationValidator;
 using drex::agent::SchedulingBackend;
+using drex::agent::SchedulingBackendConfiguration;
+using drex::agent::SchedulingBackendHealthMonitor;
+using drex::agent::SchedulingBackendHealthMonitorOptions;
+using drex::agent::SchedulingPreparationResult;
 using drex::agent::XschedCudaBackend;
 using drex::agent::XschedCudaBackendOptions;
 using drex::agent::XschedNodeServerProbe;
-using drex::agent::XschedSchedulerMode;
 using drex::resource::ComputeCapacity;
 using drex::resource::ComputeKind;
 using drex::resource::ComputeResourceDescriptor;
@@ -51,6 +66,7 @@ class TemporaryXschedInstall {
         shim << "test shim";
         shim.close();
         std::filesystem::create_symlink("libshimcuda.so", directory_ / "libcuda.so");
+        std::filesystem::create_symlink("libshimcuda.so", directory_ / "libcuda.so.1");
     }
 
     ~TemporaryXschedInstall() {
@@ -75,6 +91,140 @@ class StaticNodeServerProbe final : public XschedNodeServerProbe {
 
   private:
     std::string error_;
+};
+
+class CountingNodeServerProbe final : public XschedNodeServerProbe {
+  public:
+    [[nodiscard]] std::string ReadinessError() const override {
+        ++calls_;
+        return {};
+    }
+
+    [[nodiscard]] std::uint32_t calls() const { return calls_.load(); }
+
+  private:
+    mutable std::atomic<std::uint32_t> calls_{0};
+};
+
+class MutableNodeServerProbe final : public XschedNodeServerProbe {
+  public:
+    explicit MutableNodeServerProbe(std::string error = {})
+        : error_(std::move(error)) {}
+
+    [[nodiscard]] std::string ReadinessError() const override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (throws_) {
+            throw std::runtime_error("probe failure");
+        }
+        return error_;
+    }
+
+    void SetError(std::string error) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        error_ = std::move(error);
+    }
+
+    void SetThrows(bool throws) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        throws_ = throws;
+    }
+
+  private:
+    mutable std::mutex mutex_;
+    std::string error_;
+    bool throws_{false};
+};
+
+class MutableHealthBackend final : public SchedulingBackend {
+  public:
+    [[nodiscard]] std::string_view Name() const override {
+        return "mutable-health";
+    }
+
+    SchedulingPreparationResult Prepare(
+        const drex::agent::ValidatedSchedulingRequest &) const override {
+        return SchedulingPreparationResult::Failure("not used by this test");
+    }
+
+    void SetError(std::string error) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        error_ = std::move(error);
+    }
+
+  protected:
+    [[nodiscard]] std::string ProbeReadiness() override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return error_;
+    }
+
+  private:
+    mutable std::mutex mutex_;
+    std::string error_;
+};
+
+class BlockingHealthBackend final : public SchedulingBackend {
+  public:
+    [[nodiscard]] std::string_view Name() const override {
+        return "blocking-health";
+    }
+
+    SchedulingPreparationResult Prepare(
+        const drex::agent::ValidatedSchedulingRequest &) const override {
+        return SchedulingPreparationResult::Failure("not used by this test");
+    }
+
+    [[nodiscard]] bool WaitForProbe() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return wakeup_.wait_for(lock, std::chrono::seconds(1),
+                                [this]() { return probe_started_; });
+    }
+
+    void ReleaseProbe() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            release_probe_ = true;
+        }
+        wakeup_.notify_all();
+    }
+
+  protected:
+    [[nodiscard]] std::string ProbeReadiness() override {
+        std::unique_lock<std::mutex> lock(mutex_);
+        probe_started_ = true;
+        wakeup_.notify_all();
+        wakeup_.wait(lock, [this]() { return release_probe_; });
+        return {};
+    }
+
+  private:
+    std::mutex mutex_;
+    std::condition_variable wakeup_;
+    bool probe_started_{false};
+    bool release_probe_{false};
+};
+
+class PolicyService final : public api::ControllerService {
+  public:
+    void SetResponse(int status_code, std::string body) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        status_code_ = status_code;
+        body_ = std::move(body);
+    }
+
+    void ListNodes(google::protobuf::RpcController *controller,
+                   const api::ListNodesRequest *, api::ListNodesResponse *,
+                   google::protobuf::Closure *done) override {
+        brpc::ClosureGuard done_guard(done);
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto *rpc = static_cast<brpc::Controller *>(controller);
+        rpc->http_response().set_status_code(status_code_);
+        rpc->response_attachment().append(body_);
+    }
+
+  private:
+    std::mutex mutex_;
+    int status_code_{200};
+    std::string body_{"{\"policy\":1}"};
 };
 
 NodeDescriptor MakeInventory() {
@@ -115,13 +265,27 @@ api::Allocation MakeAllocation(api::ComputeKind kind = api::COMPUTE_KIND_GPU,
 XschedCudaBackendOptions MakeOptions(const std::filesystem::path &library_directory) {
     XschedCudaBackendOptions options;
     options.library_directory = library_directory;
-    options.scheduler_mode = XschedSchedulerMode::kNodeServer;
     options.node_server_probe = std::make_shared<StaticNodeServerProbe>();
     options.default_priority = 3;
     options.preemption_level = 2;
     options.command_threshold = 12;
     options.command_batch_size = 6;
     return options;
+}
+
+SchedulingPreparationResult PrepareAfterRefresh(
+    XschedCudaBackendOptions options,
+    const drex::agent::ValidatedSchedulingRequest &request) {
+    XschedCudaBackend backend(std::move(options));
+    (void)backend.RefreshReadiness();
+    return backend.Prepare(request);
+}
+
+bool BuildAndProbeReady(
+    const SchedulingBackendConfiguration &configuration) {
+    auto composition = drex::agent::BuildSchedulingBackend(configuration);
+    return composition.ok() && composition.backend != nullptr &&
+           composition.backend->RefreshReadiness().empty();
 }
 
 bool TestValidatedTransparentCudaLaunchPreparation() {
@@ -133,16 +297,24 @@ bool TestValidatedTransparentCudaLaunchPreparation() {
         return false;
     }
 
+    auto probe = std::make_shared<CountingNodeServerProbe>();
+    XschedCudaBackendOptions options = MakeOptions(install.directory());
+    options.node_server_probe = probe;
     std::unique_ptr<SchedulingBackend> backend =
-        std::make_unique<XschedCudaBackend>(MakeOptions(install.directory()));
+        std::make_unique<XschedCudaBackend>(std::move(options));
+    (void)backend->RefreshReadiness();
     const auto result = backend->Prepare(*validation.request);
     bool ok = true;
     ok &= Expect(backend->Name() == "xsched-cuda", "adapter should expose a stable DReX backend name");
-    if (!Expect(result.ok(), "validated GPU allocation should prepare an XSched launch: " + result.error)) {
+    ok &= Expect(probe->calls() == 1,
+                 "launch preparation should consume cached readiness without probing XSched");
+    if (!Expect(result.ok(),
+                "validated GPU allocation should prepare an XSched launch: " +
+                    result.error())) {
         return false;
     }
 
-    const auto &launch = *result.launch_config;
+    const auto &launch = *result.launch_config();
     ok &= Expect(launch.environment.at("XSCHED_SCHEDULER") == "GLB",
                  "node-server mode should select the node-local XSched server");
     ok &= Expect(launch.environment.at("XSCHED_AUTO_XQUEUE") == "ON",
@@ -154,17 +326,31 @@ bool TestValidatedTransparentCudaLaunchPreparation() {
                      launch.environment.at("XSCHED_AUTO_XQUEUE_THRESHOLD") == "12" &&
                      launch.environment.at("XSCHED_AUTO_XQUEUE_BATCH_SIZE") == "6",
                  "adapter should preserve validated preemption and batching configuration");
+    ok &= Expect(launch.environment.at("CUDA_VISIBLE_DEVICES") == "GPU-a",
+                 "adapter should bind CUDA visibility to the allocated GPU UUID");
     ok &= Expect(launch.prepend_library_paths.size() == 1 &&
                      launch.prepend_library_paths.front() == install.directory(),
                  "validated CUDA shim directory should be prepended without constructing a shell command");
 
-    XschedCudaBackendOptions local_options = MakeOptions(install.directory());
-    local_options.scheduler_mode = XschedSchedulerMode::kProcessLocal;
-    local_options.node_server_probe.reset();
-    const auto local_result = XschedCudaBackend(local_options).Prepare(*validation.request);
-    ok &= Expect(local_result.ok() &&
-                     local_result.launch_config->environment.at("XSCHED_SCHEDULER") == "LCL",
-                 "process-local mode should not require a node-server readiness probe");
+    api::Allocation mixed_allocation = MakeAllocation();
+    auto *cpu = mixed_allocation.add_compute_resources();
+    cpu->set_resource_id("cpu:package-0");
+    cpu->set_kind(api::COMPUTE_KIND_CPU);
+    cpu->set_profile("cpu-profile");
+    cpu->set_tier(api::COMPUTE_TIER_MEDIUM);
+    cpu->set_utilization_percent(50);
+    const auto mixed_validation = validator.Validate(mixed_allocation, 1'000);
+    if (!Expect(mixed_validation.ok(),
+                "mixed CPU and GPU allocation should pass node validation: " +
+                    mixed_validation.error)) {
+        return false;
+    }
+    const auto mixed_result = backend->Prepare(*mixed_validation.request);
+    ok &= Expect(mixed_result.ok() &&
+                     mixed_result.launch_config()->environment.at(
+                         "CUDA_VISIBLE_DEVICES") == "GPU-a",
+                 "CUDA backend should ignore CPU compute descriptors in a mixed allocation");
+
     return ok;
 }
 
@@ -239,41 +425,275 @@ bool TestBackendFailsClosedWithoutXschedRuntime() {
     }
 
     bool ok = true;
-    ok &= Expect(!XschedCudaBackend(MakeOptions(install.directory())).Prepare(*cpu.request).ok(),
+    ok &= Expect(!PrepareAfterRefresh(MakeOptions(install.directory()),
+                                      *cpu.request)
+                      .ok(),
                  "CUDA adapter must reject a validated non-GPU allocation");
 
     XschedCudaBackendOptions missing_install = MakeOptions(install.directory() / "missing");
-    ok &= Expect(!XschedCudaBackend(missing_install).Prepare(*gpu.request).ok(),
+    ok &= Expect(!PrepareAfterRefresh(std::move(missing_install), *gpu.request).ok(),
                  "adapter must reject a missing XSched installation directory");
 
     XschedCudaBackendOptions relative_install = MakeOptions("relative/xsched/lib");
-    ok &= Expect(!XschedCudaBackend(relative_install).Prepare(*gpu.request).ok(),
+    ok &= Expect(!PrepareAfterRefresh(std::move(relative_install), *gpu.request).ok(),
                  "adapter must reject a relative XSched installation path");
 
     XschedCudaBackendOptions invalid_batch = MakeOptions(install.directory());
     invalid_batch.command_batch_size = invalid_batch.command_threshold + 1;
-    ok &= Expect(!XschedCudaBackend(invalid_batch).Prepare(*gpu.request).ok(),
+    ok &= Expect(!PrepareAfterRefresh(std::move(invalid_batch), *gpu.request).ok(),
                  "adapter must reject a command batch larger than its threshold");
+
+    XschedCudaBackendOptions minimum_priority = MakeOptions(install.directory());
+    minimum_priority.default_priority = -256;
+    ok &= Expect(PrepareAfterRefresh(std::move(minimum_priority), *gpu.request).ok(),
+                 "adapter should accept XSched's minimum priority");
+
+    XschedCudaBackendOptions negative_threshold = MakeOptions(install.directory());
+    negative_threshold.command_threshold = -1;
+    ok &= Expect(!PrepareAfterRefresh(std::move(negative_threshold), *gpu.request).ok(),
+                 "adapter must reject a negative command threshold");
 
     XschedCudaBackendOptions unavailable_server = MakeOptions(install.directory());
     unavailable_server.node_server_probe =
         std::make_shared<StaticNodeServerProbe>("node service is not running");
-    ok &= Expect(!XschedCudaBackend(unavailable_server).Prepare(*gpu.request).ok(),
+    const auto unavailable_result = PrepareAfterRefresh(
+        std::move(unavailable_server), *gpu.request);
+    ok &= Expect(!unavailable_result.ok() && unavailable_result.retryable(),
                  "node-server mode must reject an unavailable xserver");
+
+    auto throwing_probe = std::make_shared<MutableNodeServerProbe>();
+    XschedCudaBackendOptions throwing_options = MakeOptions(install.directory());
+    throwing_options.node_server_probe = throwing_probe;
+    XschedCudaBackend throwing_backend(std::move(throwing_options));
+    ok &= Expect(throwing_backend.RefreshReadiness().empty(),
+                 "throwing-probe test backend should start ready");
+    throwing_probe->SetThrows(true);
+    const std::string probe_error = throwing_backend.RefreshReadiness();
+    const auto throwing_result = throwing_backend.Prepare(*gpu.request);
+    ok &= Expect(!probe_error.empty() &&
+                     throwing_backend.ReadinessError() == probe_error &&
+                     !throwing_result.ok() && throwing_result.retryable(),
+                 "probe exceptions must atomically drain launch preparation");
 
     XschedCudaBackendOptions missing_probe = MakeOptions(install.directory());
     missing_probe.node_server_probe.reset();
-    ok &= Expect(!XschedCudaBackend(missing_probe).Prepare(*gpu.request).ok(),
+    ok &= Expect(!PrepareAfterRefresh(std::move(missing_probe), *gpu.request).ok(),
                  "node-server mode must require an explicit readiness probe");
 
-    std::filesystem::remove(install.directory() / "libcuda.so");
-    ok &= Expect(!XschedCudaBackend(MakeOptions(install.directory())).Prepare(*gpu.request).ok(),
-                 "adapter must reject an installation without a CUDA interception alias");
+    std::filesystem::remove(install.directory() / "libcuda.so.1");
+    ok &= Expect(!PrepareAfterRefresh(MakeOptions(install.directory()),
+                                      *gpu.request)
+                      .ok(),
+                 "adapter must require the CUDA runtime interception alias");
 
+    std::filesystem::create_symlink("libshimcuda.so", install.directory() / "libcuda.so.1");
+    std::filesystem::remove(install.directory() / "libcuda.so");
+    ok &= Expect(!PrepareAfterRefresh(MakeOptions(install.directory()),
+                                      *gpu.request)
+                      .ok(),
+                 "adapter must require the CUDA linker interception alias");
     std::filesystem::create_symlink("libshimcuda.so", install.directory() / "libcuda.so");
     std::filesystem::remove(install.directory() / "libshimcuda.so");
-    ok &= Expect(!XschedCudaBackend(MakeOptions(install.directory())).Prepare(*gpu.request).ok(),
+    ok &= Expect(!PrepareAfterRefresh(MakeOptions(install.directory()),
+                                      *gpu.request)
+                      .ok(),
                  "adapter must reject an installation without the CUDA shim");
+    return ok;
+}
+
+bool TestProductionBackendComposition() {
+    TemporaryXschedInstall install;
+    bool ok = true;
+
+    const auto disabled =
+        drex::agent::BuildSchedulingBackend(SchedulingBackendConfiguration{});
+    ok &= Expect(disabled.ok() && disabled.backend == nullptr &&
+                     !disabled.enables_gpu_execution,
+                 "the production scheduling backend should be disabled by default");
+
+    SchedulingBackendConfiguration node;
+    node.backend = "xsched-cuda";
+    node.xsched_library_directory = install.directory();
+    node.xsched_node_server_probe =
+        std::make_shared<StaticNodeServerProbe>();
+    auto node_backend = drex::agent::BuildSchedulingBackend(node);
+    ok &= Expect(node_backend.ok() && node_backend.backend != nullptr &&
+                     node_backend.enables_gpu_execution &&
+                     node_backend.backend->Name() == "xsched-cuda",
+                 "node-server XSched should compose after static validation");
+
+    node.xsched_node_server_probe.reset();
+    node.xsched_server_address.clear();
+    ok &= Expect(!drex::agent::BuildSchedulingBackend(node).ok(),
+                 "production bRPC probe should reject an empty xserver address");
+
+    node.xsched_server_address = "10.0.0.20:50000";
+    ok &= Expect(!drex::agent::BuildSchedulingBackend(node).ok(),
+                 "production bRPC probe should reject a remote xserver address");
+
+    auto recovering_probe =
+        std::make_shared<MutableNodeServerProbe>("not ready");
+    node.xsched_node_server_probe = recovering_probe;
+    auto cold_start = drex::agent::BuildSchedulingBackend(node);
+    ok &= Expect(cold_start.ok() && cold_start.backend != nullptr &&
+                     !cold_start.backend->RefreshReadiness().empty(),
+                 "production composition should remain available but drain when xserver is offline");
+    recovering_probe->SetError({});
+    ok &= Expect(cold_start.backend != nullptr &&
+                     cold_start.backend->RefreshReadiness().empty(),
+                 "cold-start backend should recover without reconstructing the Agent");
+
+    node.xsched_node_server_probe = std::make_shared<StaticNodeServerProbe>();
+    node.xsched_probe_timeout_ms = 0;
+    ok &= Expect(!drex::agent::BuildSchedulingBackend(node).ok(),
+                 "production composition should reject a zero probe timeout");
+    node.xsched_probe_timeout_ms = 30'001;
+    ok &= Expect(!drex::agent::BuildSchedulingBackend(node).ok(),
+                 "production composition should bound the probe timeout");
+
+    SchedulingBackendConfiguration unknown;
+    unknown.backend = "unknown";
+    ok &= Expect(!drex::agent::BuildSchedulingBackend(unknown).ok(),
+                 "production composition should reject an unknown backend");
+    return ok;
+}
+
+bool TestProductionBrpcProbe() {
+    TemporaryXschedInstall install;
+    PolicyService service;
+    brpc::Server server;
+    bool ok = Expect(server.AddService(&service,
+                                       brpc::SERVER_DOESNT_OWN_SERVICE,
+                                       "/policy => ListNodes") == 0,
+                     "test XSched policy service should register");
+    brpc::ServerOptions server_options;
+    ok &= Expect(server.Start("127.0.0.1", brpc::PortRange(64'001, 65'000),
+                              &server_options) == 0,
+                 "test XSched policy service should listen on loopback");
+    if (!ok) {
+        server.Stop(0);
+        server.Join();
+        return false;
+    }
+
+    SchedulingBackendConfiguration configuration;
+    configuration.backend = "xsched-cuda";
+    configuration.xsched_library_directory = install.directory();
+    configuration.xsched_server_address =
+        "127.0.0.1:" + std::to_string(server.listen_address().port);
+    configuration.xsched_probe_timeout_ms = 1'000;
+
+    auto ready = drex::agent::BuildSchedulingBackend(configuration);
+    ok &= Expect(ready.ok() && ready.backend != nullptr &&
+                     ready.backend->RefreshReadiness().empty(),
+                 "production bRPC probe should accept a valid XSched policy response");
+
+    service.SetResponse(503, "{\"error\":\"not ready\"}");
+    ok &= Expect(ready.backend != nullptr &&
+                     !ready.backend->RefreshReadiness().empty() &&
+                     !ready.backend->ReadinessError().empty(),
+                 "a running backend should observe an XSched outage");
+
+    service.SetResponse(200, "{\"policy\":1}");
+    ok &= Expect(ready.backend != nullptr &&
+                     ready.backend->RefreshReadiness().empty() &&
+                     ready.backend->ReadinessError().empty(),
+                 "a running backend should recover when XSched is ready again");
+
+    service.SetResponse(200, "{\"policy\":11}");
+    ok &= Expect(BuildAndProbeReady(configuration),
+                 "production bRPC probe should accept the highest supported XSched policy");
+
+    service.SetResponse(200, "{\"policy\":12}");
+    ok &= Expect(!BuildAndProbeReady(configuration),
+                 "production bRPC probe should reject an unsupported XSched policy");
+
+    service.SetResponse(200, "{\"policy\":\"invalid\"}");
+    ok &= Expect(!BuildAndProbeReady(configuration),
+                 "production bRPC probe should reject a nonnumeric policy");
+
+    service.SetResponse(200, "{\"policy\":1.5}");
+    ok &= Expect(!BuildAndProbeReady(configuration),
+                 "production bRPC probe should reject a fractional policy");
+
+    service.SetResponse(200, "{\"policy\":1garbage}");
+    ok &= Expect(!BuildAndProbeReady(configuration),
+                 "production bRPC probe should reject malformed JSON");
+
+    service.SetResponse(503, "{\"error\":\"not ready\"}");
+    ok &= Expect(!BuildAndProbeReady(configuration),
+                 "production bRPC probe should reject a non-success HTTP status");
+
+    server.Stop(0);
+    server.Join();
+    return ok;
+}
+
+bool WaitForHealth(SchedulingBackendHealthMonitor *monitor, bool ready,
+                   std::uint64_t after_generation) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto snapshot = monitor->Snapshot();
+        if (snapshot.generation > after_generation &&
+            snapshot.ready == ready) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return false;
+}
+
+bool TestBackendHealthMonitorCachesReadiness() {
+    MutableHealthBackend backend;
+    SchedulingBackendHealthMonitorOptions options;
+    options.check_interval = std::chrono::milliseconds(10);
+    SchedulingBackendHealthMonitor monitor(backend, options);
+    bool ok = Expect(monitor.Start(), "backend health monitor should start");
+    const auto initial = monitor.Snapshot();
+    ok &= Expect(initial.ready && initial.generation != 0,
+                 "backend health monitor should publish its first probe before returning");
+
+    backend.SetError("scheduler unavailable");
+    ok &= Expect(WaitForHealth(&monitor, false, initial.generation),
+                 "background health check should publish an outage");
+    const auto unavailable = monitor.Snapshot();
+    ok &= Expect(unavailable.error == "scheduler unavailable",
+                 "cached health should retain the backend diagnostic");
+
+    backend.SetError({});
+    ok &= Expect(WaitForHealth(&monitor, true, unavailable.generation),
+                 "background health check should publish recovery");
+    monitor.Stop();
+    return ok;
+}
+
+bool TestBackendHealthMonitorStopsDuringInitialProbe() {
+    BlockingHealthBackend backend;
+    SchedulingBackendHealthMonitor monitor(backend);
+    bool start_result = true;
+    std::thread starter([&]() { start_result = monitor.Start(); });
+    if (!Expect(backend.WaitForProbe(),
+                "health monitor should begin its initial readiness probe")) {
+        backend.ReleaseProbe();
+        starter.join();
+        return false;
+    }
+
+    std::thread releaser([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        backend.ReleaseProbe();
+    });
+    monitor.Stop();
+    starter.join();
+    releaser.join();
+
+    bool ok = Expect(!start_result &&
+                         monitor.Snapshot().generation == 0,
+                     "a concurrent stop should cancel monitor startup without publishing stale readiness");
+    ok &= Expect(monitor.Start(),
+                 "health monitor should restart after a canceled startup");
+    monitor.Stop();
     return ok;
 }
 
@@ -282,7 +702,11 @@ bool TestBackendFailsClosedWithoutXschedRuntime() {
 int main() {
     const bool ok = TestValidatedTransparentCudaLaunchPreparation() &&
                     TestAllocationValidationRejectsWrongOrExpiredLease() &&
-                    TestBackendFailsClosedWithoutXschedRuntime();
+                    TestBackendFailsClosedWithoutXschedRuntime() &&
+                    TestProductionBackendComposition() &&
+                    TestProductionBrpcProbe() &&
+                    TestBackendHealthMonitorCachesReadiness() &&
+                    TestBackendHealthMonitorStopsDuringInitialProbe();
     if (ok) {
         std::cout << "xsched_cuda_backend_test: PASS\n";
         return 0;

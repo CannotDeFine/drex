@@ -31,10 +31,11 @@ enforces these boundaries:
 - an optional provider failure preserves the remaining inventory and emits a
   warning.
 
-The node Agent registers the Linux CPU provider as required and the NVIDIA GPU
-provider as optional. This lets the same executable run on GPU and CPU-only
-device nodes while retaining explicit warnings when GPU discovery is
-unavailable.
+The node Agent always registers the Linux CPU provider as required. NVIDIA GPU
+discovery is optional for status-only nodes, omitted from the default CPU
+execution composition, and required when the XSched CUDA backend is enabled.
+This keeps CPU-only nodes usable while preventing an explicitly configured GPU
+node from registering executable capacity after discovery fails.
 
 Each Agent process generates a new opaque instance ID, registers its complete
 inventory, and then advances a heartbeat generation. Inventory from multiple

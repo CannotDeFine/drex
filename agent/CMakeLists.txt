@@ -61,6 +61,8 @@ add_library(drex::agent_inventory ALIAS drex_agent_inventory)
 add_library(drex_agent_scheduling
     scheduling/allocation_validator.cc
     scheduling/scheduling_backend.cc
+    scheduling/scheduling_backend_factory.cc
+    scheduling/scheduling_backend_health.cc
     scheduling/xsched_cuda_backend.cc
 )
 target_include_directories(drex_agent_scheduling
@@ -73,6 +75,8 @@ target_link_libraries(drex_agent_scheduling
         drex_control_v1_proto
     PRIVATE
         drex::project_warnings
+        ${BRPC_LIB}
+        ${BRPC_DEPS}
 )
 drex_enable_static_analysis(drex_agent_scheduling)
 

@@ -202,12 +202,16 @@ The Agent command runtime uses a separate thread from heartbeats to perform the
 long poll, dispatch commands through a replaceable executor, and acknowledge
 results. It caches an execution result while an acknowledgement is uncertain,
 so a network retry does not launch the same allocation twice. Cancellation
-rejections are deliberately executed again on redelivery. `drex-agent` keeps
-this runtime disabled by default and requires explicit workspace, executable,
+rejections and retryable launch preparation failures are deliberately executed
+again on redelivery without publishing a terminal task failure. A retryable
+command is skipped for the current delivery so later independent commands,
+especially cancellation, can still progress. `drex-agent` keeps this runtime
+disabled by default and requires explicit workspace, executable,
 state-directory, and delegated-cgroup policy before enabling the CPU execution
 loop. Nodes with that loop disabled register `accepts_tasks=false` and are
-excluded from placement. The current enabled mode advertises only delegated
-online CPU IDs and memory.
+excluded from placement. The default execution mode advertises only delegated
+online CPU IDs and memory; enabling the XSched CUDA backend additionally
+advertises discovered NVIDIA GPUs.
 
 The local process executor revalidates the allocation and deadline, confines
 canonical executable and working-directory paths to Agent policy roots, merges

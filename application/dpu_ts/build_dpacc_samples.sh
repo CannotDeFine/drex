@@ -29,12 +29,12 @@ DPA_APP_NAME="dpa_sample_app"
 # Build directory for the DPA device (kernel) code
 SAMPLE_DEVICE_BUILD_DIR="${PROJECT_BUILD_DIR}/${SAMPLE_NAME}/device/build_dpacc"
 
-rm -rf ${SAMPLE_DEVICE_BUILD_DIR}
-mkdir -p ${SAMPLE_DEVICE_BUILD_DIR}
+rm -rf -- "${SAMPLE_DEVICE_BUILD_DIR}"
+mkdir -p -- "${SAMPLE_DEVICE_BUILD_DIR}"
 
 # Compile the DPA (kernel) device source code using the DPACC
-$DOCA_DPACC $DPA_KERNELS_DEVICE_SRC \
-	-o ${SAMPLE_DEVICE_BUILD_DIR}/${SAMPLE_PROGRAM_NAME}.a \
+"${DOCA_DPACC}" "${DPA_KERNELS_DEVICE_SRC}" \
+	-o "${SAMPLE_DEVICE_BUILD_DIR}/${SAMPLE_PROGRAM_NAME}.a" \
 	-hostcc=gcc \
 	-hostcc-options="${HOST_CC_FLAGS}" \
 	--devicecc-options="${DEVICE_CC_FLAGS}" \

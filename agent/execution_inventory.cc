@@ -6,20 +6,28 @@
 
 namespace drex::agent {
 
-resource::NodeDescriptor ConfigureCpuExecutionInventory(
-    resource::NodeDescriptor inventory, bool execution_enabled,
-    const std::vector<std::uint32_t> &delegated_cpu_ids,
-    std::uint64_t delegated_memory_bytes) {
-    inventory.accepts_tasks = execution_enabled;
-    if (!execution_enabled) {
+resource::NodeDescriptor ConfigureExecutionInventory(
+    resource::NodeDescriptor inventory,
+    const ExecutionInventoryOptions &options) {
+    inventory.accepts_tasks = options.execution_enabled;
+    if (!options.execution_enabled) {
         return inventory;
     }
     inventory.compute_resources.erase(
         std::remove_if(inventory.compute_resources.begin(),
-                       inventory.compute_resources.end(), [](const auto &descriptor) {
-                           return descriptor.kind != resource::ComputeKind::kCpu;
+                       inventory.compute_resources.end(), [&options](const auto &descriptor) {
+                           return descriptor.kind != resource::ComputeKind::kCpu &&
+                                  !(options.gpu_execution_enabled &&
+                                    descriptor.kind == resource::ComputeKind::kGpu);
                        }),
         inventory.compute_resources.end());
+    if (options.gpu_execution_enabled) {
+        inventory.accepts_tasks = std::any_of(
+            inventory.compute_resources.begin(),
+            inventory.compute_resources.end(), [](const auto &descriptor) {
+                return descriptor.kind == resource::ComputeKind::kGpu;
+            });
+    }
     inventory.network_channels.clear();
     std::vector<std::uint32_t> discovered_cpu_ids = inventory.cpu_core_ids;
     if (discovered_cpu_ids.empty()) {
@@ -28,7 +36,8 @@ resource::NodeDescriptor ConfigureCpuExecutionInventory(
             discovered_cpu_ids.push_back(cpu);
         }
     }
-    std::vector<std::uint32_t> sorted_delegated = delegated_cpu_ids;
+    std::vector<std::uint32_t> sorted_delegated =
+        options.delegated_cpu_ids;
     std::sort(discovered_cpu_ids.begin(), discovered_cpu_ids.end());
     std::sort(sorted_delegated.begin(), sorted_delegated.end());
     inventory.cpu_core_ids.clear();
@@ -38,15 +47,16 @@ resource::NodeDescriptor ConfigureCpuExecutionInventory(
         std::back_inserter(inventory.cpu_core_ids));
     inventory.cpu_core_count =
         static_cast<std::uint32_t>(inventory.cpu_core_ids.size());
-    inventory.accepts_tasks = inventory.cpu_core_count != 0;
+    inventory.accepts_tasks =
+        inventory.accepts_tasks && inventory.cpu_core_count != 0;
     for (auto &descriptor : inventory.compute_resources) {
         if (descriptor.kind == resource::ComputeKind::kCpu) {
             descriptor.capacity.compute_units = inventory.cpu_core_count;
         }
     }
-    if (delegated_memory_bytes != 0) {
+    if (options.delegated_memory_bytes != 0) {
         inventory.memory_bytes =
-            std::min(inventory.memory_bytes, delegated_memory_bytes);
+            std::min(inventory.memory_bytes, options.delegated_memory_bytes);
         inventory.accepts_tasks =
             inventory.accepts_tasks && inventory.memory_bytes != 0;
     }

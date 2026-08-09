@@ -35,7 +35,7 @@ if ! command -v clang-format >/dev/null 2>&1; then
     exit 1
 fi
 
-is_first_party_source() {
+is_managed_source() {
     local path="$1"
     case "$path" in
     controller/* | agent/* | common/* | adapters/* | tests/* | application/*)
@@ -53,13 +53,15 @@ declare -a files=()
 
 append_file() {
     local path="$1"
-    if is_first_party_source "$path" && [[ -f "$DREX_ROOT/$path" ]]; then
+    if is_managed_source "$path" && [[ -f "$DREX_ROOT/$path" ]]; then
         files+=("$path")
     fi
 }
 
 cd "$DREX_ROOT"
 if ((all_files)); then
+    # Standalone application sources are checked when changed. Their CUDA
+    # baseline is checked separately by check_cuda.sh.
     source_roots=(controller agent common adapters tests)
     existing_roots=()
     for root in "${source_roots[@]}"; do

@@ -55,7 +55,8 @@ detect_xsched_build_dir() {
     printf '%s' "${drex_root}/xsched/build"
 }
 
-export XSCHED_BUILD_DIR="$(detect_xsched_build_dir)"
+XSCHED_BUILD_DIR="$(detect_xsched_build_dir)"
+export XSCHED_BUILD_DIR
 export LD_LIBRARY_PATH="${XSCHED_BUILD_DIR}/platforms/doca28:${XSCHED_BUILD_DIR}/preempt:${LD_LIBRARY_PATH:-}"
 export LD_PRELOAD="${XSCHED_BUILD_DIR}/platforms/doca28/libshimdoca28.so${LD_PRELOAD:+:$LD_PRELOAD}"
 

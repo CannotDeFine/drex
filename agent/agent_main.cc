@@ -8,6 +8,8 @@
 #include "agent/node_command_runtime.h"
 #include "agent/providers/linux_cpu_provider.h"
 #include "agent/providers/nvidia_gpu_provider.h"
+#include "agent/scheduling/scheduling_backend_factory.h"
+#include "agent/scheduling/scheduling_backend_health.h"
 #include "agent/task_result_outbox.h"
 #include "agent/task_lease_runtime.h"
 #include "common/runtime_log.h"
@@ -24,6 +26,7 @@
 
 #include <pthread.h>
 
+#include <algorithm>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -46,7 +49,17 @@ ABSL_FLAG(std::int32_t, rpc_timeout_ms, 3'000, "Timeout for each Controller RPC.
 ABSL_FLAG(std::string, cpu_profile, "linux-cpu", "Resource profile assigned to the host CPU.");
 ABSL_FLAG(std::string, gpu_profile, "nvidia-gpu", "Resource profile assigned to NVIDIA GPUs.");
 ABSL_FLAG(bool, enable_task_execution, false,
-          "Enable the opt-in CPU task execution loop.");
+          "Enable the opt-in task execution loop.");
+ABSL_FLAG(std::string, scheduling_backend, "none",
+          "Accelerator scheduling backend: none or xsched-cuda.");
+ABSL_FLAG(std::string, xsched_library_directory, "",
+          "Absolute directory containing the XSched CUDA interception libraries.");
+ABSL_FLAG(std::string, xsched_server_address, "127.0.0.1:50000",
+          "Node-local XSched xserver HTTP address.");
+ABSL_FLAG(std::int32_t, xsched_probe_timeout_ms, 1'000,
+          "Timeout for the XSched xserver readiness probe.");
+ABSL_FLAG(std::int64_t, xsched_health_check_interval_ms, 1'000,
+          "Interval between background XSched readiness checks.");
 ABSL_FLAG(std::string, workspace_root, "",
           "Absolute root containing task working directories.");
 ABSL_FLAG(std::string, executable_root, "",
@@ -75,7 +88,7 @@ namespace {
 constexpr std::string_view kUsage = R"(drex-agent runs on one DReX device node.
 
 The Agent publishes local resources, pulls task commands from the Controller,
-and optionally enables the trusted-environment CPU execution path.
+and optionally enables the trusted-environment execution path.
 )";
 
 bool BlockTerminationSignals(sigset_t *signals) {
@@ -101,6 +114,22 @@ bool RunAgent(const sigset_t &signals) {
     const std::string listen_address = absl::GetFlag(FLAGS_listen_address);
     const std::string advertise_address = absl::GetFlag(FLAGS_advertise_address);
 
+    drex::agent::SchedulingBackendConfiguration scheduling_configuration;
+    scheduling_configuration.backend =
+        absl::GetFlag(FLAGS_scheduling_backend);
+    scheduling_configuration.xsched_library_directory =
+        absl::GetFlag(FLAGS_xsched_library_directory);
+    scheduling_configuration.xsched_server_address =
+        absl::GetFlag(FLAGS_xsched_server_address);
+    scheduling_configuration.xsched_probe_timeout_ms =
+        absl::GetFlag(FLAGS_xsched_probe_timeout_ms);
+    auto scheduling = drex::agent::BuildSchedulingBackend(
+        scheduling_configuration);
+    if (!scheduling.ok()) {
+        std::cerr << scheduling.error << '\n';
+        return false;
+    }
+
     std::unique_ptr<drex::agent::CgroupV2TaskIsolator> task_isolator;
     if (absl::GetFlag(FLAGS_enable_task_execution)) {
         drex::agent::CgroupV2TaskIsolatorOptions isolation_options;
@@ -122,11 +151,14 @@ bool RunAgent(const sigset_t &signals) {
     cpu_options.profile = absl::GetFlag(FLAGS_cpu_profile);
     collector.AddProvider(std::make_unique<drex::agent::LinuxCpuProvider>(std::move(cpu_options)),
                           drex::agent::ProviderFailurePolicy::kRequired);
-    if (!absl::GetFlag(FLAGS_enable_task_execution)) {
+    if (!absl::GetFlag(FLAGS_enable_task_execution) ||
+        scheduling.enables_gpu_execution) {
         drex::agent::NvidiaGpuProviderOptions gpu_options;
         gpu_options.profile = absl::GetFlag(FLAGS_gpu_profile);
         collector.AddProvider(std::make_unique<drex::agent::NvidiaGpuProvider>(std::move(gpu_options)),
-                              drex::agent::ProviderFailurePolicy::kOptional);
+                              scheduling.enables_gpu_execution
+                                  ? drex::agent::ProviderFailurePolicy::kRequired
+                                  : drex::agent::ProviderFailurePolicy::kOptional);
     }
 
     drex::agent::InventoryCollectionResult inventory = collector.Collect();
@@ -147,18 +179,33 @@ bool RunAgent(const sigset_t &signals) {
         return false;
     }
 
+    drex::agent::ExecutionInventoryOptions execution_inventory_options;
+    execution_inventory_options.execution_enabled =
+        absl::GetFlag(FLAGS_enable_task_execution);
+    execution_inventory_options.gpu_execution_enabled =
+        scheduling.enables_gpu_execution;
+    if (task_isolator != nullptr) {
+        execution_inventory_options.delegated_cpu_ids =
+            task_isolator->available_cpu_ids();
+        execution_inventory_options.delegated_memory_bytes =
+            task_isolator->delegated_memory_bytes();
+    }
     drex::resource::NodeDescriptor node_inventory =
-        drex::agent::ConfigureCpuExecutionInventory(
-            std::move(*inventory.node),
-            absl::GetFlag(FLAGS_enable_task_execution),
-            task_isolator == nullptr ? std::vector<std::uint32_t>{}
-                                     : task_isolator->available_cpu_ids(),
-            task_isolator == nullptr
-                ? 0
-                : task_isolator->delegated_memory_bytes());
+        drex::agent::ConfigureExecutionInventory(
+            std::move(*inventory.node), execution_inventory_options);
     if (absl::GetFlag(FLAGS_enable_task_execution) &&
         !node_inventory.accepts_tasks) {
-        std::cerr << "delegated cgroup CPU set contains no discovered online CPU\n";
+        if (scheduling.enables_gpu_execution &&
+            std::none_of(node_inventory.compute_resources.begin(),
+                         node_inventory.compute_resources.end(),
+                         [](const auto &descriptor) {
+                             return descriptor.kind ==
+                                    drex::resource::ComputeKind::kGpu;
+                         })) {
+            std::cerr << "XSched CUDA backend requires at least one discovered GPU\n";
+        } else {
+            std::cerr << "delegated cgroup CPU set contains no discovered online CPU\n";
+        }
         return false;
     }
     std::unique_ptr<drex::agent::DurableTaskResultOutbox> result_outbox;
@@ -166,15 +213,39 @@ bool RunAgent(const sigset_t &signals) {
     std::unique_ptr<drex::agent::NodeCommandProcessor> command_processor;
     std::unique_ptr<drex::agent::NodeCommandRuntime> command_runtime;
     std::unique_ptr<drex::agent::TaskLeaseRuntime> lease_runtime;
+    std::unique_ptr<drex::agent::SchedulingBackendHealthMonitor>
+        scheduling_health_monitor;
+    if (scheduling.backend != nullptr) {
+        drex::agent::SchedulingBackendHealthMonitorOptions health_options;
+        health_options.check_interval = std::chrono::milliseconds(
+            absl::GetFlag(FLAGS_xsched_health_check_interval_ms));
+        scheduling_health_monitor = std::make_unique<
+            drex::agent::SchedulingBackendHealthMonitor>(
+            *scheduling.backend, health_options);
+        if (!scheduling_health_monitor->Start()) {
+            std::cerr << "failed to start scheduling backend health monitor\n";
+            return false;
+        }
+    }
     const bool configured_accepts_tasks = node_inventory.accepts_tasks;
     drex::agent::AgentWorkloadStatusSource workload_status =
-        [configured_accepts_tasks, &result_outbox, &process_executor,
-         &lease_runtime]() {
+        [configured_accepts_tasks,
+         scheduling_health_monitor = scheduling_health_monitor.get(),
+         &result_outbox, &process_executor, &lease_runtime]() {
             drex::agent::AgentWorkloadStatus status;
             status.accepts_tasks = configured_accepts_tasks;
             if (!configured_accepts_tasks) {
                 AppendHealthError("task execution is disabled",
                                   &status.health_error);
+            }
+            if (scheduling_health_monitor != nullptr) {
+                const auto scheduling =
+                    scheduling_health_monitor->Snapshot();
+                status.accepts_tasks = status.accepts_tasks && scheduling.ready;
+                if (!scheduling.ready) {
+                    AppendHealthError(scheduling.error,
+                                      &status.health_error);
+                }
             }
             if (result_outbox) {
                 const auto outbox = result_outbox->Snapshot();
@@ -260,6 +331,7 @@ bool RunAgent(const sigset_t &signals) {
         executor_options.termination_grace = std::chrono::milliseconds(
             absl::GetFlag(FLAGS_process_termination_grace_ms));
         executor_options.task_isolator = task_isolator.get();
+        executor_options.scheduling_backend = scheduling.backend.get();
         executor_options.admission_error =
             [outbox = result_outbox.get(), &lease_runtime]() {
                 const auto snapshot = outbox->Snapshot();
@@ -337,6 +409,9 @@ bool RunAgent(const sigset_t &signals) {
         if (result_outbox) {
             result_outbox->Stop();
         }
+        if (scheduling_health_monitor) {
+            scheduling_health_monitor->Stop();
+        }
         return false;
     }
     brpc::ServerOptions server_options;
@@ -353,7 +428,11 @@ bool RunAgent(const sigset_t &signals) {
                    << " endpoint=" << advertise_address << " controller="
                    << absl::GetFlag(FLAGS_controller_address)
                    << " execution="
-                   << (command_runtime ? "enabled" : "disabled");
+                   << (command_runtime ? "enabled" : "disabled")
+                   << " scheduler="
+                   << (scheduling.backend == nullptr
+                           ? "none"
+                           : scheduling.backend->Name());
     if (!runtime.Start()) {
         std::cerr << "failed to start Agent runtime; heartbeat and retry intervals must be positive\n";
         server.Stop(0);
@@ -417,6 +496,9 @@ bool RunAgent(const sigset_t &signals) {
     if (result_outbox) {
         result_outbox->Stop();
     }
+    if (scheduling_health_monitor) {
+        scheduling_health_monitor->Stop();
+    }
     ABSL_LOG(INFO) << "server.stopped node=" << node_id;
     return true;
 }
@@ -455,10 +537,13 @@ int main(int argc, char **argv) {
         absl::GetFlag(FLAGS_lease_renew_before_ms) <= 0 ||
         absl::GetFlag(FLAGS_lease_renewal_duration_ms) <=
             absl::GetFlag(FLAGS_lease_renew_before_ms) ||
+        absl::GetFlag(FLAGS_xsched_health_check_interval_ms) <= 0 ||
+        absl::GetFlag(FLAGS_xsched_health_check_interval_ms) > 30'000 ||
         absl::GetFlag(FLAGS_command_poll_timeout_ms) < 0 ||
         absl::GetFlag(FLAGS_command_poll_timeout_ms) > 30'000) {
-        std::cerr << "runtime intervals must be positive and command poll timeout "
-                     "must be between 0 and 30000 ms\n";
+        std::cerr << "runtime intervals must be positive; command poll timeout "
+                     "must be between 0 and 30000 ms, and XSched health interval "
+                     "must be between 1 and 30000 ms\n";
         return 1;
     }
     if (absl::GetFlag(FLAGS_enable_task_execution)) {
@@ -497,6 +582,11 @@ int main(int argc, char **argv) {
             std::cerr << "--task_pids_limit must be between 1 and UINT32_MAX\n";
             return 1;
         }
+    }
+    if (!absl::GetFlag(FLAGS_enable_task_execution) &&
+        absl::GetFlag(FLAGS_scheduling_backend) != "none") {
+        std::cerr << "--scheduling_backend requires --enable_task_execution\n";
+        return 1;
     }
 
     sigset_t signals{};

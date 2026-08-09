@@ -14,12 +14,23 @@
 
 namespace drex::agent {
 
+enum class CommandExecutionDisposition {
+    kApplied,
+    kRejected,
+    kRetryLater,
+};
+
 struct CommandExecutionResult {
-    bool applied{false};
+    CommandExecutionDisposition disposition{
+        CommandExecutionDisposition::kRejected};
     std::string message;
+
+    [[nodiscard]] bool applied() const;
+    [[nodiscard]] bool retry_later() const;
 
     static CommandExecutionResult Applied(std::string message = {});
     static CommandExecutionResult Rejected(std::string message);
+    static CommandExecutionResult Retryable(std::string message);
 };
 
 class NodeCommandExecutor {

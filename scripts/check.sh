@@ -133,11 +133,17 @@ drex_ui_run git diff --check
 drex_ui_pass
 
 drex_ui_section "REPOSITORY" "conflict markers"
-if drex_ui_run rg -n --hidden \
+conflict_marker_status=0
+drex_ui_run rg -n --hidden \
     -g '!3rdparty/**' -g '!build/**' -g '!xsched/**' -g '!Heterogenous-ResourcePool/**' \
-    '^(<<<<<<<|>>>>>>>)' .; then
+    '^(<<<<<<<|>>>>>>>)' . || conflict_marker_status=$?
+if ((conflict_marker_status == 0)); then
     echo "ERROR: unresolved merge-conflict marker found." >&2
     exit 1
+fi
+if ((conflict_marker_status != 1)); then
+    echo "ERROR: conflict-marker scan failed with exit code $conflict_marker_status" >&2
+    exit "$conflict_marker_status"
 fi
 drex_ui_pass
 
@@ -184,7 +190,8 @@ if command -v shellcheck >/dev/null 2>&1; then
         ':(glob).githooks/*' \
         ':(glob)scripts/*.sh' \
         ':(glob)scripts/**/*.sh' \
-        ':(glob)tests/*.sh')
+        ':(glob)tests/*.sh' \
+        ':(glob)application/**/*.sh')
     shellcheck "${shell_scripts[@]}"
 else
     warning "ShellCheck skipped because shellcheck is not installed"
@@ -193,6 +200,7 @@ drex_ui_pass
 
 drex_ui_section "REPOSITORY" "source formatting"
 drex_ui_run ./scripts/format.sh --all --check
+drex_ui_run ./scripts/format.sh --check
 drex_ui_pass
 
 if ((repository_only)); then
@@ -211,7 +219,12 @@ else
 fi
 
 drex_ui_section "ACCELERATOR" "CUDA source checks"
-drex_ui_run ./scripts/check_cuda.sh
-drex_ui_pass
+if command -v nvcc >/dev/null 2>&1; then
+    drex_ui_run ./scripts/check_cuda.sh
+    drex_ui_pass
+else
+    drex_ui_run ./scripts/check_cuda.sh
+    drex_ui_skip "CUDA compilation is unavailable because nvcc is not installed"
+fi
 
 drex_ui_complete "READY" "All available DReX checks passed."

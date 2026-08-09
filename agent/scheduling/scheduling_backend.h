@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -48,14 +49,33 @@ struct SchedulingLaunchConfig {
     std::vector<std::filesystem::path> prepend_library_paths;
 };
 
-struct SchedulingPreparationResult {
-    std::optional<SchedulingLaunchConfig> launch_config;
-    std::string error;
+enum class SchedulingPreparationDisposition {
+    kPrepared,
+    kRejected,
+    kUnavailable,
+};
 
+class SchedulingPreparationResult {
+  public:
     [[nodiscard]] bool ok() const;
+    [[nodiscard]] bool retryable() const;
+    [[nodiscard]] SchedulingPreparationDisposition disposition() const;
+    [[nodiscard]] const std::optional<SchedulingLaunchConfig> &launch_config()
+        const;
+    [[nodiscard]] const std::string &error() const;
+    [[nodiscard]] SchedulingLaunchConfig TakeLaunchConfig() &&;
 
     static SchedulingPreparationResult Success(SchedulingLaunchConfig launch_config);
     static SchedulingPreparationResult Failure(std::string error);
+    static SchedulingPreparationResult Unavailable(std::string error);
+
+  private:
+    SchedulingPreparationResult() = default;
+
+    SchedulingPreparationDisposition disposition_{
+        SchedulingPreparationDisposition::kRejected};
+    std::optional<SchedulingLaunchConfig> launch_config_;
+    std::string error_;
 };
 
 class SchedulingBackend {
@@ -63,7 +83,21 @@ class SchedulingBackend {
     virtual ~SchedulingBackend() = default;
 
     [[nodiscard]] virtual std::string_view Name() const = 0;
+
+    // Refresh may perform blocking backend I/O and is reserved for the
+    // background health monitor. It converts probe exceptions into a cached
+    // failure so command and status paths observe the same readiness state.
+    [[nodiscard]] std::string RefreshReadiness();
+    [[nodiscard]] std::string ReadinessError() const;
     [[nodiscard]] virtual SchedulingPreparationResult Prepare(const ValidatedSchedulingRequest &request) const = 0;
+
+  protected:
+    [[nodiscard]] virtual std::string ProbeReadiness() = 0;
+
+  private:
+    mutable std::mutex readiness_mutex_;
+    std::string readiness_error_{
+        "scheduling backend readiness has not been checked"};
 };
 
 } // namespace drex::agent

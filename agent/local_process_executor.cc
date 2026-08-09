@@ -34,6 +34,16 @@ namespace {
 
 namespace api = ::drex::control::v1;
 
+bool RequiresSchedulingBackend(
+    const ValidatedSchedulingRequest &request) {
+    return std::any_of(
+        request.compute_resources().begin(),
+        request.compute_resources().end(),
+        [](const AssignedComputeResource &assigned) {
+            return assigned.kind != resource::ComputeKind::kCpu;
+        });
+}
+
 enum class TerminationReason {
     kNone,
     kCancellation,
@@ -456,21 +466,20 @@ class LocalProcessExecutor::Impl {
             return CommandExecutionResult::Rejected(
                 "network allocation enforcement is not configured");
         }
-        const bool requires_scheduling_backend = std::any_of(
-            validation.request->compute_resources().begin(),
-            validation.request->compute_resources().end(),
-            [](const AssignedComputeResource &assigned) {
-                return assigned.kind != resource::ComputeKind::kCpu;
-            });
+        const bool requires_scheduling_backend =
+            RequiresSchedulingBackend(*validation.request);
         if (requires_scheduling_backend && options_.scheduling_backend == nullptr) {
             return CommandExecutionResult::Rejected(
                 "compute allocation requires a configured scheduling backend");
         }
         std::string error;
+        bool retryable = false;
         std::optional<PreparedProcess> prepared =
-            Prepare(launch, *validation.request, &error);
+            Prepare(launch, *validation.request, &retryable, &error);
         if (!prepared.has_value()) {
-            return CommandExecutionResult::Rejected(std::move(error));
+            return retryable
+                       ? CommandExecutionResult::Retryable(std::move(error))
+                       : CommandExecutionResult::Rejected(std::move(error));
         }
 
         std::lock_guard<std::mutex> lock(mutex_);
@@ -645,7 +654,9 @@ class LocalProcessExecutor::Impl {
   private:
     std::optional<PreparedProcess> Prepare(
         const api::LaunchTaskCommand &launch,
-        const ValidatedSchedulingRequest &validated, std::string *error) const {
+        const ValidatedSchedulingRequest &validated, bool *retryable,
+        std::string *error) const {
+        *retryable = false;
         const std::string process_error = ValidateProcessSpec(launch.process());
         if (!process_error.empty()) {
             *error = process_error;
@@ -687,14 +698,17 @@ class LocalProcessExecutor::Impl {
         }
 
         SchedulingLaunchConfig scheduling;
-        if (options_.scheduling_backend != nullptr) {
+        if (RequiresSchedulingBackend(validated) &&
+            options_.scheduling_backend != nullptr) {
             SchedulingPreparationResult result =
                 options_.scheduling_backend->Prepare(validated);
             if (!result.ok()) {
-                *error = "scheduling backend rejected launch: " + result.error;
+                *retryable = result.retryable();
+                *error =
+                    "scheduling backend rejected launch: " + result.error();
                 return std::nullopt;
             }
-            scheduling = std::move(*result.launch_config);
+            scheduling = std::move(result).TakeLaunchConfig();
         }
 
         PreparedProcess process;

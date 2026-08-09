@@ -56,9 +56,10 @@ ignored by Git.
 
 ## Formatting
 
-`scripts/format.sh` operates on changed first-party source files by default.
-`--all` covers the complete core system source set; CUDA application sources
-are additionally enforced by `scripts/check_cuda.sh`.
+`scripts/format.sh` operates on changed managed source files by default,
+including standalone applications. `--all` covers the complete core system
+source set; the complete CUDA application baseline is additionally enforced by
+`scripts/check_cuda.sh`.
 
 ```sh
 ./scripts/format.sh
@@ -67,8 +68,9 @@ are additionally enforced by `scripts/check_cuda.sh`.
 ```
 
 The unified `scripts/check.sh` entrypoint always checks the complete core source
-formatting baseline. CI, Git hooks, and local validation call this entrypoint so
-the check policy has one implementation.
+formatting baseline, every changed managed source file, and the complete CUDA
+application baseline. CI, Git hooks, and local validation call this entrypoint
+so the check policy has one implementation.
 
 When `DREX_FORMAT_BASE` is set, changed committed files are selected from that
 base while staged, unstaged, and untracked local source files are still included.
@@ -83,7 +85,7 @@ runs:
 2. CMake preset, CI YAML, and documentation validation;
 3. commit-message validation when `DREX_COMMIT_BASE` is set;
 4. Bash syntax and ShellCheck when available;
-5. complete core source formatting;
+5. complete core source formatting and all changed application sources;
 6. standard build and unit tests;
 7. ASan/UBSan build and unit tests;
 8. clang-tidy when available;

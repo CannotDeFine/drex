@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <iostream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -39,18 +40,20 @@ drex::resource::NodeDescriptor MakeInventory() {
 }
 
 bool TestExecutionAdmissionInventory() {
-    const auto status_only =
-        drex::agent::ConfigureCpuExecutionInventory(MakeInventory(), false, {},
-                                                    0);
+    const auto status_only = drex::agent::ConfigureExecutionInventory(
+        MakeInventory(), {});
     bool ok = true;
     ok &= Expect(!status_only.accepts_tasks &&
                      status_only.compute_resources.size() == 2 &&
                      status_only.network_channels.size() == 1,
                  "status-only inventory should remain visible but unschedulable");
 
-    const auto cpu_execution =
-        drex::agent::ConfigureCpuExecutionInventory(MakeInventory(), true,
-                                                    {2, 3, 4, 8}, 16'384);
+    drex::agent::ExecutionInventoryOptions cpu_options;
+    cpu_options.execution_enabled = true;
+    cpu_options.delegated_cpu_ids = {2, 3, 4, 8};
+    cpu_options.delegated_memory_bytes = 16'384;
+    const auto cpu_execution = drex::agent::ConfigureExecutionInventory(
+        MakeInventory(), cpu_options);
     ok &= Expect(cpu_execution.accepts_tasks &&
                      cpu_execution.cpu_core_count == 3 &&
                      cpu_execution.cpu_core_ids ==
@@ -62,9 +65,29 @@ bool TestExecutionAdmissionInventory() {
                      cpu_execution.network_channels.empty(),
                  "CPU execution inventory must not advertise unenforced resources");
 
+    drex::agent::ExecutionInventoryOptions gpu_options = cpu_options;
+    gpu_options.gpu_execution_enabled = true;
+    const auto gpu_execution = drex::agent::ConfigureExecutionInventory(
+        MakeInventory(), gpu_options);
+    ok &= Expect(gpu_execution.accepts_tasks &&
+                     gpu_execution.compute_resources.size() == 2 &&
+                     gpu_execution.compute_resources.back().kind ==
+                         drex::resource::ComputeKind::kGpu &&
+                     gpu_execution.network_channels.empty(),
+                 "GPU execution inventory should retain only CPU and GPU resources");
+
+    auto inventory_without_gpu = MakeInventory();
+    inventory_without_gpu.compute_resources.pop_back();
+    const auto missing_gpu = drex::agent::ConfigureExecutionInventory(
+        std::move(inventory_without_gpu), gpu_options);
+    ok &= Expect(!missing_gpu.accepts_tasks,
+                 "GPU execution should fail closed without a discovered GPU");
+
+    drex::agent::ExecutionInventoryOptions missing_cpu_options;
+    missing_cpu_options.execution_enabled = true;
     const auto without_delegation =
-        drex::agent::ConfigureCpuExecutionInventory(MakeInventory(), true, {},
-                                                    0);
+        drex::agent::ConfigureExecutionInventory(MakeInventory(),
+                                                 missing_cpu_options);
     ok &= Expect(!without_delegation.accepts_tasks &&
                      without_delegation.cpu_core_count == 0 &&
                      without_delegation.cpu_core_ids.empty(),

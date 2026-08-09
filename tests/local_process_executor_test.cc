@@ -46,9 +46,38 @@ class TestSchedulingBackend final : public SchedulingBackend {
 
     SchedulingPreparationResult Prepare(
         const ValidatedSchedulingRequest &) const override {
+        prepare_calls_.fetch_add(1);
         SchedulingLaunchConfig launch;
         launch.environment.emplace("DREX_SCHED_TEST", "enabled");
         return SchedulingPreparationResult::Success(std::move(launch));
+    }
+
+    [[nodiscard]] std::size_t prepare_calls() const {
+        return prepare_calls_.load();
+    }
+
+  protected:
+    [[nodiscard]] std::string ProbeReadiness() override { return {}; }
+
+  private:
+    mutable std::atomic<std::size_t> prepare_calls_{0};
+};
+
+class UnavailableSchedulingBackend final : public SchedulingBackend {
+  public:
+    [[nodiscard]] std::string_view Name() const override {
+        return "unavailable-scheduler";
+    }
+
+    SchedulingPreparationResult Prepare(
+        const ValidatedSchedulingRequest &) const override {
+        return SchedulingPreparationResult::Unavailable(
+            "scheduler service is unavailable");
+    }
+
+  protected:
+    [[nodiscard]] std::string ProbeReadiness() override {
+        return "scheduler service is unavailable";
     }
 };
 
@@ -207,6 +236,18 @@ api::LaunchTaskCommand MakeLaunch(TestLaunchSpec spec) {
     return launch;
 }
 
+void AddTestAccelerator(api::LaunchTaskCommand *launch) {
+    auto *accelerator =
+        launch->mutable_allocation()->add_compute_resources();
+    accelerator->set_resource_id("test-accelerator-0");
+    accelerator->set_kind(api::COMPUTE_KIND_CUSTOM);
+    accelerator->set_custom_kind("test-accelerator");
+    accelerator->set_profile("test-medium");
+    accelerator->set_tier(api::COMPUTE_TIER_MEDIUM);
+    accelerator->set_compute_units(1);
+    accelerator->set_utilization_percent(100);
+}
+
 api::CancelTaskCommand MakeCancellation(
     const api::LaunchTaskCommand &launch) {
     api::CancelTaskCommand cancellation;
@@ -222,17 +263,22 @@ struct ChildInvocation {
 };
 
 int RunChild(const ChildInvocation &child) {
-    if (child.mode == "--child-check") {
+    if (child.mode == "--child-check" ||
+        child.mode == "--child-check-scheduler") {
         std::error_code error;
         const auto current = std::filesystem::current_path(error);
         const auto expected =
             std::filesystem::canonical(child.expected_directory, error);
         const char *user_environment = std::getenv("DREX_CHILD_TEST");
         const char *scheduler_environment = std::getenv("DREX_SCHED_TEST");
+        const bool scheduler_matches =
+            child.mode == "--child-check-scheduler"
+                ? scheduler_environment != nullptr &&
+                      std::string_view(scheduler_environment) == "enabled"
+                : scheduler_environment == nullptr;
         return !error && current == expected && user_environment != nullptr &&
                        std::string_view(user_environment) == "enabled" &&
-                       scheduler_environment != nullptr &&
-                       std::string_view(scheduler_environment) == "enabled"
+                       scheduler_matches
                    ? 0
                    : 20;
     }
@@ -295,47 +341,59 @@ bool TestLocalProcessLifecycle(const std::filesystem::path &self) {
              now_ms.load() + 10'000, self, workspace, "--child-check"});
         const auto first_launch = executor.Launch(successful);
         const auto duplicate_launch = executor.Launch(successful);
-        ok &= Expect(first_launch.applied && duplicate_launch.applied,
+        ok &= Expect(first_launch.applied() && duplicate_launch.applied(),
                      "launch should start once and accept an idempotent retry");
         ok &= Expect(exits.WaitFor(ProcessExitKind::kSucceeded, 1),
                      "successful child should be reaped and reported");
+        ok &= Expect(scheduling_backend.prepare_calls() == 0,
+                     "CPU-only work should bypass an accelerator backend");
         now_ms.fetch_add(10'001);
-        ok &= Expect(executor.Launch(successful).applied,
+        ok &= Expect(executor.Launch(successful).applied(),
                      "completed allocation retry should stay idempotent after lease expiry");
         std::this_thread::sleep_for(20ms);
         ok &= Expect(exits.size() == 1,
                      "idempotent launch retry must not create a second child");
 
+        api::LaunchTaskCommand scheduled = MakeLaunch(
+            {"allocation-scheduled", "task-scheduled", 2,
+             now_ms.load() + 10'000, self, workspace,
+             "--child-check-scheduler"});
+        AddTestAccelerator(&scheduled);
+        ok &= Expect(executor.Launch(scheduled).applied() &&
+                         exits.WaitFor(ProcessExitKind::kSucceeded, 2) &&
+                         scheduling_backend.prepare_calls() == 1,
+                     "accelerator work should receive backend launch configuration");
+
         api::LaunchTaskCommand escaped = MakeLaunch(
-            {"allocation-escape", "task-escape", 2,
+            {"allocation-escape", "task-escape", 3,
              now_ms.load() + 10'000, self, "/", "--child-check"});
-        ok &= Expect(!executor.Launch(escaped).applied,
+        ok &= Expect(!executor.Launch(escaped).applied(),
                      "working directory outside workspace root must be rejected");
 
         const api::LaunchTaskCommand cancelable = MakeLaunch(
-            {"allocation-cancel", "task-cancel", 3,
+            {"allocation-cancel", "task-cancel", 4,
              now_ms.load() + 10'000, self, workspace, "--child-wait"});
-        ok &= Expect(executor.Launch(cancelable).applied,
+        ok &= Expect(executor.Launch(cancelable).applied(),
                      "long-running child should launch");
         api::LaunchTaskCommand conflicting = cancelable;
         conflicting.mutable_process()->set_argv(1, "--child-check");
-        ok &= Expect(!executor.Launch(conflicting).applied,
+        ok &= Expect(!executor.Launch(conflicting).applied(),
                      "an allocation ID must not bind to a different process");
         const auto cancellation = MakeCancellation(cancelable);
         api::CancelTaskCommand wrong_cancellation = cancellation;
         wrong_cancellation.set_lease_generation(99);
-        ok &= Expect(!executor.Cancel(wrong_cancellation).applied,
+        ok &= Expect(!executor.Cancel(wrong_cancellation).applied(),
                      "cancellation must match the allocation generation");
-        ok &= Expect(executor.Cancel(cancellation).applied &&
-                         executor.Cancel(cancellation).applied,
+        ok &= Expect(executor.Cancel(cancellation).applied() &&
+                         executor.Cancel(cancellation).applied(),
                      "cancellation should stop the process group idempotently");
         ok &= Expect(exits.WaitFor(ProcessExitKind::kCanceled, 1),
                      "canceled child should be reaped with cancellation reason");
 
         const api::LaunchTaskCommand leased = MakeLaunch(
-            {"allocation-lease", "task-lease", 4, now_ms.load() + 20,
+            {"allocation-lease", "task-lease", 5, now_ms.load() + 20,
              self, workspace, "--child-wait"});
-        ok &= Expect(executor.Launch(leased).applied,
+        ok &= Expect(executor.Launch(leased).applied(),
                      "leased child should launch before its deadline");
         const auto active_leases = executor.ActiveLeases();
         ok &= Expect(active_leases.size() == 1 &&
@@ -354,7 +412,7 @@ bool TestLocalProcessLifecycle(const std::filesystem::path &self) {
                          snapshot.retained_processes <= 2,
                      "finished process tombstones should respect their retention bound");
     }
-    ok &= Expect(task_isolator.requests.size() == 3 &&
+    ok &= Expect(task_isolator.requests.size() == 4 &&
                      task_isolator.requests.front().cpu_core_ids ==
                          std::vector<std::uint32_t>({0}) &&
                      task_isolator.requests.front().memory_bytes == 1'024,
@@ -368,22 +426,28 @@ bool TestLocalProcessLifecycle(const std::filesystem::path &self) {
     LocalProcessExecutor restricted(MakeInventory(),
                                     std::move(restricted_options));
     api::LaunchTaskCommand accelerator_launch = MakeLaunch(
-        {"allocation-accelerator", "task-accelerator", 5,
+        {"allocation-accelerator", "task-accelerator", 6,
          now_ms.load() + 10'000, self, workspace, "--child-check"});
-    auto *accelerator =
-        accelerator_launch.mutable_allocation()->add_compute_resources();
-    accelerator->set_resource_id("test-accelerator-0");
-    accelerator->set_kind(api::COMPUTE_KIND_CUSTOM);
-    accelerator->set_custom_kind("test-accelerator");
-    accelerator->set_profile("test-medium");
-    accelerator->set_tier(api::COMPUTE_TIER_MEDIUM);
-    accelerator->set_compute_units(1);
-    accelerator->set_utilization_percent(100);
-    ok &= Expect(!restricted.Launch(accelerator_launch).applied,
+    AddTestAccelerator(&accelerator_launch);
+    ok &= Expect(!restricted.Launch(accelerator_launch).applied(),
                  "executor without a backend must reject accelerator work");
 
+    UnavailableSchedulingBackend unavailable_backend;
+    LocalProcessExecutorOptions unavailable_options;
+    unavailable_options.workspace_root = workspace;
+    unavailable_options.executable_roots.push_back(self.parent_path());
+    unavailable_options.unix_now_ms = [&now_ms]() { return now_ms.load(); };
+    unavailable_options.task_isolator = &task_isolator;
+    unavailable_options.scheduling_backend = &unavailable_backend;
+    LocalProcessExecutor unavailable(MakeInventory(),
+                                     std::move(unavailable_options));
+    const auto unavailable_launch = unavailable.Launch(accelerator_launch);
+    ok &= Expect(!unavailable_launch.applied() &&
+                     unavailable_launch.retry_later(),
+                 "temporary backend failure should keep accelerator work retryable");
+
     api::LaunchTaskCommand network_launch = MakeLaunch(
-        {"allocation-network", "task-network", 6, now_ms.load() + 10'000,
+        {"allocation-network", "task-network", 7, now_ms.load() + 10'000,
          self, workspace, "--child-check"});
     auto *network = network_launch.mutable_allocation()->mutable_network();
     network->set_channel_id("test-network-0");
@@ -391,7 +455,7 @@ bool TestLocalProcessLifecycle(const std::filesystem::path &self) {
     network->set_custom_kind("test-network");
     network->set_fabric_id("test-fabric");
     network->set_bandwidth_mbps(100);
-    ok &= Expect(!restricted.Launch(network_launch).applied,
+    ok &= Expect(!restricted.Launch(network_launch).applied(),
                  "executor must reject unenforced network allocations");
 
     LocalProcessExecutorOptions unhealthy_options;
@@ -405,9 +469,9 @@ bool TestLocalProcessLifecycle(const std::filesystem::path &self) {
     LocalProcessExecutor unhealthy(MakeInventory(),
                                    std::move(unhealthy_options));
     api::LaunchTaskCommand unhealthy_launch = MakeLaunch(
-        {"allocation-unhealthy", "task-unhealthy", 7,
+        {"allocation-unhealthy", "task-unhealthy", 8,
          now_ms.load() + 10'000, self, workspace, "--child-check"});
-    ok &= Expect(!unhealthy.Launch(unhealthy_launch).applied,
+    ok &= Expect(!unhealthy.Launch(unhealthy_launch).applied(),
                  "unhealthy result delivery must block new task admission");
 
     std::error_code cleanup_error;
@@ -449,7 +513,7 @@ bool TestCleanupFailureBlocksAdmission(const std::filesystem::path &self) {
         const api::LaunchTaskCommand blocked = MakeLaunch(
             {"allocation-cleanup-blocked", "task-cleanup-blocked", 10,
              now_ms + 10'000, self, workspace, "--child-check"});
-        ok &= Expect(executor.Launch(blocked).applied,
+        ok &= Expect(executor.Launch(blocked).applied(),
                      "cleanup failure fixture should launch");
         const auto deadline = std::chrono::steady_clock::now() + 2s;
         while (cleanup_state.attempts.load() == 0 &&
@@ -462,13 +526,13 @@ bool TestCleanupFailureBlocksAdmission(const std::filesystem::path &self) {
         const api::LaunchTaskCommand held = MakeLaunch(
             {"allocation-cleanup-held", "task-cleanup-held", 11,
              now_ms + 10'000, self, workspace, "--child-check"});
-        ok &= Expect(!executor.Launch(held).applied,
+        ok &= Expect(!executor.Launch(held).applied(),
                      "unresolved cleanup failure must block new admission");
 
         cleanup_state.allow_cleanup.store(true);
         ok &= Expect(exits.WaitFor(ProcessExitKind::kSucceeded, 1),
                      "terminal result should be emitted after cleanup recovers");
-        ok &= Expect(executor.Launch(held).applied,
+        ok &= Expect(executor.Launch(held).applied(),
                      "admission should recover after isolation cleanup succeeds");
         ok &= Expect(exits.WaitFor(ProcessExitKind::kSucceeded, 2),
                      "post-recovery workload should complete normally");
@@ -485,6 +549,8 @@ bool TestCleanupFailureBlocksAdmission(const std::filesystem::path &self) {
 
 int main(int argc, char **argv) {
     if (argc == 3 && (std::string_view(argv[1]) == "--child-check" ||
+                      std::string_view(argv[1]) ==
+                          "--child-check-scheduler" ||
                       std::string_view(argv[1]) == "--child-wait")) {
         return RunChild({argv[1], argv[2]});
     }

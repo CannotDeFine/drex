@@ -70,12 +70,16 @@ The executor applies environment produced by any `SchedulingBackend`, including
 the XSched CUDA adapter. Exit observers can reject an event handoff and receive
 it again while the executor remains active. `DurableTaskResultOutbox` uses that
 contract to accept events only after local persistence. The opt-in
-`drex-agent` composition supplies no accelerator backend yet, so it rejects
-compute allocations beyond CPU as well as unenforced network allocations.
+`drex-agent` composition rejects compute allocations beyond CPU unless the
+XSched CUDA backend is explicitly configured. Pure CPU allocations bypass that
+backend. A permanent GPU launch validation error is acknowledged as rejected,
+while temporary XSched unavailability leaves the launch command unacknowledged
+for redelivery. Unenforced network allocations are always rejected.
 
 The cgroup v2 implementation is covered by an unprivileged filesystem-adapter
-test; deployment startup performs the real kernel capability probe. No physical
-GPU workload is involved. Process credential separation, filesystem namespaces,
+test; deployment startup performs the real kernel capability probe. Physical
+GPU acceptance testing remains pending. Process credential separation,
+filesystem namespaces,
 seccomp, device-node isolation, output capture, workspace provisioning, and
 authentication are not implemented. A workload running with the Agent's own
 privileges is therefore outside the threat model; this resource boundary must

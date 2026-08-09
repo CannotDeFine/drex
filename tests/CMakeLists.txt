@@ -7,6 +7,14 @@ add_test(
 set_tests_properties(console_ui_test PROPERTIES TIMEOUT 5)
 
 add_test(
+    NAME documentation_check_test
+    COMMAND
+        ${CMAKE_CURRENT_SOURCE_DIR}/documentation_check_test.sh
+        ${PROJECT_SOURCE_DIR}/scripts/check_docs.py
+)
+set_tests_properties(documentation_check_test PROPERTIES TIMEOUT 5)
+
+add_test(
     NAME command_help_test
     COMMAND
         ${CMAKE_CURRENT_SOURCE_DIR}/command_help_test.sh
@@ -82,6 +90,7 @@ target_link_libraries(agent_runtime_test
         project_options
         project_warnings
         drex::agent_control
+        drex::agent_scheduling
         drex::controller_service
         ${BRPC_LIB}
         ${BRPC_DEPS}

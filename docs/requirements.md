@@ -84,8 +84,9 @@ accelerator kinds or three physical models for three kinds. Therefore:
   node memory through normal Linux facilities;
 - NVIDIA GPU provider discovery publishes stable GPU identity and capacity
   through optional NVML and CUDA Driver APIs;
-- the production CPU executor enforces CPU, memory, descendant, and PID
-  allocations, while GPU execution integration remains pending;
+- the production executor enforces CPU, memory, descendant, and PID
+  allocations and can apply the opt-in XSched CUDA backend, while physical GPU
+  execution acceptance remains pending;
 - the NVIDIA discovery smoke test passes only when it can access a real driver
   and device; it is not full GPU execution hardware validation, and an explicit
   skip is not a validation claim;
@@ -122,7 +123,8 @@ results.
 10. User Client for remote submission, lookup, cancellation, and waiting.
 11. cgroup v2 CPU, memory, descendant, and PID resource enforcement.
 12. Repeatable two-Agent CPU execution, failure, and replacement acceptance.
-13. Authentication, workload credentials, device isolation, and XSched readiness.
-14. Network topology graph and multi-node scheduling.
-15. Additional real providers and hardware-specific enforcement as devices
+13. Opt-in XSched CUDA Agent composition and node-server readiness.
+14. Authentication, workload credentials, and accelerator device isolation.
+15. Network topology graph and multi-node scheduling.
+16. Additional real providers and hardware-specific enforcement as devices
    become available.

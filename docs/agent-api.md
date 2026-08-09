@@ -24,7 +24,7 @@ operators and monitoring systems. It is not a task-delivery path: Clients never
 contact it, and launch and cancellation commands remain on the Agent's outbound
 Controller connection.
 
-## Opt-in CPU execution
+## Opt-in execution
 
 Task execution remains disabled by default. A trusted deployment enables the
 complete outbound command loop only after its service manager delegates an
@@ -58,11 +58,64 @@ and removes a probe cgroup and fails closed if any operation is unavailable.
 Stale `drex-task-*` groups from a previous Agent process are killed and removed
 before the node registers.
 
-This composition is deliberately CPU-only. Without an explicit scheduling
-backend the Agent advertises only the discovered online CPU IDs that also
-belong to the delegated cpuset, plus node memory. Every task must reserve at
-least one CPU and a positive number of memory bytes. It also rejects accelerator
-or network allocations defensively if one reaches the executor.
+Without an explicit scheduling backend the Agent advertises only the discovered
+online CPU IDs that also belong to the delegated cpuset, plus node memory.
+Every task must reserve at least one CPU and a positive number of memory bytes.
+It rejects accelerator or network allocations defensively if one reaches the
+executor.
+
+### Opt-in XSched CUDA backend
+
+A GPU node can additionally enable the DReX-owned XSched CUDA adapter. XSched
+is installed and operated separately; it is not a DReX build dependency.
+
+```sh
+./build/standard/agent/drex-agent \
+  --controller_address=10.0.0.10:8070 \
+  --node_id=gpu-node-a \
+  --listen_address=0.0.0.0:8063 \
+  --advertise_address=10.0.0.21:8063 \
+  --enable_task_execution \
+  --workspace_root=/srv/drex/workspaces \
+  --executable_root=/srv/drex/bin \
+  --state_directory=/var/lib/drex \
+  --cgroup_root=/sys/fs/cgroup/drex-agent \
+  --scheduling_backend=xsched-cuda \
+  --xsched_library_directory=/opt/xsched/lib \
+  --xsched_server_address=127.0.0.1:50000
+```
+
+The library directory must contain `libshimcuda.so`; both `libcuda.so` and
+`libcuda.so.1` must resolve to that shim. The server address must use
+`127.0.0.1`, `localhost`, or `[::1]`: XSched's HTTP endpoint is only a
+management surface, while `GLB` workload scheduling uses node-local IPC. The
+Agent uses bRPC HTTP to query the read-only `GET /policy` endpoint before it
+registers and periodically in a background health monitor. GPU launch
+preparation, status, and heartbeat paths read cached readiness and never wait
+for the XSched HTTP timeout. DReX accepts policy values `1` through `11` from
+the paired XSched interface. Invalid static configuration, missing libraries,
+or failed NVIDIA GPU discovery prevents Agent startup. An unavailable service
+or invalid runtime response registers or drains the node with
+`accepts_tasks=false`; the background monitor restores admission after XSched
+recovers.
+
+DReX requires node-server mode because Controller utilization accounting may
+share one GPU between multiple workload processes. Process-local XSched mode is
+not supported. Pure CPU allocations bypass the CUDA backend even when it is
+enabled. GPU allocations receive the validated XSched environment and
+interception library path without a shell or mutation of the Agent process
+environment.
+The backend also overrides `CUDA_VISIBLE_DEVICES` with the UUIDs from the
+validated Controller allocation so a normal CUDA workload selects only its
+assigned devices. This is launch configuration, not protection against a
+malicious process that opens host device nodes directly.
+
+If XSched becomes unavailable after registration, the next health update
+drains the node. Once that outage is published, a launch command is left
+unacknowledged and retried after the configured retry interval; it does not
+move the task to a terminal failed state or block later independent commands,
+including task cancellation. Admission recovers automatically after the policy
+endpoint becomes healthy again.
 
 The task cgroup applies assigned CPUs through `cpuset.cpus`, copies the delegated
 NUMA memory-node set, writes `memory.max`, disables task swap, enables group OOM
@@ -94,11 +147,15 @@ The lease loop and command executor expose these operational timing flags:
 | `--lease_check_interval_ms` | 1000 | Positive interval between local lease checks. |
 | `--lease_renew_before_ms` | 10000 | Positive renewal threshold. |
 | `--lease_renewal_duration_ms` | 30000 | Must be greater than `lease_renew_before_ms`. |
+| `--xsched_probe_timeout_ms` | 1000 | From 1 through 30000 milliseconds. |
+| `--xsched_health_check_interval_ms` | 1000 | From 1 through 30000 milliseconds. |
 
 `--cpu_profile` and `--gpu_profile` label discovered inventory; they do not
 infer performance tiers or enable an execution backend.
 
-This is resource enforcement, not yet an untrusted multi-tenant sandbox. Tasks
+This is resource enforcement, not yet an untrusted multi-tenant sandbox. CPU
+and memory limits are enforced by cgroup v2, while XSched orders GPU command
+queues but does not provide Linux device-node isolation. Tasks
 still share the Agent's operating-system credentials and host namespaces;
 filesystem namespace confinement, credential separation, seccomp, output
 capture, authentication, device-node isolation, and Controller persistence
@@ -129,9 +186,10 @@ connection state:
 - `STOPPED`: the runtime has stopped.
 
 The response also reports `accepts_tasks`, `workload_health_error`, active task
-leases, and pending and rejected task-result counts. Outbox rejection, lease
-renewal failure, or unresolved isolation cleanup makes `accepts_tasks=false`
-locally and publishes the same state to the Controller heartbeat.
+leases, and pending and rejected task-result counts. Scheduling-backend outage,
+outbox rejection, lease renewal failure, or unresolved isolation cleanup makes
+`accepts_tasks=false` locally and publishes the same state to the Controller
+heartbeat.
 
 When state is `RETRYING`, `last_error_code` and `last_error` describe the latest
 failure. A DReX Controller application error uses a stable

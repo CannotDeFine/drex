@@ -3,25 +3,46 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
 namespace drex::agent {
 namespace {
 
-std::string ValidateRequest(const ValidatedSchedulingRequest &request, std::uint32_t *utilization_percent) {
+std::string ValidateRequest(const ValidatedSchedulingRequest &request,
+                            std::uint32_t *utilization_percent,
+                            std::string *visible_devices) {
     if (request.compute_resources().empty()) {
         return "XSched CUDA backend requires at least one assigned compute resource";
     }
     std::optional<std::uint32_t> common_utilization;
+    constexpr std::string_view kGpuResourcePrefix = "gpu:";
     for (const auto &resource : request.compute_resources()) {
+        if (resource.kind == resource::ComputeKind::kCpu) {
+            continue;
+        }
         if (resource.kind != resource::ComputeKind::kGpu) {
-            return "XSched CUDA backend accepts only GPU compute resources";
+            return "XSched CUDA backend accepts only CPU and GPU compute resources";
         }
         if (common_utilization.has_value() && *common_utilization != resource.utilization_percent) {
             return "XSched CUDA backend requires one utilization value for all assigned GPUs";
         }
+        if (resource.resource_id.size() <= kGpuResourcePrefix.size() ||
+            resource.resource_id.compare(0, kGpuResourcePrefix.size(),
+                                         kGpuResourcePrefix) != 0) {
+            return "XSched CUDA backend requires gpu:<UUID> resource IDs";
+        }
+        if (!visible_devices->empty()) {
+            visible_devices->push_back(',');
+        }
+        visible_devices->append(resource.resource_id,
+                                kGpuResourcePrefix.size(),
+                                std::string::npos);
         common_utilization = resource.utilization_percent;
+    }
+    if (!common_utilization.has_value()) {
+        return "XSched CUDA backend requires at least one assigned GPU compute resource";
     }
     *utilization_percent = *common_utilization;
     return {};
@@ -43,32 +64,26 @@ std::string ValidateCudaInstallation(const std::filesystem::path &library_direct
     };
     for (const auto &alias : aliases) {
         error.clear();
-        if (std::filesystem::exists(alias, error) && !error && std::filesystem::equivalent(alias, shim, error) &&
-            !error) {
-            return {};
+        if (!std::filesystem::exists(alias, error) || error ||
+            !std::filesystem::equivalent(alias, shim, error) || error) {
+            return "XSched CUDA interception aliases libcuda.so and "
+                   "libcuda.so.1 must both resolve to libshimcuda.so";
         }
     }
-    return "XSched CUDA interception alias libcuda.so or libcuda.so.1 is missing";
+    return {};
 }
 
 std::string ValidateOptions(const XschedCudaBackendOptions &options) {
     if (options.library_directory.empty() || !options.library_directory.is_absolute()) {
         return "XSched library directory must be an absolute path";
     }
-    switch (options.scheduler_mode) {
-    case XschedSchedulerMode::kProcessLocal:
-    case XschedSchedulerMode::kNodeServer:
-        break;
-    default:
-        return "XSched scheduler mode is invalid";
-    }
-    if (options.default_priority < -255 || options.default_priority > 255) {
-        return "default XSched priority must be between -255 and 255";
+    if (options.default_priority < -256 || options.default_priority > 255) {
+        return "default XSched priority must be between -256 and 255";
     }
     if (options.preemption_level < 1 || options.preemption_level > 3) {
         return "XSched preemption level must be between 1 and 3";
     }
-    if (options.command_threshold == 0 || options.command_batch_size == 0 ||
+    if (options.command_threshold <= 0 || options.command_batch_size <= 0 ||
         options.command_batch_size > options.command_threshold) {
         return "XSched command batch size must be positive and no larger than the threshold";
     }
@@ -81,40 +96,58 @@ XschedCudaBackend::XschedCudaBackend(XschedCudaBackendOptions options) : options
 
 std::string_view XschedCudaBackend::Name() const { return "xsched-cuda"; }
 
+std::string XschedCudaBackend::ConfigurationError() const {
+    std::string option_error = ValidateOptions(options_);
+    if (!option_error.empty()) {
+        return option_error;
+    }
+    std::string installation_error =
+        ValidateCudaInstallation(options_.library_directory);
+    if (!installation_error.empty()) {
+        return installation_error;
+    }
+    if (options_.node_server_probe == nullptr) {
+        return "XSched CUDA backend requires an xserver readiness probe";
+    }
+    return {};
+}
+
+std::string XschedCudaBackend::ProbeReadiness() {
+    std::string configuration_error = ConfigurationError();
+    if (!configuration_error.empty()) {
+        return configuration_error;
+    }
+    const std::string readiness_error =
+        options_.node_server_probe->ReadinessError();
+    if (!readiness_error.empty()) {
+        return "XSched xserver is unavailable: " + readiness_error;
+    }
+    return {};
+}
+
 SchedulingPreparationResult XschedCudaBackend::Prepare(const ValidatedSchedulingRequest &request) const {
     std::uint32_t utilization = 0;
-    const std::string request_error = ValidateRequest(request, &utilization);
+    std::string visible_devices;
+    const std::string request_error =
+        ValidateRequest(request, &utilization, &visible_devices);
     if (!request_error.empty()) {
         return SchedulingPreparationResult::Failure(request_error);
     }
-    const std::string option_error = ValidateOptions(options_);
-    if (!option_error.empty()) {
-        return SchedulingPreparationResult::Failure(option_error);
-    }
-    const std::string installation_error = ValidateCudaInstallation(options_.library_directory);
-    if (!installation_error.empty()) {
-        return SchedulingPreparationResult::Failure(installation_error);
-    }
-    if (options_.scheduler_mode == XschedSchedulerMode::kNodeServer) {
-        if (options_.node_server_probe == nullptr) {
-            return SchedulingPreparationResult::Failure(
-                "node-server mode requires an XSched xserver readiness probe");
-        }
-        const std::string readiness_error = options_.node_server_probe->ReadinessError();
-        if (!readiness_error.empty()) {
-            return SchedulingPreparationResult::Failure("XSched xserver is unavailable: " + readiness_error);
-        }
+    const std::string readiness_error = ReadinessError();
+    if (!readiness_error.empty()) {
+        return SchedulingPreparationResult::Unavailable(readiness_error);
     }
 
     SchedulingLaunchConfig launch;
-    launch.environment.emplace("XSCHED_SCHEDULER",
-                               options_.scheduler_mode == XschedSchedulerMode::kNodeServer ? "GLB" : "LCL");
+    launch.environment.emplace("XSCHED_SCHEDULER", "GLB");
     launch.environment.emplace("XSCHED_AUTO_XQUEUE", "ON");
     launch.environment.emplace("XSCHED_AUTO_XQUEUE_LEVEL", std::to_string(options_.preemption_level));
     launch.environment.emplace("XSCHED_AUTO_XQUEUE_THRESHOLD", std::to_string(options_.command_threshold));
     launch.environment.emplace("XSCHED_AUTO_XQUEUE_BATCH_SIZE", std::to_string(options_.command_batch_size));
     launch.environment.emplace("XSCHED_AUTO_XQUEUE_PRIORITY", std::to_string(options_.default_priority));
     launch.environment.emplace("XSCHED_AUTO_XQUEUE_UTILIZATION", std::to_string(utilization));
+    launch.environment.emplace("CUDA_VISIBLE_DEVICES",
+                               std::move(visible_devices));
     launch.prepend_library_paths.push_back(options_.library_directory.lexically_normal());
     return SchedulingPreparationResult::Success(std::move(launch));
 }

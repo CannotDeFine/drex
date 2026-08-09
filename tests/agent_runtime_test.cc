@@ -1,6 +1,8 @@
 #include "agent/agent_runtime.h"
 #include "agent/agent_service.h"
 #include "agent/controller_client.h"
+#include "agent/scheduling/scheduling_backend.h"
+#include "agent/scheduling/scheduling_backend_health.h"
 #include "controller/controller_service.h"
 
 #include "drex/control/v1/controller.pb.h"
@@ -37,6 +39,10 @@ using drex::agent::ControllerClient;
 using drex::agent::NodeCommandAcknowledgement;
 using drex::agent::NodeCommandPollRequest;
 using drex::agent::NodeCommandPollResult;
+using drex::agent::SchedulingBackend;
+using drex::agent::SchedulingBackendHealthMonitor;
+using drex::agent::SchedulingBackendHealthMonitorOptions;
+using drex::agent::SchedulingPreparationResult;
 using drex::agent::TaskStateReport;
 using drex::controller::ControllerServiceClock;
 using drex::controller::ControllerServiceImpl;
@@ -94,12 +100,15 @@ class ScriptedControllerClient final : public ControllerClient {
                                       const drex::agent::AgentAdmissionStatus &admission) override {
         registration_generations.push_back(heartbeat_generation);
         registration_admission.push_back(admission.accepts_tasks);
+        registration_health_errors.push_back(admission.health_error);
         (void)node;
         return Next(&registration_results);
     }
 
     ControllerCallResult Heartbeat(const AgentHeartbeat &heartbeat) override {
         heartbeat_generations.push_back(heartbeat.generation);
+        heartbeat_admission.push_back(heartbeat.admission.accepts_tasks);
+        heartbeat_health_errors.push_back(heartbeat.admission.health_error);
         return Next(&heartbeat_results);
     }
 
@@ -125,7 +134,10 @@ class ScriptedControllerClient final : public ControllerClient {
     std::deque<ControllerCallResult> heartbeat_results;
     std::vector<std::uint64_t> registration_generations;
     std::vector<bool> registration_admission;
+    std::vector<std::string> registration_health_errors;
     std::vector<std::uint64_t> heartbeat_generations;
+    std::vector<bool> heartbeat_admission;
+    std::vector<std::string> heartbeat_health_errors;
 
   private:
     static ControllerCallResult Next(std::deque<ControllerCallResult> *results) {
@@ -137,6 +149,47 @@ class ScriptedControllerClient final : public ControllerClient {
         return result;
     }
 };
+
+class MutableSchedulingBackend final : public SchedulingBackend {
+  public:
+    [[nodiscard]] std::string_view Name() const override {
+        return "mutable-scheduling";
+    }
+
+    SchedulingPreparationResult Prepare(
+        const drex::agent::ValidatedSchedulingRequest &) const override {
+        return SchedulingPreparationResult::Failure("not used by this test");
+    }
+
+    void SetError(std::string error) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        error_ = std::move(error);
+    }
+
+  protected:
+    [[nodiscard]] std::string ProbeReadiness() override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return error_;
+    }
+
+  private:
+    mutable std::mutex mutex_;
+    std::string error_;
+};
+
+bool WaitForSchedulingHealth(SchedulingBackendHealthMonitor *monitor,
+                             bool ready, std::uint64_t after_generation) {
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto snapshot = monitor->Snapshot();
+        if (snapshot.generation > after_generation &&
+            snapshot.ready == ready) {
+            return true;
+        }
+        std::this_thread::sleep_for(5ms);
+    }
+    return false;
+}
 
 bool TestSessionRetriesAndControllerRestart() {
     ScriptedControllerClient client;
@@ -186,6 +239,84 @@ bool TestSessionReconcilesAdmissionChanges() {
     ok &= Expect(client.registration_admission == std::vector<bool>({true}) &&
                      client.heartbeat_generations == std::vector<std::uint64_t>({2}),
                  "dynamic admission must not mutate inventory registration");
+    return ok;
+}
+
+bool TestSchedulingHealthControlsAgentAdmission() {
+    MutableSchedulingBackend backend;
+    backend.SetError("scheduling backend is unavailable");
+    SchedulingBackendHealthMonitorOptions health_options;
+    health_options.check_interval = 10ms;
+    SchedulingBackendHealthMonitor monitor(backend, health_options);
+    if (!Expect(monitor.Start(),
+                "scheduling health monitor should publish initial readiness")) {
+        return false;
+    }
+
+    const auto admission = [&monitor]() {
+        const auto health = monitor.Snapshot();
+        return drex::agent::AgentAdmissionStatus{health.ready, health.error};
+    };
+    ScriptedControllerClient client;
+    AgentSession session(
+        MakeNode("scheduled-node", "127.0.0.1:8063", "gpu-scheduled"),
+        "scheduled-instance", client, admission);
+    bool ok = Expect(
+        session.Step().kind == AgentStepKind::kRegistered &&
+            client.registration_admission == std::vector<bool>({false}) &&
+            client.registration_health_errors == std::vector<std::string>({"scheduling backend is unavailable"}),
+        "Agent should register as draining when its scheduler is offline at startup");
+
+    const auto unavailable_at_start = monitor.Snapshot();
+    backend.SetError({});
+    ok &= Expect(WaitForSchedulingHealth(&monitor, true,
+                                         unavailable_at_start.generation),
+                 "background scheduling probe should publish cold-start recovery");
+    ok &= Expect(session.Step().kind == AgentStepKind::kHeartbeatSent &&
+                     client.heartbeat_admission ==
+                         std::vector<bool>({true}),
+                 "Agent heartbeat should open admission after cold-start recovery");
+
+    const auto ready = monitor.Snapshot();
+    backend.SetError("scheduling backend is unavailable");
+    ok &= Expect(WaitForSchedulingHealth(&monitor, false, ready.generation),
+                 "background scheduling probe should publish a runtime outage");
+    ok &= Expect(session.Step().kind == AgentStepKind::kHeartbeatSent &&
+                     client.heartbeat_admission ==
+                         std::vector<bool>({true, false}) &&
+                     client.heartbeat_health_errors ==
+                         std::vector<std::string>({{}, "scheduling backend is unavailable"}),
+                 "Agent heartbeat should drain the node after a runtime outage");
+
+    AgentRuntime runtime(session);
+    AgentServiceImpl service(runtime, [&monitor]() {
+        const auto health = monitor.Snapshot();
+        return drex::agent::AgentWorkloadStatus{
+            health.ready, health.error, 0, 0, 0};
+    });
+    ::drex::agent::v1::GetStatusRequest request;
+    ::drex::agent::v1::GetStatusResponse response;
+    brpc::Controller rpc;
+    const auto status_started = std::chrono::steady_clock::now();
+    service.GetStatus(&rpc, &request, &response, nullptr);
+    const auto status_elapsed =
+        std::chrono::steady_clock::now() - status_started;
+    ok &= Expect(!response.accepts_tasks() &&
+                     response.workload_health_error() ==
+                         "scheduling backend is unavailable" &&
+                     status_elapsed < 100ms,
+                 "Agent status should return cached scheduling health promptly");
+
+    const auto unavailable = monitor.Snapshot();
+    backend.SetError({});
+    ok &= Expect(WaitForSchedulingHealth(&monitor, true,
+                                         unavailable.generation),
+                 "background scheduling probe should publish recovery");
+    ok &= Expect(session.Step().kind == AgentStepKind::kHeartbeatSent &&
+                     client.heartbeat_admission ==
+                         std::vector<bool>({true, false, true}),
+                 "Agent heartbeat should reopen admission after recovery");
+    monitor.Stop();
     return ok;
 }
 
@@ -477,6 +608,7 @@ int main() {
     const bool ok =
         TestSessionRetriesAndControllerRestart() &&
         TestSessionReconcilesAdmissionChanges() &&
+        TestSchedulingHealthControlsAgentAdmission() &&
         TestRuntimePreservesMutableObserverState() &&
         TestRuntimeStatusAndReachableAgentService() &&
         TestTwoDeviceAgentsUseOneController() && TestTaskStateReportingOverBrpc();
