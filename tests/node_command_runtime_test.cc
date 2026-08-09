@@ -69,6 +69,8 @@ api::NodeCommand MakeLaunchCommand() {
     allocation->set_task_id("task-a");
     allocation->set_node_id("node-a");
     allocation->mutable_lease()->set_generation(1);
+    command.mutable_launch_task()->mutable_process()->add_argv("/bin/true");
+    command.mutable_launch_task()->mutable_process()->set_working_directory("/tmp");
     return command;
 }
 
@@ -237,6 +239,8 @@ api::SubmitTaskRequest MakeSubmitRequest() {
     request.set_lease_duration_ms(30'000);
     auto *task = request.mutable_task();
     task->set_task_id("remote-task");
+    task->mutable_process()->add_argv("/bin/true");
+    task->mutable_process()->set_working_directory("/tmp");
     task->mutable_resources()->set_cpu_core_count(1);
     task->mutable_resources()->set_memory_bytes(1'024);
     auto *compute = task->mutable_resources()->add_compute_resources();

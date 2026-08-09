@@ -24,16 +24,18 @@ bool MatchesAcknowledgement(const NodeCommand &command,
 } // namespace
 
 void NodeCommandQueue::EnqueueLaunch(const Allocation &allocation,
+                                     const ProcessSpec &process,
                                      const std::string &agent_instance_id) {
-    Enqueue(NodeCommandKind::kLaunchTask, allocation, agent_instance_id);
+    Enqueue(NodeCommandKind::kLaunchTask, allocation, process, agent_instance_id);
 }
 
 void NodeCommandQueue::EnqueueCancel(const Allocation &allocation,
                                      const std::string &agent_instance_id) {
-    Enqueue(NodeCommandKind::kCancelTask, allocation, agent_instance_id);
+    Enqueue(NodeCommandKind::kCancelTask, allocation, {}, agent_instance_id);
 }
 
 void NodeCommandQueue::Enqueue(NodeCommandKind kind, const Allocation &allocation,
+                               const ProcessSpec &process,
                                const std::string &agent_instance_id) {
     const std::string command_id = CommandId(kind, allocation);
     std::lock_guard<bthread::Mutex> lock(mutex_);
@@ -70,6 +72,7 @@ void NodeCommandQueue::Enqueue(NodeCommandKind kind, const Allocation &allocatio
     command.agent_instance_id = agent_instance_id;
     command.kind = kind;
     command.allocation = allocation;
+    command.process = process;
     if (next_sequence != std::numeric_limits<std::uint64_t>::max()) {
         ++next_sequence;
     }

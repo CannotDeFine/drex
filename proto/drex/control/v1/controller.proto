@@ -162,9 +162,16 @@ message ResourceRequirements {
     NetworkRequirement network = 4;
 }
 
+message ProcessSpec {
+    repeated string argv = 1;
+    map<string, string> environment = 2;
+    string working_directory = 3;
+}
+
 message TaskSpec {
     string task_id = 1;
     ResourceRequirements resources = 2;
+    ProcessSpec process = 3;
 }
 
 message ComputeAllocation {
@@ -278,6 +285,7 @@ message ReportTaskStateResponse {
 
 message LaunchTaskCommand {
     Allocation allocation = 1;
+    ProcessSpec process = 2;
 }
 
 message CancelTaskCommand {

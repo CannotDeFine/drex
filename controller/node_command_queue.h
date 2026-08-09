@@ -34,6 +34,7 @@ struct NodeCommand {
     std::string agent_instance_id;
     NodeCommandKind kind{NodeCommandKind::kLaunchTask};
     Allocation allocation;
+    ProcessSpec process;
 };
 
 struct NodeCommandTarget {
@@ -63,7 +64,8 @@ struct AcknowledgementClaim {
 
 class NodeCommandQueue {
   public:
-    void EnqueueLaunch(const Allocation &allocation, const std::string &agent_instance_id);
+    void EnqueueLaunch(const Allocation &allocation, const ProcessSpec &process,
+                       const std::string &agent_instance_id);
     void EnqueueCancel(const Allocation &allocation, const std::string &agent_instance_id);
 
     [[nodiscard]] std::vector<NodeCommand> Poll(const NodeCommandTarget &target,
@@ -89,7 +91,7 @@ class NodeCommandQueue {
     };
 
     void Enqueue(NodeCommandKind kind, const Allocation &allocation,
-                 const std::string &agent_instance_id);
+                 const ProcessSpec &process, const std::string &agent_instance_id);
     [[nodiscard]] std::vector<NodeCommand> SelectCommands(
         const NodeCommandTarget &target, std::size_t max_commands) const;
 

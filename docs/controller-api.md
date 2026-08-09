@@ -39,6 +39,25 @@ no node currently satisfies a task, the task remains pending and the call
 returns `ERROR_CODE_RESOURCE_EXHAUSTED`; an identical retry may allocate it
 after capacity becomes available.
 
+## Process specification
+
+Every submitted task includes a `ProcessSpec`. `argv` is passed as an argument
+vector and is never parsed by a shell; its first element must be an absolute
+executable path. `working_directory` must also be absolute. `environment` is an
+explicit key/value overlay, and keys must be non-empty and contain neither `=`
+nor NUL. Arguments, paths, keys, values, entry counts, and the combined process
+description are bounded before a task enters Controller state.
+
+The exact process description is part of task idempotency. Reusing a `task_id`
+with different arguments, environment, working directory, or resource
+requirements returns `ERROR_CODE_ALREADY_EXISTS`. A launch command carries a
+snapshot of both the allocation and process description; lease renewal can
+update the delivered deadline but cannot change the program.
+
+These checks establish structure, not authorization or filesystem confinement.
+The production executor must additionally restrict working directories and
+executable paths to Agent policy.
+
 ## Node command pull
 
 Device Agents obtain execution intent through `PollNodeCommands`; Clients do
@@ -196,6 +215,11 @@ renumbered, removed, or reused.
 `NodeCommandResult` are additions to v1. They reuse no field number and are
 wire-compatible with existing clients; older Agents simply do not call the new
 RPCs.
+
+`ProcessSpec`, `TaskSpec.process`, and `LaunchTaskCommand.process` are additive
+wire fields. A process is mandatory for new submissions, so an older v1 Client
+that omits `TaskSpec.process` receives `ERROR_CODE_INVALID_ARGUMENT` and must be
+upgraded. Existing field numbers were not changed or reused.
 
 Application failures use stable values from `drex.control.v1.ErrorCode` in
 `brpc::Controller::ErrorCode()`. Clients must treat other values as bRPC or

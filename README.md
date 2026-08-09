@@ -15,6 +15,7 @@ Controller、Agent 和 Client 三层架构，并独立实现资源发现、准�
   至少一次投递和幂等确认；
 - Agent 命令运行时通过独立线程拉取指令，在 Ack 失败时避免重复 launch，
   并通过可替换 Executor 边界隔离任务执行实现；
+- 任务使用不经过 shell 的参数数组、环境变量和绝对工作目录描述本地进程；
 - 资源模型覆盖 CPU、GPU、NPU、FPGA、DPU、ASIC 和自定义算力；
 - 网络通道作为可核算资源参与放置；
 - Agent Provider 层可以发现 Linux CPU 和 NVIDIA GPU；

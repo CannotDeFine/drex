@@ -95,10 +95,16 @@ The control plane uses DReX-owned, versioned types:
   model, profile, tier, capabilities, and capacity;
 - `NetworkChannel`: stable node-local identity, transport kind, fabric,
   bandwidth, latency, and capabilities;
-- `Task`: requested work and lifecycle state;
+- `Task`: shell-free process description, requested resources, and lifecycle
+  state;
 - `Allocation`: assigned node, compute resource IDs, CPU cores, memory,
   network channel, bandwidth, and utilization;
 - `Lease`: allocation ownership, generation, and expiry.
+
+The process description contains an argument vector whose first element is an
+absolute executable path, an environment overlay, and an absolute working
+directory. It is copied into the node's launch command together with the
+allocation. Neither the Controller nor Agent constructs a shell command.
 
 An agent must receive the complete allocation, including assigned compute
 resource and network-channel IDs. Selecting only a node is insufficient because

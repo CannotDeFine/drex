@@ -215,6 +215,52 @@ Status ResourceController::ValidateTask(const TaskSpec &task) {
     if (task.task_id.empty()) {
         return Status::Error(StatusCode::kInvalidArgument, "task_id must not be empty");
     }
+    constexpr std::size_t kMaximumArguments = 256;
+    constexpr std::size_t kMaximumEnvironmentEntries = 256;
+    constexpr std::size_t kMaximumArgumentBytes = 4'096;
+    constexpr std::size_t kMaximumEnvironmentKeyBytes = 255;
+    constexpr std::size_t kMaximumEnvironmentValueBytes = 8'192;
+    constexpr std::size_t kMaximumProcessBytes = 65'536;
+    if (task.process.argv.empty() || task.process.argv.size() > kMaximumArguments ||
+        task.process.environment.size() > kMaximumEnvironmentEntries) {
+        return Status::Error(StatusCode::kInvalidArgument,
+                             "process argv and environment exceed their allowed counts");
+    }
+    std::size_t process_bytes = task.process.working_directory.size();
+    for (const auto &argument : task.process.argv) {
+        if (argument.size() > kMaximumArgumentBytes ||
+            argument.find('\0') != std::string::npos) {
+            return Status::Error(StatusCode::kInvalidArgument,
+                                 "process arguments must be bounded and contain no NUL bytes");
+        }
+        process_bytes += argument.size();
+    }
+    if (task.process.argv.front().empty() || task.process.argv.front().front() != '/') {
+        return Status::Error(StatusCode::kInvalidArgument,
+                             "process executable must be an absolute path");
+    }
+    if (task.process.working_directory.empty() ||
+        task.process.working_directory.front() != '/' ||
+        task.process.working_directory.size() > kMaximumArgumentBytes ||
+        task.process.working_directory.find('\0') != std::string::npos) {
+        return Status::Error(StatusCode::kInvalidArgument,
+                             "process working directory must be a bounded absolute path");
+    }
+    for (const auto &[key, value] : task.process.environment) {
+        if (key.empty() || key.size() > kMaximumEnvironmentKeyBytes ||
+            key.find('=') != std::string::npos ||
+            key.find('\0') != std::string::npos ||
+            value.size() > kMaximumEnvironmentValueBytes ||
+            value.find('\0') != std::string::npos) {
+            return Status::Error(StatusCode::kInvalidArgument,
+                                 "process environment contains an invalid key or value");
+        }
+        process_bytes += key.size() + value.size();
+    }
+    if (process_bytes > kMaximumProcessBytes) {
+        return Status::Error(StatusCode::kInvalidArgument,
+                             "process specification exceeds 65536 bytes");
+    }
     if (task.cpu_core_count == 0 && task.memory_bytes == 0 && task.compute_resources.empty() && !task.network.has_value()) {
         return Status::Error(StatusCode::kInvalidArgument, "task must request at least one resource");
     }

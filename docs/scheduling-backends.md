@@ -93,10 +93,10 @@ fails closed when no readiness probe exists or the probe reports an unavailable
 
 ## Current limit
 
-This change establishes and tests the adapter boundary; the Agent does not yet
-receive executable task specifications or launch workload processes. The next
-runtime slice will authenticate the Controller request, revalidate its
-allocation at launch time, and apply this preparation through the Agent
-executor. A production `xserver` readiness probe will be added with that wiring.
-Additional XSched platform adapters should implement the same DReX interface
-without changing the Controller.
+The command channel now carries a shell-free executable task specification, but
+the production Agent does not yet launch workload processes. The next runtime
+slice will authenticate the Controller request, confine executable and working
+directory paths, revalidate its allocation at launch time, and apply this
+preparation through the Agent executor. A production `xserver` readiness probe
+will be added with that wiring. Additional XSched platform adapters should
+implement the same DReX interface without changing the Controller.

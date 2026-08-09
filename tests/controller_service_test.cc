@@ -76,6 +76,10 @@ api::SubmitTaskRequest MakeSubmitTaskRequest(const std::string &task_id) {
     request.set_lease_duration_ms(30'000);
     auto *task = request.mutable_task();
     task->set_task_id(task_id);
+    task->mutable_process()->add_argv("/bin/true");
+    task->mutable_process()->add_argv("--drex-test");
+    (*task->mutable_process()->mutable_environment())["DREX_TEST"] = "enabled";
+    task->mutable_process()->set_working_directory("/tmp");
     task->mutable_resources()->set_cpu_core_count(2);
     task->mutable_resources()->set_memory_bytes(1'024);
     auto *gpu = task->mutable_resources()->add_compute_resources();
@@ -240,6 +244,15 @@ bool TestErrorsAndPendingSubmissionRetry() {
     service.SubmitTask(&retry_rpc, &submit_request, &retry_response, nullptr);
     ok &= Expect(!retry_rpc.Failed() && retry_response.task().state() == api::TASK_STATE_ALLOCATED,
                  "retrying the same pending task should allocate after capacity appears");
+
+    api::SubmitTaskRequest changed_process = submit_request;
+    changed_process.mutable_task()->mutable_process()->set_argv(0, "/bin/false");
+    api::SubmitTaskResponse changed_process_response;
+    brpc::Controller changed_process_rpc;
+    service.SubmitTask(&changed_process_rpc, &changed_process,
+                       &changed_process_response, nullptr);
+    ok &= ExpectRpcError(changed_process_rpc, api::ERROR_CODE_ALREADY_EXISTS,
+                         "a task ID must not be reused with a different process");
     return ok;
 }
 
@@ -311,7 +324,18 @@ bool TestNodeCommandPullLifecycle() {
     poll({}, 0, &node_a_commands, &node_a_poll_rpc);
     ok &= Expect(!node_a_poll_rpc.Failed() && node_a_commands.commands_size() == 1 &&
                      node_a_commands.commands(0).launch_task().allocation().task_id() ==
-                         "pull-task-a",
+                         "pull-task-a" &&
+                     node_a_commands.commands(0).launch_task().process().argv(0) ==
+                         "/bin/true" &&
+                     node_a_commands.commands(0)
+                             .launch_task()
+                             .process()
+                             .environment()
+                             .at("DREX_TEST") == "enabled" &&
+                     node_a_commands.commands(0)
+                             .launch_task()
+                             .process()
+                             .working_directory() == "/tmp",
                  "node-a should receive only its launch command");
 
     api::PollNodeCommandsResponse node_b_commands;

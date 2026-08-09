@@ -106,8 +106,8 @@ results.
    cancellation delivery.
 6. Agent command pull runtime with idempotent dispatch and a replaceable
    executor boundary.
-7. Agent process execution, isolation, local lease enforcement, and XSched
-   application.
+7. Shell-free workload specification followed by Agent process execution,
+   isolation, local lease enforcement, and XSched application.
 8. Network topology graph and multi-node scheduling.
 9. Additional real providers and hardware-specific enforcement as devices
    become available.

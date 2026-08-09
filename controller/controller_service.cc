@@ -338,6 +338,11 @@ Status NodeFromProto(const api::NodeDescriptor &input, NodeDescriptor *output) {
 
 Status TaskFromProto(const api::TaskSpec &input, TaskSpec *output) {
     output->task_id = input.task_id();
+    output->process.argv.assign(input.process().argv().begin(),
+                                input.process().argv().end());
+    output->process.environment.insert(input.process().environment().begin(),
+                                       input.process().environment().end());
+    output->process.working_directory = input.process().working_directory();
     output->cpu_core_count = input.resources().cpu_core_count();
     output->memory_bytes = input.resources().memory_bytes();
     for (const auto &input_resource : input.resources().compute_resources()) {
@@ -406,7 +411,10 @@ bool NetworkRequirementEqual(const NetworkRequirement &left, const NetworkRequir
 }
 
 bool TaskSpecEqual(const TaskSpec &left, const TaskSpec &right) {
-    if (left.task_id != right.task_id || left.cpu_core_count != right.cpu_core_count || left.memory_bytes != right.memory_bytes ||
+    if (left.task_id != right.task_id || left.process.argv != right.process.argv ||
+        left.process.environment != right.process.environment ||
+        left.process.working_directory != right.process.working_directory ||
+        left.cpu_core_count != right.cpu_core_count || left.memory_bytes != right.memory_bytes ||
         left.compute_resources.size() != right.compute_resources.size() || left.network.has_value() != right.network.has_value()) {
         return false;
     }
@@ -480,6 +488,13 @@ bool NodeToProto(const NodeSnapshot &input, TimePoint monotonic_now, std::int64_
 
 void TaskSpecToProto(const TaskSpec &input, api::TaskSpec *output) {
     output->set_task_id(input.task_id);
+    auto *process = output->mutable_process();
+    for (const auto &argument : input.process.argv) {
+        process->add_argv(argument);
+    }
+    process->mutable_environment()->insert(input.process.environment.begin(),
+                                           input.process.environment.end());
+    process->set_working_directory(input.process.working_directory);
     auto *resources = output->mutable_resources();
     resources->set_cpu_core_count(input.cpu_core_count);
     resources->set_memory_bytes(input.memory_bytes);
@@ -555,6 +570,13 @@ void NodeCommandToProto(const NodeCommand &input, TimePoint monotonic_now,
     if (input.kind == NodeCommandKind::kLaunchTask) {
         AllocationToProto(input.allocation, monotonic_now, unix_now_ms,
                           output->mutable_launch_task()->mutable_allocation());
+        auto *process = output->mutable_launch_task()->mutable_process();
+        for (const auto &argument : input.process.argv) {
+            process->add_argv(argument);
+        }
+        process->mutable_environment()->insert(input.process.environment.begin(),
+                                               input.process.environment.end());
+        process->set_working_directory(input.process.working_directory);
         return;
     }
     auto *cancel = output->mutable_cancel_task();
@@ -708,7 +730,8 @@ void ControllerServiceImpl::SubmitTask(google::protobuf::RpcController *rpc_cont
             FailInternal(rpc_controller, "allocated task belongs to a missing node");
             return;
         }
-        command_queue_.EnqueueLaunch(*snapshot->allocation, node->agent_instance_id);
+        command_queue_.EnqueueLaunch(*snapshot->allocation, snapshot->spec.process,
+                                     node->agent_instance_id);
     }
     TaskToProto(*snapshot, now.monotonic, now.unix_ms, response->mutable_task());
 }

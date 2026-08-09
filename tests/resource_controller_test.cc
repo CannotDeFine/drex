@@ -22,6 +22,7 @@ using drex::controller::NetworkKind;
 using drex::controller::NetworkRequirement;
 using drex::controller::NodeDescriptor;
 using drex::controller::NodeHealth;
+using drex::controller::ProcessSpec;
 using drex::controller::ResourceController;
 using drex::controller::Status;
 using drex::controller::StatusCode;
@@ -88,6 +89,7 @@ NodeDescriptor MakeGpuNode() {
 TaskSpec MakeGpuTask(std::string task_id, std::uint32_t utilization_percent) {
     TaskSpec task;
     task.task_id = std::move(task_id);
+    task.process = ProcessSpec{{"/bin/true"}, {}, "/tmp"};
     task.cpu_core_count = 2;
     task.memory_bytes = 1'024;
     task.compute_resources.push_back(MakeComputeRequirement(ComputeKind::kGpu, utilization_percent));
@@ -349,6 +351,7 @@ bool TestSixComputeKindsProfilesAndNetworkPooling() {
 
     TaskSpec heterogeneous_task;
     heterogeneous_task.task_id = "six-kind-task";
+    heterogeneous_task.process = ProcessSpec{{"/bin/true"}, {}, "/tmp"};
     heterogeneous_task.cpu_core_count = 2;
     heterogeneous_task.memory_bytes = 1'024;
     const std::vector<ComputeKind> all_kinds = {ComputeKind::kCpu, ComputeKind::kGpu, ComputeKind::kNpu,
@@ -397,6 +400,7 @@ bool TestSixComputeKindsProfilesAndNetworkPooling() {
         for (const auto &[tier, tier_name] : profile_tiers) {
             TaskSpec profile_task;
             profile_task.task_id = name + "-" + tier_name + "-profile-task";
+            profile_task.process = ProcessSpec{{"/bin/true"}, {}, "/tmp"};
             ComputeRequirement requirement = MakeComputeRequirement(kind, 1);
             requirement.profile = name + "-" + tier_name;
             requirement.memory_bytes = 128;
@@ -418,6 +422,7 @@ bool TestSixComputeKindsProfilesAndNetworkPooling() {
 
     TaskSpec competing_network_task;
     competing_network_task.task_id = "competing-network-task";
+    competing_network_task.process = ProcessSpec{{"/bin/true"}, {}, "/tmp"};
     network.bandwidth_mbps = 50'000;
     competing_network_task.network = network;
     ok &= ExpectStatus(controller.SubmitTask(competing_network_task), StatusCode::kOk,
@@ -445,14 +450,22 @@ bool TestValidationAndTaskTransitions() {
     ok &= ExpectStatus(controller.RegisterNode(MakeGpuNode(), kAgentInstance, 1, now), StatusCode::kOk,
                        "valid node should register");
 
+    TaskSpec invalid_process = MakeGpuTask("invalid-process", 10);
+    invalid_process.process.argv.front() = "bin/true";
+    ok &= ExpectStatus(controller.SubmitTask(invalid_process),
+                       StatusCode::kInvalidArgument,
+                       "task executable path should be absolute");
+
     TaskSpec invalid_custom_kind;
     invalid_custom_kind.task_id = "invalid-task";
+    invalid_custom_kind.process = ProcessSpec{{"/bin/true"}, {}, "/tmp"};
     invalid_custom_kind.compute_resources.push_back(MakeComputeRequirement(ComputeKind::kCustom, 10));
     ok &= ExpectStatus(controller.SubmitTask(invalid_custom_kind), StatusCode::kInvalidArgument,
                        "custom compute kind should require a stable name");
 
     TaskSpec pending;
     pending.task_id = "pending-task";
+    pending.process = ProcessSpec{{"/bin/true"}, {}, "/tmp"};
     pending.cpu_core_count = 1;
     ok &= ExpectStatus(controller.SubmitTask(pending), StatusCode::kOk, "CPU task should be accepted");
     ok &= ExpectStatus(controller.CancelTask("pending-task", "client canceled"), StatusCode::kOk, "pending task should be cancelable");

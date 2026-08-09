@@ -87,8 +87,15 @@ struct NetworkRequirement {
     std::uint32_t max_latency_us{0};
 };
 
+struct ProcessSpec {
+    std::vector<std::string> argv;
+    std::map<std::string, std::string> environment;
+    std::string working_directory;
+};
+
 struct TaskSpec {
     std::string task_id;
+    ProcessSpec process;
     std::uint32_t cpu_core_count{0};
     std::uint64_t memory_bytes{0};
     std::vector<ComputeRequirement> compute_resources;
