@@ -42,6 +42,7 @@ set(BRPC_DEPS
 add_subdirectory(proto)
 add_subdirectory(controller)
 add_subdirectory(agent)
+add_subdirectory(client)
 
 include(CTest)
 if(BUILD_TESTING)

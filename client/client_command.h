@@ -1,0 +1,68 @@
+#pragma once
+
+#include "client/controller_client.h"
+#include "drex/control/v1/controller.pb.h"
+
+#include <chrono>
+#include <cstdint>
+#include <iosfwd>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace drex::client {
+
+enum class ClientCommandKind {
+    kSubmit,
+    kGet,
+    kCancel,
+    kWait,
+};
+
+struct ClientCommand {
+    ClientCommandKind kind{ClientCommandKind::kGet};
+    ::drex::control::v1::SubmitTaskRequest submit_request;
+    std::string task_id;
+    std::chrono::milliseconds poll_interval{500};
+    std::chrono::milliseconds wait_timeout{60'000};
+};
+
+struct ClientCommandInput {
+    std::vector<std::string> positional_arguments;
+    std::string task_id;
+    std::string working_directory;
+    std::map<std::string, std::string> environment;
+    std::int64_t cpu_core_count{1};
+    std::uint64_t memory_bytes{0};
+    std::int64_t lease_duration_ms{30'000};
+    std::int64_t poll_interval_ms{500};
+    std::int64_t wait_timeout_ms{60'000};
+};
+
+struct ClientCommandParseResult {
+    std::optional<ClientCommand> command;
+    std::string error;
+
+    [[nodiscard]] bool ok() const;
+};
+
+enum class ClientExitCode : int {
+    kSuccess = 0,
+    kUsage = 1,
+    kRpcFailure = 2,
+    kTaskUnsuccessful = 3,
+    kWaitTimeout = 4,
+    kOutputFailure = 5,
+};
+
+[[nodiscard]] ClientCommandParseResult ParseClientCommand(
+    const ClientCommandInput &input);
+[[nodiscard]] ClientExitCode RunClientCommand(ControllerClient &client,
+                                              const ClientCommand &command,
+                                              std::ostream &output,
+                                              std::ostream &error);
+[[nodiscard]] bool IsTerminalTaskState(
+    ::drex::control::v1::TaskState state);
+
+} // namespace drex::client

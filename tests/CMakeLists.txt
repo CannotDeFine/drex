@@ -111,6 +111,38 @@ drex_enable_static_analysis(task_execution_loop_test)
 add_test(NAME task_execution_loop_test COMMAND task_execution_loop_test)
 set_tests_properties(task_execution_loop_test PROPERTIES TIMEOUT 15)
 
+add_executable(client_command_test
+    client_command_test.cc
+)
+target_link_libraries(client_command_test
+    PRIVATE
+        project_options
+        project_warnings
+        drex::client_control
+)
+drex_enable_static_analysis(client_command_test)
+
+add_test(NAME client_command_test COMMAND client_command_test)
+set_tests_properties(client_command_test PROPERTIES TIMEOUT 15)
+
+add_executable(client_controller_client_test
+    client_controller_client_test.cc
+)
+target_link_libraries(client_controller_client_test
+    PRIVATE
+        project_options
+        project_warnings
+        drex::client_control
+        drex::controller_service
+        ${BRPC_LIB}
+        ${BRPC_DEPS}
+        ${ABSL_LIBRARIES}
+)
+drex_enable_static_analysis(client_controller_client_test)
+
+add_test(NAME client_controller_client_test COMMAND client_controller_client_test)
+set_tests_properties(client_controller_client_test PROPERTIES TIMEOUT 15)
+
 add_executable(execution_inventory_test
     execution_inventory_test.cc
 )

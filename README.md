@@ -7,6 +7,7 @@ Controller、Agent 和 Client 三层架构，并独立实现资源发现、准�
 当前仓库的生产代码只保留新架构的有效实现：
 
 - `drex-controller` 提供版本化的 `drex.control.v1.ControllerService`；
+- `drex-client` 通过 Controller 提交、查询、取消和等待远程任务；
 - `drex-agent` 在每个设备节点采集本机资源，并向同一个 Controller 注册和发送心跳；
 - `drex-agent` 在通告的节点端点提供版本化的
   `drex.agent.v1.AgentService` 状态接口；
@@ -27,15 +28,16 @@ Controller、Agent 和 Client 三层架构，并独立实现资源发现、准�
   XSched 透明调度启动配置；
 - 标准、sanitizer、静态分析和仓库策略统一由 `scripts/check.sh` 执行。
 
-独立 Client 程序、cgroup/设备隔离、Controller 持久化、高可用和网络带宽强制
-执行仍是后续功能。`drex-agent` 已能通过显式开关组成 CPU 任务闭环；该模式
-尚未达到不可信多租户生产隔离要求。
+cgroup/设备隔离、Controller 持久化、高可用和网络带宽强制执行仍是后续功能。
+`drex-agent` 已能通过显式开关组成 CPU 任务闭环；该模式尚未达到不可信多租户
+生产隔离要求。
 仓库不保留旧远程执行服务或迁移期客户端，以免形成第二套架构。
 
 ## 目录结构
 
 - `controller/`：全局状态、资源核算、放置、租约和 bRPC 控制面。
 - `agent/`：节点资源 Provider、原子库存采集、Controller 会话和节点服务。
+- `client/`：面向用户的 Controller 客户端库和命令行工具。
 - `common/`：Controller 与 Agent 共用的资源模型。
 - `proto/drex/control/v1/`、`proto/drex/agent/v1/`：版本化公共 RPC 协议。
 - `tests/`：确定性的单元测试、集成测试和硬件探测测试。
@@ -127,6 +129,37 @@ Controller 与 Agent 当前都没有认证，不应暴露到不可信网络。
 不会在这条 CPU 闭环中启动 GPU 工作负载。未启用执行时节点以
 `accepts_tasks=false` 注册，不会获得任务。
 
+## 提交和管理任务
+
+`drex-client` 只连接 Controller，不需要与设备 Agent 位于同一主机或网络节点。
+下面的路径由最终被选中的 Agent 解释，因此必须位于该 Agent 配置的工作目录和
+可执行文件根目录内：
+
+```bash
+./build/standard/client/drex-client submit \
+  --controller_address=10.0.0.10:8070 \
+  --task_id=example-001 \
+  --working_directory=/srv/drex/workspaces/example-001 \
+  --cpu_core_count=1 \
+  --memory_bytes=1048576 \
+  --lease_duration_ms=30000 \
+  -- /srv/drex/bin/example --input data.bin
+```
+
+查询、取消或等待任务终态：
+
+```bash
+./build/standard/client/drex-client get --task_id=example-001
+./build/standard/client/drex-client cancel --task_id=example-001
+./build/standard/client/drex-client wait \
+  --task_id=example-001 \
+  --wait_timeout_ms=60000
+```
+
+命令将完整 `TaskRecord` 输出为 protobuf JSON。`wait` 仅在任务成功时返回 0；
+失败、取消或过期返回 3。完整参数、退出码和安全边界见
+[Client CLI](docs/client.md)。
+
 ## 开发与检查
 
 提交前运行唯一的检查入口：
@@ -146,6 +179,7 @@ Controller 与 Agent 当前都没有认证，不应暴露到不可信网络。
 - [节点调度后端](docs/scheduling-backends.md)
 - [本地进程执行器](docs/process-executor.md)
 - [任务结果 outbox](docs/task-result-outbox.md)
+- [Client CLI](docs/client.md)
 - [开发流程](docs/workflow.md)
 - [Git 规范](docs/git-guidelines.md)
 

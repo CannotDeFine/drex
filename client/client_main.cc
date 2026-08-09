@@ -1,0 +1,129 @@
+#include "client/client_command.h"
+#include "client/controller_client.h"
+
+#include <absl/flags/flag.h>
+#include <absl/flags/parse.h>
+#include <absl/flags/usage.h>
+#include <absl/log/initialize.h>
+
+#include <cstdint>
+#include <iostream>
+#include <iterator>
+#include <map>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+ABSL_FLAG(std::string, controller_address, "127.0.0.1:8070",
+          "Controller bRPC address.");
+ABSL_FLAG(std::int32_t, rpc_timeout_ms, 3'000,
+          "Timeout for each Controller RPC.");
+ABSL_FLAG(std::int32_t, rpc_max_retry, 0,
+          "Maximum bRPC transport retries per call.");
+ABSL_FLAG(std::string, task_id, "", "Stable task identifier.");
+ABSL_FLAG(std::string, working_directory, "",
+          "Absolute task working directory on the selected Agent.");
+ABSL_FLAG(std::vector<std::string>, environment, {},
+          "Comma-separated KEY=VALUE task environment entries.");
+ABSL_FLAG(std::int64_t, cpu_core_count, 1,
+          "Number of CPU cores requested by a submitted task.");
+ABSL_FLAG(std::uint64_t, memory_bytes, 0,
+          "Node memory requested by a submitted task.");
+ABSL_FLAG(std::int64_t, lease_duration_ms, 30'000,
+          "Initial allocation lease duration for a submitted task.");
+ABSL_FLAG(std::int64_t, poll_interval_ms, 500,
+          "Task polling interval used by wait.");
+ABSL_FLAG(std::int64_t, wait_timeout_ms, 60'000,
+          "Overall wait timeout; zero waits indefinitely.");
+
+namespace {
+
+constexpr std::string_view kUsage = R"(drex-client controls tasks through the bRPC Controller.
+
+Commands:
+  drex-client submit --task_id=ID --working_directory=/path [flags] -- /absolute/program [args...]
+  drex-client get --task_id=ID [flags]
+  drex-client cancel --task_id=ID [flags]
+  drex-client wait --task_id=ID [flags]
+
+Task responses are written as protobuf JSON. Use -- before a submitted
+executable when any process argument begins with '-'.
+)";
+
+bool ParseEnvironment(const std::vector<std::string> &entries,
+                      std::map<std::string, std::string> *environment,
+                      std::string *error) {
+    for (const std::string &entry : entries) {
+        const std::size_t separator = entry.find('=');
+        if (separator == std::string::npos || separator == 0) {
+            *error = "--environment entries must use KEY=VALUE";
+            return false;
+        }
+        std::string key = entry.substr(0, separator);
+        std::string value = entry.substr(separator + 1);
+        if (!environment->emplace(std::move(key), std::move(value)).second) {
+            *error = "--environment contains a duplicate key";
+            return false;
+        }
+    }
+    return true;
+}
+
+drex::client::ClientCommandInput MakeCommandInput(
+    const std::vector<char *> &positionals, bool *ok, std::string *error) {
+    drex::client::ClientCommandInput input;
+    for (auto argument = std::next(positionals.begin());
+         argument != positionals.end(); ++argument) {
+        input.positional_arguments.emplace_back(*argument);
+    }
+    input.task_id = absl::GetFlag(FLAGS_task_id);
+    input.working_directory = absl::GetFlag(FLAGS_working_directory);
+    input.cpu_core_count = absl::GetFlag(FLAGS_cpu_core_count);
+    input.memory_bytes = absl::GetFlag(FLAGS_memory_bytes);
+    input.lease_duration_ms = absl::GetFlag(FLAGS_lease_duration_ms);
+    input.poll_interval_ms = absl::GetFlag(FLAGS_poll_interval_ms);
+    input.wait_timeout_ms = absl::GetFlag(FLAGS_wait_timeout_ms);
+    *ok = ParseEnvironment(absl::GetFlag(FLAGS_environment),
+                           &input.environment, error);
+    return input;
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    absl::SetProgramUsageMessage(std::string(kUsage));
+    const std::vector<char *> positionals = absl::ParseCommandLine(argc, argv);
+    absl::InitializeLog();
+
+    bool input_ok = false;
+    std::string input_error;
+    drex::client::ClientCommandInput input =
+        MakeCommandInput(positionals, &input_ok, &input_error);
+    if (!input_ok) {
+        std::cerr << input_error << '\n';
+        return static_cast<int>(drex::client::ClientExitCode::kUsage);
+    }
+    drex::client::ClientCommandParseResult parsed =
+        drex::client::ParseClientCommand(input);
+    if (!parsed.ok()) {
+        std::cerr << parsed.error << "\n\n"
+                  << kUsage;
+        return static_cast<int>(drex::client::ClientExitCode::kUsage);
+    }
+
+    drex::client::BrpcControllerClientOptions client_options;
+    client_options.controller_address =
+        absl::GetFlag(FLAGS_controller_address);
+    client_options.timeout_ms = absl::GetFlag(FLAGS_rpc_timeout_ms);
+    client_options.max_retry = absl::GetFlag(FLAGS_rpc_max_retry);
+    drex::client::BrpcControllerClient client(client_options);
+    if (!client.ready()) {
+        std::cerr << "failed to initialize Controller client: "
+                  << client.initialization_error() << '\n';
+        return static_cast<int>(drex::client::ClientExitCode::kRpcFailure);
+    }
+
+    return static_cast<int>(drex::client::RunClientCommand(
+        client, *parsed.command, std::cout, std::cerr));
+}

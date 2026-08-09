@@ -111,7 +111,8 @@ results.
    application.
 8. Restart-safe Agent exit-event outbox and exact lease-expiry reporting.
 9. Explicit CPU execution composition and end-to-end task lifecycle closure.
-10. Authentication, cgroup and device isolation, and XSched readiness.
-11. Network topology graph and multi-node scheduling.
-12. Additional real providers and hardware-specific enforcement as devices
+10. User Client for remote submission, lookup, cancellation, and waiting.
+11. Authentication, cgroup and device isolation, and XSched readiness.
+12. Network topology graph and multi-node scheduling.
+13. Additional real providers and hardware-specific enforcement as devices
    become available.

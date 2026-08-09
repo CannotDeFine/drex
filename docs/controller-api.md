@@ -253,6 +253,19 @@ Application failures use stable values from `drex.control.v1.ErrorCode` in
 operating-system transport failures and must not parse error text for control
 flow.
 
+## User Client behavior
+
+`drex-client` is the first-party user entry point for this API. It connects only
+to the Controller and implements `submit`, `get`, `cancel`, and `wait`. Each
+successful operation writes the complete `TaskRecord` as protobuf JSON, using
+the protocol field names. Application errors retain their numeric
+`drex.control.v1.ErrorCode` value on standard error.
+
+The `wait` command polls `GetTask` until the task succeeds, fails, is canceled,
+or expires. Waiting is observational: it neither renews the allocation lease nor
+connects to the selected Agent. A caller must choose an initial lease long
+enough for the workload until Agent-owned renewal is implemented.
+
 ## Current limitations
 
 The controller process is not production-ready yet. State is lost on restart,

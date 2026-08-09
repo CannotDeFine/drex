@@ -76,7 +76,10 @@ slice. The agent owns node-local behavior:
 
 Clients submit declarative task and resource requirements to the controller.
 They do not choose a worker, mutate controller accounting directly, or rely on
-machine-specific paths.
+an inbound connection to a worker. The production `drex-client` uses the same
+versioned bRPC Controller API for submission, lookup, cancellation, and task
+waiting. Submitted executable and working-directory paths are interpreted by
+the selected Agent and must satisfy that Agent's configured policy roots.
 
 ### Scheduling adapters
 
@@ -138,16 +141,15 @@ architecture. Hardware experiments remain isolated from runtime code:
 ```text
 controller/   domain state, placement, leases, and the bRPC service
 agent/        providers, registration runtime, and node scheduling adapters
+client/       reusable Controller client and user-facing CLI
 common/       small shared domain types and utilities
 proto/        versioned DReX public RPC contracts
 tests/        unit and integration tests
 application/  standalone hardware experiment workloads
 ```
 
-A Client source directory will be introduced with its first working
-implementation. The removed direct client-to-worker RPC path is not a
-compatibility surface and must not be restored alongside the target
-architecture.
+The removed direct client-to-worker RPC path is not a compatibility surface and
+must not be restored alongside the target architecture.
 
 ## Current implementation state
 
@@ -159,6 +161,13 @@ renewal, cancellation, agent task-state reports, and per-node command polling.
 Launch commands remain pending until acknowledged and are redelivered with a
 stable ID and sequence. Cancellation wakes the target node's long poll. A
 maintenance loop marks silent nodes stale and expires allocation leases.
+
+The first user Client is implemented in `client/`. Its reusable bRPC adapter
+preserves stable Controller error codes, while `drex-client` provides submit,
+get, cancel, and wait commands. The CLI preserves process arguments as an argv
+vector, emits complete task records as protobuf JSON, and returns distinct exit
+codes for RPC failure, unsuccessful task completion, and wait timeout. It does
+not contact Agents directly or renew a task lease while waiting.
 
 The Agent command runtime uses a separate thread from heartbeats to perform the
 long poll, dispatch commands through a replaceable executor, and acknowledge

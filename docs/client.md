@@ -1,0 +1,86 @@
+# Client CLI
+
+## Role
+
+`drex-client` is the user-facing bRPC client for the global Controller. A
+Client can run on a different host from every device Agent. It never chooses or
+contacts a device node directly: the Controller selects a healthy Agent, and
+that Agent pulls the launch or cancellation command.
+
+All commands accept `--controller_address`, `--rpc_timeout_ms`, and
+`--rpc_max_retry`. The default Controller address is `127.0.0.1:8070`. DReX
+currently has no transport authentication, so these endpoints must remain on a
+trusted network.
+
+## Submit
+
+Submit a CPU task with a stable task ID, resource request, lease, and shell-free
+process description:
+
+```bash
+drex-client submit \
+  --controller_address=10.0.0.10:8070 \
+  --task_id=job-42 \
+  --working_directory=/srv/drex/workspaces/job-42 \
+  --cpu_core_count=2 \
+  --memory_bytes=1073741824 \
+  --lease_duration_ms=120000 \
+  --environment=MODE=batch,SHARD=3 \
+  -- /srv/drex/bin/worker --input=/data/input.bin
+```
+
+Everything after the command's flag terminator (`--`) is copied to
+`ProcessSpec.argv`; no shell parses or expands it. The executable and working
+directory must be absolute and must fall under the policy roots configured on
+the selected Agent. They name paths on the Agent, not paths on the Client host.
+Environment entries use a comma-separated `KEY=VALUE` list. Values containing a
+comma are not representable by this initial CLI; callers that need them can use
+the public protobuf API directly.
+
+The current production Agent execution composition admits only CPU and node
+memory requests. The control protocol already represents other compute and
+network requirements, but the CLI will expose them when their Agent execution
+backends are enabled.
+
+Task IDs make submission retries idempotent. Reusing an ID with an identical
+specification returns the existing task; changing the specification returns
+`ERROR_CODE_ALREADY_EXISTS`.
+
+## Query, cancel, and wait
+
+```bash
+drex-client get --controller_address=10.0.0.10:8070 --task_id=job-42
+drex-client cancel --controller_address=10.0.0.10:8070 --task_id=job-42
+drex-client wait \
+  --controller_address=10.0.0.10:8070 \
+  --task_id=job-42 \
+  --poll_interval_ms=500 \
+  --wait_timeout_ms=120000
+```
+
+`cancel` returns the Controller's current state. An active task normally enters
+`TASK_STATE_CANCELING` until its Agent acknowledges the cancellation; it is not
+complete merely because the request returned successfully.
+
+`wait` repeatedly calls `GetTask` and stops at succeeded, failed, canceled, or
+expired. A zero `--wait_timeout_ms` waits indefinitely. Waiting does not renew
+the allocation lease, so the submission lease must cover the intended runtime.
+
+## Output and exit status
+
+Every successful RPC writes the complete `TaskRecord` as protobuf JSON to
+standard output. Diagnostics go to standard error. The command exit statuses
+are stable for scripting:
+
+| Status | Meaning |
+| --- | --- |
+| 0 | RPC succeeded, or `wait` observed `TASK_STATE_SUCCEEDED`. |
+| 1 | Command-line usage or validation error. |
+| 2 | Controller application error or bRPC transport failure. |
+| 3 | `wait` observed failed, canceled, or expired. |
+| 4 | `wait` reached its overall timeout. |
+| 5 | The task response could not be serialized or written. |
+
+Controller application errors include their stable numeric
+`drex.control.v1.ErrorCode`. Transport errors use bRPC or operating-system error
+codes and must not be interpreted as DReX application errors.
