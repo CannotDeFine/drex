@@ -27,9 +27,9 @@ Controller、Agent 和 Client 三层架构，并独立实现资源发现、准�
   XSched 透明调度启动配置；
 - 标准、sanitizer、静态分析和仓库策略统一由 `scripts/check.sh` 执行。
 
-Client、生产 Agent 执行器接线、cgroup/设备隔离、持久化、高可用和网络带宽
-强制执行仍是后续功能。Agent 拉取运行时、本地进程 Executor 和 XSched 适配
-边界以及任务结果 outbox 已经建立，但生产 `drex-agent` 尚未组合这些组件。
+独立 Client 程序、cgroup/设备隔离、Controller 持久化、高可用和网络带宽强制
+执行仍是后续功能。`drex-agent` 已能通过显式开关组成 CPU 任务闭环；该模式
+尚未达到不可信多租户生产隔离要求。
 仓库不保留旧远程执行服务或迁移期客户端，以免形成第二套架构。
 
 ## 目录结构
@@ -106,6 +106,26 @@ Agent 当前注册 Linux CPU/内存，并在 NVML 可用时注册 NVIDIA GPU。G
 bRPC 失败；Controller 重启丢失内存状态后，Agent 会自动重新注册。通告端点
 必须能从资源池网络访问，`GetStatus` 会返回实时注册状态、心跳代次和最近错误。
 Controller 与 Agent 当前都没有认证，不应暴露到不可信网络。
+
+如需在可信测试环境启用 CPU 任务闭环，必须显式配置三个本地策略目录：
+
+```bash
+./build/standard/agent/drex-agent \
+  --controller_address=10.0.0.10:8070 \
+  --node_id=device-node-a \
+  --listen_address=0.0.0.0:8063 \
+  --advertise_address=10.0.0.11:8063 \
+  --enable_task_execution \
+  --workspace_root=/srv/drex/workspaces \
+  --executable_root=/srv/drex/bin \
+  --state_directory=/var/lib/drex
+```
+
+任务工作目录和可执行文件必须分别位于对应根目录内。当前组合没有配置加速器
+调度后端，也没有网络通道强制执行，因此只向 Controller 广告 CPU 和内存为
+可调度资源；执行器还会防御性拒绝意外到达的 compute/network allocation，
+不会在这条 CPU 闭环中启动 GPU 工作负载。未启用执行时节点以
+`accepts_tasks=false` 注册，不会获得任务。
 
 ## 开发与检查
 

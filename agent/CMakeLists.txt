@@ -104,6 +104,7 @@ drex_enable_static_analysis(drex_agent_control)
 add_library(drex::agent_control ALIAS drex_agent_control)
 
 add_library(drex_agent_execution
+    execution_inventory.cc
     local_process_executor.cc
     task_result_outbox.cc
 )
@@ -131,6 +132,7 @@ target_link_libraries(drex_agent
         drex::project_options
         drex::project_warnings
         drex::agent_control
+        drex::agent_execution
         ${BRPC_LIB}
         ${BRPC_DEPS}
         ${ABSL_LIBRARIES}

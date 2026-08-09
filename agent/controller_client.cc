@@ -105,6 +105,7 @@ bool NodeToProto(const resource::NodeDescriptor &input, api::NodeDescriptor *out
     }
     output->set_cpu_core_count(input.cpu_core_count);
     output->set_memory_bytes(input.memory_bytes);
+    output->set_accepts_tasks(input.accepts_tasks);
     for (const auto &resource : input.compute_resources) {
         auto *proto_resource = output->add_compute_resources();
         proto_resource->set_resource_id(resource.resource_id);

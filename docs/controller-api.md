@@ -138,12 +138,14 @@ gang allocation are later layers rather than implied by the current model.
 ## Node health
 
 Registration establishes a node inventory, a non-empty `agent_instance_id`, and
-a positive heartbeat generation. The instance ID identifies one Agent process
-lifetime; the generation is monotonic within that lifetime. Registration from
-the current instance is idempotent, so a lost registration response can be
-retried safely. Its inventory may be reconciled while the node has no active
-allocation. Heartbeats with another instance ID or an older generation are
-rejected.
+a positive heartbeat generation. `NodeDescriptor.accepts_tasks` is a fail-safe
+admission capability: a healthy node is eligible for placement only when this
+field is true. The instance ID identifies one Agent process lifetime; the
+generation is monotonic within that lifetime. Registration from the current
+instance is idempotent, so a lost registration response can be retried safely.
+Its inventory and admission capability may be reconciled while the node has no
+active allocation. Heartbeats with another instance ID or an older generation
+are rejected.
 
 A timeout sweep marks silent nodes stale, and stale nodes receive no new
 allocations. A different Agent instance may take over the same stable `node_id`
@@ -240,6 +242,12 @@ upgraded. Existing field numbers were not changed or reused.
 their numbers. Clients must treat it as an active, non-terminal state and must
 not assume a cancellation request releases resources immediately.
 
+`NodeDescriptor.accepts_tasks` is added as field 7. Its protobuf default is
+false, so an older Agent remains visible after registration but cannot receive
+an allocation it will never pull. Updated Agents set it only after their task
+execution runtime and local policy are configured. No existing field is
+renumbered or reused.
+
 Application failures use stable values from `drex.control.v1.ErrorCode` in
 `brpc::Controller::ErrorCode()`. Clients must treat other values as bRPC or
 operating-system transport failures and must not parse error text for control
@@ -253,6 +261,7 @@ topology-path or fairness policy. Registration reconciles node inventory, but
 running-task reconciliation and durable recovery are not implemented. Network
 reservations are controller accounting and are not yet enforced by traffic
 control or a fabric API. Authentication, high availability, persistence,
-and Agent-side execution remain later milestones. Node commands and their
-acknowledgement history are lost on Controller restart. The XSched adapter
-boundary exists, but no task executor invokes it yet.
+and production-grade Agent isolation remain later milestones. Node commands
+and their acknowledgement history are lost on Controller restart. The XSched
+adapter boundary exists, but the opt-in CPU execution composition does not
+enable it.

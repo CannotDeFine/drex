@@ -303,6 +303,7 @@ Status NodeFromProto(const api::NodeDescriptor &input, NodeDescriptor *output) {
     }
     output->cpu_core_count = input.cpu_core_count();
     output->memory_bytes = input.memory_bytes();
+    output->accepts_tasks = input.accepts_tasks();
     for (const auto &input_resource : input.compute_resources()) {
         ComputeResourceDescriptor resource;
         resource.resource_id = input_resource.resource_id();
@@ -478,6 +479,7 @@ bool NodeToProto(const NodeSnapshot &input, TimePoint monotonic_now, std::int64_
     }
     node->set_cpu_core_count(input.descriptor.cpu_core_count);
     node->set_memory_bytes(input.descriptor.memory_bytes);
+    node->set_accepts_tasks(input.descriptor.accepts_tasks);
     for (const auto &resource : input.descriptor.compute_resources) {
         ComputeDescriptorToProto(resource, node->add_compute_resources());
     }
@@ -983,6 +985,20 @@ void ControllerServiceImpl::AckNodeCommand(
         status = controller_.ReportTaskState(command.allocation.task_id,
                                              command.allocation.lease.generation, state,
                                              Now().monotonic, message);
+        if (!status.ok() && outcome == NodeCommandOutcome::kApplied) {
+            const auto task = controller_.GetTask(command.allocation.task_id);
+            const bool terminal =
+                task.has_value() &&
+                task->last_allocation_generation ==
+                    command.allocation.lease.generation &&
+                (task->state == TaskState::kSucceeded ||
+                 task->state == TaskState::kFailed ||
+                 task->state == TaskState::kCanceled ||
+                 task->state == TaskState::kExpired);
+            if (terminal) {
+                status = Status::Ok();
+            }
+        }
         if (!status.ok()) {
             command_queue_.ReleaseAcknowledgement(command.command_id);
             FailRpc(rpc_controller, status);

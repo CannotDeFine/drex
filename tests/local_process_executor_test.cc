@@ -90,6 +90,24 @@ NodeDescriptor MakeInventory() {
     node.endpoint = "127.0.0.1:8063";
     node.cpu_core_count = 4;
     node.memory_bytes = 64ULL * 1'024ULL;
+
+    drex::resource::ComputeResourceDescriptor accelerator;
+    accelerator.resource_id = "test-accelerator-0";
+    accelerator.kind = drex::resource::ComputeKind::kCustom;
+    accelerator.custom_kind = "test-accelerator";
+    accelerator.profile = "test-medium";
+    accelerator.tier = drex::resource::ComputeTier::kMedium;
+    accelerator.capacity.compute_units = 1;
+    accelerator.capacity.utilization_percent = 100;
+    node.compute_resources.push_back(std::move(accelerator));
+
+    drex::resource::NetworkChannelDescriptor network;
+    network.channel_id = "test-network-0";
+    network.kind = drex::resource::NetworkKind::kCustom;
+    network.custom_kind = "test-network";
+    network.fabric_id = "test-fabric";
+    network.bandwidth_mbps = 1'000;
+    node.network_channels.push_back(std::move(network));
     return node;
 }
 
@@ -241,6 +259,39 @@ bool TestLocalProcessLifecycle(const std::filesystem::path &self) {
         ok &= Expect(exits.WaitFor(ProcessExitKind::kLeaseExpired, 1),
                      "executor should kill and reap work at the exact lease boundary");
     }
+
+    LocalProcessExecutorOptions restricted_options;
+    restricted_options.workspace_root = workspace;
+    restricted_options.executable_roots.push_back(self.parent_path());
+    restricted_options.unix_now_ms = [&now_ms]() { return now_ms.load(); };
+    LocalProcessExecutor restricted(MakeInventory(),
+                                    std::move(restricted_options));
+    api::LaunchTaskCommand accelerator_launch = MakeLaunch(
+        {"allocation-accelerator", "task-accelerator", 5,
+         now_ms.load() + 10'000, self, workspace, "--child-check"});
+    auto *accelerator =
+        accelerator_launch.mutable_allocation()->add_compute_resources();
+    accelerator->set_resource_id("test-accelerator-0");
+    accelerator->set_kind(api::COMPUTE_KIND_CUSTOM);
+    accelerator->set_custom_kind("test-accelerator");
+    accelerator->set_profile("test-medium");
+    accelerator->set_tier(api::COMPUTE_TIER_MEDIUM);
+    accelerator->set_compute_units(1);
+    accelerator->set_utilization_percent(100);
+    ok &= Expect(!restricted.Launch(accelerator_launch).applied,
+                 "executor without a backend must reject accelerator work");
+
+    api::LaunchTaskCommand network_launch = MakeLaunch(
+        {"allocation-network", "task-network", 6, now_ms.load() + 10'000,
+         self, workspace, "--child-check"});
+    auto *network = network_launch.mutable_allocation()->mutable_network();
+    network->set_channel_id("test-network-0");
+    network->set_kind(api::NETWORK_KIND_CUSTOM);
+    network->set_custom_kind("test-network");
+    network->set_fabric_id("test-fabric");
+    network->set_bandwidth_mbps(100);
+    ok &= Expect(!restricted.Launch(network_launch).applied,
+                 "executor must reject unenforced network allocations");
 
     std::error_code cleanup_error;
     std::filesystem::remove_all(workspace, cleanup_error);

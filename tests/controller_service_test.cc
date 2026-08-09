@@ -56,6 +56,7 @@ api::RegisterNodeRequest MakeRegisterNodeRequest(TestNodeIdentity identity = {})
     node->mutable_endpoint()->set_port(identity.port);
     node->set_cpu_core_count(8);
     node->set_memory_bytes(64ULL * 1024ULL);
+    node->set_accepts_tasks(true);
 
     auto *gpu = node->add_compute_resources();
     gpu->set_resource_id(identity.gpu_id);
@@ -231,12 +232,22 @@ bool TestErrorsAndPendingSubmissionRetry() {
     ok &= ExpectRpcError(invalid_node_rpc, api::ERROR_CODE_INVALID_ARGUMENT,
                          "invalid protobuf enum should return stable invalid-argument code");
 
+    api::RegisterNodeRequest status_only_node = MakeRegisterNodeRequest();
+    status_only_node.mutable_node()->set_accepts_tasks(false);
+    api::RegisterNodeResponse status_only_response;
+    brpc::Controller status_only_rpc;
+    service.RegisterNode(&status_only_rpc, &status_only_node,
+                         &status_only_response, nullptr);
+    ok &= Expect(!status_only_rpc.Failed() &&
+                     !status_only_response.node().node().accepts_tasks(),
+                 "status-only Agent should remain visible but unschedulable");
+
     const api::SubmitTaskRequest submit_request = MakeSubmitTaskRequest("pending-task");
     api::SubmitTaskResponse unavailable_response;
     brpc::Controller unavailable_rpc;
     service.SubmitTask(&unavailable_rpc, &submit_request, &unavailable_response, nullptr);
     ok &= ExpectRpcError(unavailable_rpc, api::ERROR_CODE_RESOURCE_EXHAUSTED,
-                         "task without an eligible node should remain pending");
+                         "status-only Agent must not receive an allocation");
 
     ok &= RegisterNode(&service);
     api::SubmitTaskResponse retry_response;
@@ -537,6 +548,79 @@ bool TestNodeCommandPullLifecycle() {
     return ok;
 }
 
+bool TestTerminalReportBeforeLaunchAcknowledgement() {
+    ResourceController controller;
+    TimePoint monotonic_now{};
+    std::int64_t unix_now_ms = 1'700'000'000'000;
+    ControllerServiceImpl service(controller,
+                                  MakeClock(&monotonic_now, &unix_now_ms));
+    bool ok = RegisterNode(&service);
+
+    const api::SubmitTaskRequest submit_request =
+        MakeSubmitTaskRequest("fast-terminal-task");
+    api::SubmitTaskResponse submit_response;
+    brpc::Controller submit_rpc;
+    service.SubmitTask(&submit_rpc, &submit_request, &submit_response, nullptr);
+    ok &= Expect(!submit_rpc.Failed() &&
+                     submit_response.task().state() == api::TASK_STATE_ALLOCATED,
+                 "fast task should allocate before command delivery");
+
+    api::PollNodeCommandsRequest poll_request;
+    poll_request.set_node_id("node-a");
+    poll_request.set_agent_instance_id("agent-instance-a");
+    poll_request.set_max_commands(1);
+    api::PollNodeCommandsResponse poll_response;
+    brpc::Controller poll_rpc;
+    service.PollNodeCommands(&poll_rpc, &poll_request, &poll_response, nullptr);
+    ok &= Expect(!poll_rpc.Failed() && poll_response.commands_size() == 1,
+                 "fast task launch should be delivered");
+    if (!ok) {
+        return false;
+    }
+
+    const api::NodeCommand &command = poll_response.commands(0);
+    api::ReportTaskStateRequest result_request;
+    result_request.set_task_id("fast-terminal-task");
+    result_request.set_lease_generation(
+        command.launch_task().allocation().lease().generation());
+    result_request.set_state(api::TASK_STATE_SUCCEEDED);
+    result_request.set_message("process exited before launch acknowledgement");
+    api::ReportTaskStateResponse result_response;
+    brpc::Controller result_rpc;
+    service.ReportTaskState(&result_rpc, &result_request, &result_response, nullptr);
+    ok &= Expect(!result_rpc.Failed() &&
+                     result_response.task().state() == api::TASK_STATE_SUCCEEDED,
+                 "terminal result should be accepted before launch acknowledgement");
+
+    api::AckNodeCommandRequest acknowledgement;
+    acknowledgement.set_node_id("node-a");
+    acknowledgement.set_agent_instance_id("agent-instance-a");
+    acknowledgement.set_command_id(command.command_id());
+    acknowledgement.set_sequence(command.sequence());
+    acknowledgement.set_result(api::NODE_COMMAND_RESULT_APPLIED);
+    acknowledgement.set_message("process started");
+    api::AckNodeCommandResponse acknowledgement_response;
+    brpc::Controller acknowledgement_rpc;
+    service.AckNodeCommand(&acknowledgement_rpc, &acknowledgement,
+                           &acknowledgement_response, nullptr);
+    ok &= Expect(!acknowledgement_rpc.Failed() &&
+                     !acknowledgement_response.duplicate(),
+                 "late launch acknowledgement should complete its command");
+
+    api::AckNodeCommandResponse duplicate_response;
+    brpc::Controller duplicate_rpc;
+    service.AckNodeCommand(&duplicate_rpc, &acknowledgement,
+                           &duplicate_response, nullptr);
+    const auto task = controller.GetTask("fast-terminal-task");
+    ok &= Expect(!duplicate_rpc.Failed() && duplicate_response.duplicate() &&
+                     task.has_value() &&
+                     task->state == drex::controller::TaskState::kSucceeded &&
+                     task->status_message ==
+                         "process exited before launch acknowledgement",
+                 "late acknowledgement retry must preserve the terminal result");
+    return ok;
+}
+
 bool TestBrpcRoundTrip() {
     ResourceController controller;
     TimePoint monotonic_now{};
@@ -610,7 +694,9 @@ bool TestBrpcRoundTrip() {
 
 int main() {
     const bool ok = TestControllerServiceLifecycle() && TestErrorsAndPendingSubmissionRetry() &&
-                    TestNodeCommandPullLifecycle() && TestBrpcRoundTrip();
+                    TestNodeCommandPullLifecycle() &&
+                    TestTerminalReportBeforeLaunchAcknowledgement() &&
+                    TestBrpcRoundTrip();
     if (ok) {
         std::cout << "controller_service_test: PASS\n";
         return 0;

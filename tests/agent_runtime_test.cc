@@ -59,6 +59,7 @@ NodeDescriptor MakeNode(std::string node_id, std::string endpoint, std::string r
     NodeDescriptor node;
     node.node_id = std::move(node_id);
     node.endpoint = std::move(endpoint);
+    node.accepts_tasks = true;
     node.cpu_core_count = 8;
     node.memory_bytes = 64ULL * 1'024ULL;
 
@@ -80,6 +81,7 @@ NodeDescriptor MakeCpuNode(std::string node_id, std::string endpoint) {
     NodeDescriptor node;
     node.node_id = std::move(node_id);
     node.endpoint = std::move(endpoint);
+    node.accepts_tasks = true;
     node.cpu_core_count = 4;
     node.memory_bytes = 64ULL * 1'024ULL;
     return node;

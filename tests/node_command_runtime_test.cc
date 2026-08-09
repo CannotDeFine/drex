@@ -222,6 +222,7 @@ NodeDescriptor MakeNode() {
     NodeDescriptor node;
     node.node_id = "remote-node";
     node.endpoint = "10.0.0.11:8063";
+    node.accepts_tasks = true;
     node.cpu_core_count = 8;
     node.memory_bytes = 64ULL * 1'024ULL;
 

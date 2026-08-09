@@ -85,6 +85,12 @@ tests use injected files or device sources. The NVIDIA hardware smoke test runs
 real NVML discovery and reports a CTest skip when its prerequisites are not
 available.
 
+Provider discovery and task admission are separate. A status-only Agent can
+publish complete discovered inventory with `accepts_tasks=false`. The current
+opt-in CPU execution mode filters accelerator and network inventory before
+registration because no production scheduling/enforcement backend is composed
+for those resources yet.
+
 ## Validation
 
 Run every available project check through the standard entrypoint:

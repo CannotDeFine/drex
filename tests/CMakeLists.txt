@@ -93,6 +93,38 @@ drex_enable_static_analysis(task_result_outbox_test)
 add_test(NAME task_result_outbox_test COMMAND task_result_outbox_test)
 set_tests_properties(task_result_outbox_test PROPERTIES TIMEOUT 15)
 
+add_executable(task_execution_loop_test
+    task_execution_loop_test.cc
+)
+target_link_libraries(task_execution_loop_test
+    PRIVATE
+        project_options
+        project_warnings
+        drex::agent_execution
+        drex::controller_service
+        ${BRPC_LIB}
+        ${BRPC_DEPS}
+        ${ABSL_LIBRARIES}
+)
+drex_enable_static_analysis(task_execution_loop_test)
+
+add_test(NAME task_execution_loop_test COMMAND task_execution_loop_test)
+set_tests_properties(task_execution_loop_test PROPERTIES TIMEOUT 15)
+
+add_executable(execution_inventory_test
+    execution_inventory_test.cc
+)
+target_link_libraries(execution_inventory_test
+    PRIVATE
+        project_options
+        project_warnings
+        drex::agent_execution
+)
+drex_enable_static_analysis(execution_inventory_test)
+
+add_test(NAME execution_inventory_test COMMAND execution_inventory_test)
+set_tests_properties(execution_inventory_test PROPERTIES TIMEOUT 15)
+
 add_executable(xsched_cuda_backend_test
     xsched_cuda_backend_test.cc
 )

@@ -106,6 +106,7 @@ bool NetworkDescriptorEqual(const NetworkChannelDescriptor &left, const NetworkC
 
 bool NodeDescriptorEqual(const NodeDescriptor &left, const NodeDescriptor &right) {
     if (left.node_id != right.node_id || left.endpoint != right.endpoint ||
+        left.accepts_tasks != right.accepts_tasks ||
         left.cpu_core_count != right.cpu_core_count || left.memory_bytes != right.memory_bytes ||
         left.compute_resources.size() != right.compute_resources.size() ||
         left.network_channels.size() != right.network_channels.size()) {
@@ -482,7 +483,8 @@ Status ResourceController::SubmitTask(const TaskSpec &task) {
 }
 
 bool ResourceController::TryCreateAllocation(const NodeRecord &node, const TaskSpec &task, Allocation *allocation) const {
-    if (node.health != NodeHealth::kHealthy || allocation == nullptr) {
+    if (node.health != NodeHealth::kHealthy || !node.descriptor.accepts_tasks ||
+        allocation == nullptr) {
         return false;
     }
     if (node.allocated_cpu_cores.size() > node.descriptor.cpu_core_count ||

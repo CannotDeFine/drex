@@ -1,9 +1,13 @@
 #include "agent/agent_runtime.h"
 #include "agent/agent_service.h"
 #include "agent/controller_client.h"
+#include "agent/execution_inventory.h"
 #include "agent/inventory_collector.h"
+#include "agent/local_process_executor.h"
+#include "agent/node_command_runtime.h"
 #include "agent/providers/linux_cpu_provider.h"
 #include "agent/providers/nvidia_gpu_provider.h"
+#include "agent/task_result_outbox.h"
 
 #include <absl/flags/flag.h>
 #include <absl/flags/parse.h>
@@ -16,6 +20,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdint>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -30,6 +35,18 @@ ABSL_FLAG(std::int64_t, retry_interval_ms, 1'000, "Delay before retrying a faile
 ABSL_FLAG(std::int32_t, rpc_timeout_ms, 3'000, "Timeout for each Controller RPC.");
 ABSL_FLAG(std::string, cpu_profile, "linux-cpu", "Resource profile assigned to the host CPU.");
 ABSL_FLAG(std::string, gpu_profile, "nvidia-gpu", "Resource profile assigned to NVIDIA GPUs.");
+ABSL_FLAG(bool, enable_task_execution, false,
+          "Enable the opt-in CPU task execution loop.");
+ABSL_FLAG(std::string, workspace_root, "",
+          "Absolute root containing task working directories.");
+ABSL_FLAG(std::string, executable_root, "",
+          "Absolute root containing task executables.");
+ABSL_FLAG(std::string, state_directory, "",
+          "Absolute directory for durable Agent task results.");
+ABSL_FLAG(std::int64_t, command_poll_timeout_ms, 1'000,
+          "Maximum duration of each Controller command long poll.");
+ABSL_FLAG(std::int64_t, process_termination_grace_ms, 1'000,
+          "Grace period before canceled processes receive SIGKILL.");
 
 namespace {
 
@@ -51,10 +68,12 @@ bool RunAgent(const sigset_t &signals) {
     cpu_options.profile = absl::GetFlag(FLAGS_cpu_profile);
     collector.AddProvider(std::make_unique<drex::agent::LinuxCpuProvider>(std::move(cpu_options)),
                           drex::agent::ProviderFailurePolicy::kRequired);
-    drex::agent::NvidiaGpuProviderOptions gpu_options;
-    gpu_options.profile = absl::GetFlag(FLAGS_gpu_profile);
-    collector.AddProvider(std::make_unique<drex::agent::NvidiaGpuProvider>(std::move(gpu_options)),
-                          drex::agent::ProviderFailurePolicy::kOptional);
+    if (!absl::GetFlag(FLAGS_enable_task_execution)) {
+        drex::agent::NvidiaGpuProviderOptions gpu_options;
+        gpu_options.profile = absl::GetFlag(FLAGS_gpu_profile);
+        collector.AddProvider(std::make_unique<drex::agent::NvidiaGpuProvider>(std::move(gpu_options)),
+                              drex::agent::ProviderFailurePolicy::kOptional);
+    }
 
     drex::agent::InventoryCollectionResult inventory = collector.Collect();
     if (!inventory.ok()) {
@@ -74,8 +93,12 @@ bool RunAgent(const sigset_t &signals) {
         return false;
     }
 
+    drex::resource::NodeDescriptor node_inventory =
+        drex::agent::ConfigureCpuExecutionInventory(
+            std::move(*inventory.node),
+            absl::GetFlag(FLAGS_enable_task_execution));
     const std::string instance_id = drex::agent::GenerateAgentInstanceId();
-    drex::agent::AgentSession session(std::move(*inventory.node), instance_id, client);
+    drex::agent::AgentSession session(node_inventory, instance_id, client);
     drex::agent::AgentRuntimeOptions runtime_options;
     runtime_options.heartbeat_interval = std::chrono::milliseconds(absl::GetFlag(FLAGS_heartbeat_interval_ms));
     runtime_options.retry_interval = std::chrono::milliseconds(absl::GetFlag(FLAGS_retry_interval_ms));
@@ -99,35 +122,142 @@ bool RunAgent(const sigset_t &signals) {
     drex::agent::AgentRuntime runtime(session, runtime_options, std::move(observer));
     drex::agent::AgentServiceImpl service(runtime);
 
+    std::unique_ptr<drex::agent::DurableTaskResultOutbox> result_outbox;
+    std::unique_ptr<drex::agent::LocalProcessExecutor> process_executor;
+    std::unique_ptr<drex::agent::NodeCommandProcessor> command_processor;
+    std::unique_ptr<drex::agent::NodeCommandRuntime> command_runtime;
+    if (absl::GetFlag(FLAGS_enable_task_execution)) {
+        drex::agent::TaskResultOutboxOptions outbox_options;
+        outbox_options.state_directory =
+            std::filesystem::path(absl::GetFlag(FLAGS_state_directory)) /
+            "task-results";
+        outbox_options.retry_interval =
+            std::chrono::milliseconds(absl::GetFlag(FLAGS_retry_interval_ms));
+        result_outbox = std::make_unique<drex::agent::DurableTaskResultOutbox>(
+            client, std::move(outbox_options));
+        if (!result_outbox->Start()) {
+            const auto snapshot = result_outbox->Snapshot();
+            std::cerr << "failed to start task result outbox: "
+                      << snapshot.last_error << '\n';
+            return false;
+        }
+
+        drex::agent::LocalProcessExecutorOptions executor_options;
+        executor_options.workspace_root =
+            absl::GetFlag(FLAGS_workspace_root);
+        executor_options.executable_roots.emplace_back(
+            absl::GetFlag(FLAGS_executable_root));
+        executor_options.termination_grace = std::chrono::milliseconds(
+            absl::GetFlag(FLAGS_process_termination_grace_ms));
+        executor_options.exit_observer =
+            [outbox = result_outbox.get(), last_error = std::string{}](
+                const drex::agent::ProcessExitEvent &event) mutable {
+                std::string error;
+                if (outbox->Enqueue(event, &error)) {
+                    last_error.clear();
+                    return true;
+                }
+                if (error != last_error) {
+                    std::cerr << "failed to persist task result: " << error << '\n';
+                    last_error = std::move(error);
+                }
+                return false;
+            };
+        process_executor = std::make_unique<drex::agent::LocalProcessExecutor>(
+            node_inventory, std::move(executor_options));
+
+        drex::agent::NodeCommandProcessorOptions processor_options;
+        processor_options.node_id = node_id;
+        processor_options.agent_instance_id = instance_id;
+        processor_options.poll_wait_timeout_ms = static_cast<std::uint32_t>(
+            absl::GetFlag(FLAGS_command_poll_timeout_ms));
+        command_processor = std::make_unique<drex::agent::NodeCommandProcessor>(
+            std::move(processor_options), client, *process_executor);
+
+        drex::agent::NodeCommandRuntimeOptions command_options;
+        command_options.retry_interval =
+            std::chrono::milliseconds(absl::GetFlag(FLAGS_retry_interval_ms));
+        command_runtime = std::make_unique<drex::agent::NodeCommandRuntime>(
+            *command_processor, command_options,
+            [node_id, last_error = std::string{}](
+                const drex::agent::NodeCommandStepResult &result) mutable {
+                if (result.call.ok()) {
+                    last_error.clear();
+                    return;
+                }
+                if (result.call.message != last_error) {
+                    std::cerr << "task command retry for node " << node_id << ": "
+                              << result.call.message << '\n';
+                    last_error = result.call.message;
+                }
+            });
+    }
+
     brpc::Server server;
     if (server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE) != 0) {
         std::cerr << "failed to register drex.agent.v1.AgentService\n";
+        process_executor.reset();
+        if (result_outbox) {
+            result_outbox->Stop();
+        }
         return false;
     }
     brpc::ServerOptions server_options;
     if (server.Start(listen_address.c_str(), &server_options) != 0) {
         std::cerr << "failed to start Agent service on " << listen_address << '\n';
+        process_executor.reset();
+        if (result_outbox) {
+            result_outbox->Stop();
+        }
         return false;
     }
 
     std::cout << "drex-agent node " << node_id << " listening on " << listen_address
               << " and advertising " << advertise_address << "; registering with "
               << absl::GetFlag(FLAGS_controller_address) << " using bRPC"
-              << " (instance " << instance_id << ")\n";
+              << " (instance " << instance_id << ", task execution "
+              << (command_runtime ? "enabled" : "disabled") << ")\n";
     if (!runtime.Start()) {
         std::cerr << "failed to start Agent runtime; heartbeat and retry intervals must be positive\n";
         server.Stop(0);
         server.Join();
+        process_executor.reset();
+        if (result_outbox) {
+            result_outbox->Stop();
+        }
+        return false;
+    }
+    if (command_runtime && !command_runtime->Start()) {
+        std::cerr << "failed to start task command runtime\n";
+        runtime.Stop();
+        server.Stop(0);
+        server.Join();
+        process_executor.reset();
+        result_outbox->Stop();
         return false;
     }
 
     int received_signal = 0;
     if (sigwait(&signals, &received_signal) != 0) {
         std::cerr << "failed while waiting for a termination signal\n";
+        if (command_runtime) {
+            command_runtime->Stop();
+        }
+        process_executor.reset();
+        if (result_outbox) {
+            result_outbox->Stop();
+        }
         runtime.Stop();
         server.Stop(0);
         server.Join();
         return false;
+    }
+    if (command_runtime) {
+        command_runtime->Stop();
+    }
+    process_executor.reset();
+    if (result_outbox) {
+        result_outbox->Stop();
     }
     runtime.Stop();
     server.Stop(0);
@@ -158,9 +288,38 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (absl::GetFlag(FLAGS_heartbeat_interval_ms) <= 0 || absl::GetFlag(FLAGS_retry_interval_ms) <= 0 ||
-        absl::GetFlag(FLAGS_rpc_timeout_ms) <= 0) {
-        std::cerr << "heartbeat, retry, and RPC timeout values must be positive\n";
+        absl::GetFlag(FLAGS_rpc_timeout_ms) <= 0 ||
+        absl::GetFlag(FLAGS_process_termination_grace_ms) <= 0 ||
+        absl::GetFlag(FLAGS_command_poll_timeout_ms) < 0 ||
+        absl::GetFlag(FLAGS_command_poll_timeout_ms) > 30'000) {
+        std::cerr << "runtime intervals must be positive and command poll timeout "
+                     "must be between 0 and 30000 ms\n";
         return 1;
+    }
+    if (absl::GetFlag(FLAGS_enable_task_execution)) {
+        const std::filesystem::path workspace =
+            absl::GetFlag(FLAGS_workspace_root);
+        const std::filesystem::path executable =
+            absl::GetFlag(FLAGS_executable_root);
+        const std::filesystem::path state =
+            absl::GetFlag(FLAGS_state_directory);
+        if (!workspace.is_absolute() || !executable.is_absolute() ||
+            !state.is_absolute()) {
+            std::cerr << "task execution requires absolute --workspace_root, "
+                         "--executable_root, and --state_directory paths\n";
+            return 1;
+        }
+        std::error_code filesystem_error;
+        const bool workspace_exists =
+            std::filesystem::is_directory(workspace, filesystem_error);
+        filesystem_error.clear();
+        const bool executable_exists =
+            std::filesystem::is_directory(executable, filesystem_error);
+        if (!workspace_exists || !executable_exists) {
+            std::cerr << "--workspace_root and --executable_root must be existing "
+                         "directories\n";
+            return 1;
+        }
     }
 
     sigset_t signals{};

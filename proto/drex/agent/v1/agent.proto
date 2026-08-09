@@ -5,8 +5,8 @@ package drex.agent.v1;
 option cc_enable_arenas = true;
 option cc_generic_services = true;
 
-// AgentService exposes node-local runtime status. Task execution RPCs will be
-// added only with the executor that enforces Controller allocations.
+// AgentService exposes node-local runtime status. Task authority stays on the
+// outbound Controller command-pull channel rather than an inbound Agent RPC.
 service AgentService {
     rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
 }

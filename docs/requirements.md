@@ -110,8 +110,8 @@ results.
    process-group cancellation, local lease enforcement, and scheduling-backend
    application.
 8. Restart-safe Agent exit-event outbox and exact lease-expiry reporting.
-9. Production runtime composition, authentication, cgroup and device isolation,
-   and XSched readiness.
-10. Network topology graph and multi-node scheduling.
-11. Additional real providers and hardware-specific enforcement as devices
+9. Explicit CPU execution composition and end-to-end task lifecycle closure.
+10. Authentication, cgroup and device isolation, and XSched readiness.
+11. Network topology graph and multi-node scheduling.
+12. Additional real providers and hardware-specific enforcement as devices
    become available.

@@ -59,9 +59,10 @@ resource-provider and atomic-inventory foundation, the `drex-agent`
 registration and heartbeat process, a command-pull runtime, and a local process
 executor. Its Controller client can submit task-state reports, and its
 durable outbox retains terminal results until those reports succeed. Its
-advertised bRPC endpoint exposes live runtime status. Production composition
-and stronger cgroup/device enforcement remain the next runtime slice. The
-agent owns node-local behavior:
+advertised bRPC endpoint exposes live runtime status. The executable composes
+these components only behind an explicit CPU execution flag. Production
+authentication and stronger cgroup/device enforcement remain the next runtime
+slice. The agent owns node-local behavior:
 
 - compute-provider and network-channel discovery with periodic heartbeats;
 - allocation-token validation;
@@ -163,10 +164,11 @@ The Agent command runtime uses a separate thread from heartbeats to perform the
 long poll, dispatch commands through a replaceable executor, and acknowledge
 results. It caches an execution result while an acknowledgement is uncertain,
 so a network retry does not launch the same allocation twice. Cancellation
-rejections are deliberately executed again on redelivery. The production
-`drex-agent` process does not enable this runtime until these components are
-composed behind explicit execution policy. Authentication and stronger
-isolation remain separate production requirements.
+rejections are deliberately executed again on redelivery. `drex-agent` keeps
+this runtime disabled by default and requires explicit workspace, executable,
+and state-directory policy before enabling the CPU execution loop. Nodes with
+that loop disabled register `accepts_tasks=false` and are excluded from
+placement. The current enabled mode advertises only CPU and memory.
 
 The local process executor revalidates the allocation and deadline, confines
 canonical executable and working-directory paths to Agent policy roots, merges
@@ -176,8 +178,9 @@ shell. It owns one process group per allocation, escalates cancellation from
 The bRPC Controller client can report those task states and preserves stable
 Controller error codes. `DurableTaskResultOutbox` persists each terminal event
 before returning to the executor, reloads pending records after restart, and
-removes them only after a successful report. The production Agent does not yet
-compose these reusable components.
+removes them only after a successful report, so a transient Controller failure
+cannot drop a result. The opt-in Agent composition connects this outbox to
+process exits before starting command polling.
 
 The first Agent runtime is implemented in `agent/`. A provider interface and
 atomic collector merge node-local capacity without depending on the Controller

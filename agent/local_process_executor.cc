@@ -22,6 +22,7 @@
 #include <vector>
 
 #include <sys/types.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -217,6 +218,7 @@ int Spawn(const PreparedProcess &process, pid_t *pid) {
     if (pipe2(error_pipe, O_CLOEXEC) != 0) {
         return errno;
     }
+    const pid_t parent = getpid();
     const pid_t child = fork();
     if (child < 0) {
         const int error = errno;
@@ -227,10 +229,28 @@ int Spawn(const PreparedProcess &process, pid_t *pid) {
     if (child == 0) {
         close(error_pipe[0]);
         int child_error = 0;
-        if (setpgid(0, 0) != 0 ||
+        sigset_t empty_signals{};
+        if (sigemptyset(&empty_signals) != 0) {
+            child_error = errno;
+        }
+        if (child_error == 0 &&
+            sigprocmask(SIG_SETMASK, &empty_signals, nullptr) != 0) {
+            child_error = errno;
+        }
+        if (child_error == 0 && prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) {
+            child_error = errno;
+        }
+        if (child_error == 0 && getppid() != parent) {
+            child_error = ECHILD;
+        }
+        if (child_error == 0 && setpgid(0, 0) != 0) {
+            child_error = errno;
+        }
+        if (child_error == 0 &&
             chdir(process.working_directory.c_str()) != 0) {
             child_error = errno;
-        } else {
+        }
+        if (child_error == 0) {
             execve(process.executable.c_str(), arguments.data(), environment.data());
             child_error = errno;
         }
@@ -359,6 +379,20 @@ class LocalProcessExecutor::Impl {
             validator_.Validate(launch.allocation(), options_.unix_now_ms());
         if (!validation.ok()) {
             return CommandExecutionResult::Rejected(validation.error);
+        }
+        if (launch.allocation().has_network()) {
+            return CommandExecutionResult::Rejected(
+                "network allocation enforcement is not configured");
+        }
+        const bool requires_scheduling_backend = std::any_of(
+            validation.request->compute_resources().begin(),
+            validation.request->compute_resources().end(),
+            [](const AssignedComputeResource &assigned) {
+                return assigned.kind != resource::ComputeKind::kCpu;
+            });
+        if (requires_scheduling_backend && options_.scheduling_backend == nullptr) {
+            return CommandExecutionResult::Rejected(
+                "compute allocation requires a configured scheduling backend");
         }
         std::string error;
         std::optional<PreparedProcess> prepared =

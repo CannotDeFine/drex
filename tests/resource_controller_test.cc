@@ -80,6 +80,7 @@ NodeDescriptor MakeGpuNode() {
     NodeDescriptor node;
     node.node_id = "node-a";
     node.endpoint = "127.0.0.1:50051";
+    node.accepts_tasks = true;
     node.cpu_core_count = 4;
     node.memory_bytes = 16'384;
     node.compute_resources.push_back(MakeComputeResource("gpu-0", ComputeKind::kGpu, "gpu-medium", ComputeTier::kMedium));
@@ -250,6 +251,32 @@ bool TestHeartbeatHealthAndGeneration() {
     return ok;
 }
 
+bool TestNodeTaskAdmissionCapability() {
+    ResourceController controller;
+    const auto now = MonotonicClock::time_point{};
+    NodeDescriptor node = MakeGpuNode();
+    node.accepts_tasks = false;
+    bool ok = true;
+    ok &= ExpectStatus(controller.RegisterNode(node, kAgentInstance, 1, now),
+                       StatusCode::kOk,
+                       "status-only node registration should succeed");
+    ok &= ExpectStatus(controller.SubmitTask(MakeGpuTask("admission-task", 10)),
+                       StatusCode::kOk,
+                       "task should remain valid without an execution node");
+    ok &= ExpectStatus(controller.Allocate("admission-task", 1s, now).status,
+                       StatusCode::kResourceExhausted,
+                       "Controller must not allocate to a status-only Agent");
+
+    node.accepts_tasks = true;
+    ok &= ExpectStatus(controller.RegisterNode(node, kAgentInstance, 2, now),
+                       StatusCode::kOk,
+                       "same Agent should enable task admission before allocation");
+    ok &= ExpectStatus(controller.Allocate("admission-task", 1s, now).status,
+                       StatusCode::kOk,
+                       "Controller should allocate after task admission is enabled");
+    return ok;
+}
+
 bool TestAgentTakeoverAndInventoryReconciliation() {
     ResourceController controller;
     const auto now = MonotonicClock::time_point{};
@@ -316,6 +343,7 @@ bool TestSixComputeKindsProfilesAndNetworkPooling() {
     NodeDescriptor node;
     node.node_id = "heterogeneous-node";
     node.endpoint = "127.0.0.1:50052";
+    node.accepts_tasks = true;
     node.cpu_core_count = 32;
     node.memory_bytes = 1'048'576;
 
@@ -504,7 +532,8 @@ bool TestValidationAndTaskTransitions() {
 
 int main() {
     const bool ok = TestAllocationAccountingAndIdempotentRelease() && TestLeaseRenewalAndExpiry() &&
-                    TestHeartbeatHealthAndGeneration() && TestAgentTakeoverAndInventoryReconciliation() &&
+                    TestHeartbeatHealthAndGeneration() && TestNodeTaskAdmissionCapability() &&
+                    TestAgentTakeoverAndInventoryReconciliation() &&
                     TestSixComputeKindsProfilesAndNetworkPooling() && TestValidationAndTaskTransitions();
     if (ok) {
         std::cout << "resource_controller_test: PASS\n";

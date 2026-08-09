@@ -43,7 +43,7 @@ corrects the Controller or record state.
 
 ## Current boundary
 
-The outbox and process executor are reusable runtime components. The production
-`drex-agent` composition does not connect them yet. Controller state is also
-still memory-resident, so this outbox protects Agent-side results but does not
-provide complete control-plane recovery after a Controller restart.
+The opt-in CPU execution composition connects the outbox to process exits before
+command polling starts. Controller state is still memory-resident, so this
+outbox protects Agent-side results but does not provide complete control-plane
+recovery after a Controller restart.

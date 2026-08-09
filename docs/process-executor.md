@@ -42,13 +42,15 @@ continuing under an expired allocation.
 ## Current boundary
 
 The executor applies environment produced by any `SchedulingBackend`, including
-the XSched CUDA adapter, but the production `drex-agent` does not instantiate it
-yet. Exit observers can reject an event handoff and receive it again while the
-executor remains active. `DurableTaskResultOutbox` uses that contract to accept
-events only after local persistence, but production composition remains a
-separate step.
+the XSched CUDA adapter. Exit observers can reject an event handoff and receive
+it again while the executor remains active. `DurableTaskResultOutbox` uses that
+contract to accept events only after local persistence. The opt-in
+`drex-agent` composition supplies no accelerator backend yet, so it rejects
+compute allocations beyond CPU as well as unenforced network allocations.
 
 CPU affinity, cgroups, device-node isolation, output capture, workspace
-provisioning, durable PID reconciliation, and authentication are not implemented
-by this slice. Consequently the executor is covered by deterministic local
-tests but must not be presented as a production isolation boundary.
+provisioning, complete descendant reconciliation, and authentication are not
+implemented by this slice. The direct child receives a parent-death signal to
+avoid surviving an Agent crash, but cgroups are still needed to contain an
+arbitrary descendant tree. Consequently this executor must not be presented as
+a production isolation boundary.
