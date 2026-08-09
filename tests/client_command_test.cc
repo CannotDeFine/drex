@@ -137,9 +137,14 @@ bool TestParsingFailures() {
 
     input.positional_arguments = {"submit", "/bin/true"};
     input.cpu_core_count = 0;
+    input.memory_bytes = 1'024;
+    ok &= Expect(!ParseClientCommand(input).ok(),
+                 "CPU task without cores should be rejected locally");
+
+    input.cpu_core_count = 1;
     input.memory_bytes = 0;
     ok &= Expect(!ParseClientCommand(input).ok(),
-                 "empty resource request should be rejected locally");
+                 "CPU task without a memory limit should be rejected locally");
 
     input.positional_arguments = {"get", "unexpected"};
     input.cpu_core_count = 1;

@@ -38,9 +38,10 @@ comma are not representable by this initial CLI; callers that need them can use
 the public protobuf API directly.
 
 The current production Agent execution composition admits only CPU and node
-memory requests. The control protocol already represents other compute and
-network requirements, but the CLI will expose them when their Agent execution
-backends are enabled.
+memory requests, and both values must be positive so the Agent can enforce them
+with cpuset and `memory.max`. The control protocol already represents other
+compute and network requirements, but the CLI will expose them when their Agent
+execution backends are enabled.
 
 Task IDs make submission retries idempotent. Reusing an ID with an identical
 specification returns the existing task; changing the specification returns

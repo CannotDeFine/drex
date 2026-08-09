@@ -65,6 +65,7 @@ struct NodeDescriptor {
     std::string endpoint;
     bool accepts_tasks{false};
     std::uint32_t cpu_core_count{0};
+    std::vector<std::uint32_t> cpu_core_ids;
     std::uint64_t memory_bytes{0};
     std::vector<ComputeResourceDescriptor> compute_resources;
     std::vector<NetworkChannelDescriptor> network_channels;

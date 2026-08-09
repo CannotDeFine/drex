@@ -104,6 +104,9 @@ bool NodeToProto(const resource::NodeDescriptor &input, api::NodeDescriptor *out
         return false;
     }
     output->set_cpu_core_count(input.cpu_core_count);
+    for (const std::uint32_t cpu_core_id : input.cpu_core_ids) {
+        output->add_cpu_core_ids(cpu_core_id);
+    }
     output->set_memory_bytes(input.memory_bytes);
     output->set_accepts_tasks(input.accepts_tasks);
     for (const auto &resource : input.compute_resources) {

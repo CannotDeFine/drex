@@ -528,13 +528,44 @@ bool TestValidationAndTaskTransitions() {
     return ok;
 }
 
+bool TestExplicitCpuCoreIds() {
+    ResourceController controller;
+    const auto now = MonotonicClock::time_point{};
+    NodeDescriptor node = MakeGpuNode();
+    node.cpu_core_ids = {2, 3, 8, 10};
+    bool ok = ExpectStatus(
+        controller.RegisterNode(node, kAgentInstance, 1, now), StatusCode::kOk,
+        "node with non-contiguous CPU IDs should register");
+
+    TaskSpec task = MakeGpuTask("explicit-cpu-task", 10);
+    const Status submitted = controller.SubmitTask(task);
+    const auto allocated = controller.Allocate(task.task_id, 30s, now);
+    ok &= ExpectStatus(submitted, StatusCode::kOk,
+                       "task using explicit CPU inventory should submit");
+    ok &= ExpectStatus(allocated.status, StatusCode::kOk,
+                       "task using explicit CPU inventory should allocate");
+    ok &= Expect(allocated.allocation.has_value() &&
+                     allocated.allocation->cpu_core_ids ==
+                         std::vector<std::uint32_t>({2, 3}),
+                 "allocation should use physical CPU IDs rather than dense ordinals");
+
+    ResourceController invalid_controller;
+    node.cpu_core_ids = {2, 3};
+    ok &= ExpectStatus(
+        invalid_controller.RegisterNode(node, kAgentInstance, 1, now),
+        StatusCode::kInvalidArgument,
+        "explicit CPU IDs must match the advertised CPU count");
+    return ok;
+}
+
 } // namespace
 
 int main() {
     const bool ok = TestAllocationAccountingAndIdempotentRelease() && TestLeaseRenewalAndExpiry() &&
                     TestHeartbeatHealthAndGeneration() && TestNodeTaskAdmissionCapability() &&
                     TestAgentTakeoverAndInventoryReconciliation() &&
-                    TestSixComputeKindsProfilesAndNetworkPooling() && TestValidationAndTaskTransitions();
+                    TestSixComputeKindsProfilesAndNetworkPooling() &&
+                    TestValidationAndTaskTransitions() && TestExplicitCpuCoreIds();
     if (ok) {
         std::cout << "resource_controller_test: PASS\n";
         return 0;

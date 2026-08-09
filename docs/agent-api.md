@@ -24,8 +24,9 @@ Controller-to-Agent calls.
 
 ## Opt-in CPU execution
 
-Task execution remains disabled by default. A trusted test deployment enables
-the complete outbound command loop with:
+Task execution remains disabled by default. A trusted deployment enables the
+complete outbound command loop only after its service manager delegates an
+empty cgroup v2 subtree with `cpuset`, `memory`, and `pids` controllers:
 
 ```sh
 ./build/standard/agent/drex-agent \
@@ -36,7 +37,9 @@ the complete outbound command loop with:
   --enable_task_execution \
   --workspace_root=/srv/drex/workspaces \
   --executable_root=/srv/drex/bin \
-  --state_directory=/var/lib/drex
+  --state_directory=/var/lib/drex \
+  --cgroup_root=/sys/fs/cgroup/drex-agent \
+  --task_pids_limit=256
 ```
 
 The workspace and executable roots must be existing absolute directories. The
@@ -45,12 +48,33 @@ restart-recoverable `task-results` outbox. The Agent pulls launch and cancel
 commands from the Controller, executes shell-free processes, persists terminal
 results, reports them until acknowledged, and releases Controller capacity.
 
+The cgroup root must be an existing absolute directory on a cgroup v2
+filesystem. It must be exclusively delegated to this Agent, contain no
+unrelated child cgroups, and allow the Agent to enable controllers, create task
+children, configure their control files, and attach processes. Startup creates
+and removes a probe cgroup and fails closed if any operation is unavailable.
+Stale `drex-task-*` groups from a previous Agent process are killed and removed
+before the node registers.
+
 This composition is deliberately CPU-only. Without an explicit scheduling
-backend the Agent advertises only CPU and memory as schedulable inventory. It
-also rejects accelerator or network allocations defensively if one reaches the
-executor. It is a functional control-loop mode, not a multi-tenant isolation
-boundary: cgroups, CPU affinity, filesystem sandboxing, output capture,
-authentication, and Controller persistence remain absent.
+backend the Agent advertises only the discovered online CPU IDs that also
+belong to the delegated cpuset, plus node memory. Every task must reserve at
+least one CPU and a positive number of memory bytes. It also rejects accelerator
+or network allocations defensively if one reaches the executor.
+
+The task cgroup applies assigned CPUs through `cpuset.cpus`, copies the delegated
+NUMA memory-node set, writes `memory.max`, disables task swap, enables group OOM
+handling, and applies the configured `pids.max`. The direct child joins through
+a pre-opened `cgroup.procs` file before `execve`, closing the launch-time race.
+On normal exit, cancellation, lease expiry, or Agent shutdown, the Agent kills
+remaining descendants and does not report a terminal result until the cgroup is
+empty and removed.
+
+This is resource enforcement, not yet an untrusted multi-tenant sandbox. Tasks
+still share the Agent's operating-system credentials and host namespaces;
+filesystem namespace confinement, credential separation, seccomp, output
+capture, authentication, device-node isolation, and Controller persistence
+remain absent.
 
 When execution is disabled, the Agent may still report discovered accelerator
 and network inventory for inspection, but registers `accepts_tasks=false`.

@@ -59,8 +59,9 @@ ClientCommandParseResult ParseSubmit(const ClientCommandInput &input) {
             static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max())) {
         return ParseFailure("--cpu_core_count is outside the uint32 range");
     }
-    if (input.cpu_core_count == 0 && input.memory_bytes == 0) {
-        return ParseFailure("submit must request CPU cores or memory");
+    if (input.cpu_core_count == 0 || input.memory_bytes == 0) {
+        return ParseFailure(
+            "CPU submit requires positive CPU cores and memory bytes");
     }
     if (input.lease_duration_ms <= 0) {
         return ParseFailure("--lease_duration_ms must be positive");

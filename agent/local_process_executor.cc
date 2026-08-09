@@ -48,6 +48,10 @@ struct ChildProcess {
     std::int64_t lease_expiry_unix_ms{0};
     std::string process_spec;
     bool running{true};
+    bool finished{false};
+    int wait_status{0};
+    std::unique_ptr<PreparedTaskIsolation> isolation;
+    std::string isolation_error;
     TerminationReason termination_reason{TerminationReason::kNone};
 };
 
@@ -199,7 +203,22 @@ std::string JoinLibraryPaths(
     return result;
 }
 
-int Spawn(const PreparedProcess &process, pid_t *pid) {
+int AttachCurrentProcess(int descriptor) {
+    if (descriptor < 0) {
+        return EBADF;
+    }
+    constexpr char kCurrentProcess[] = "0";
+    ssize_t result = 0;
+    do {
+        result = write(descriptor, kCurrentProcess, sizeof(kCurrentProcess) - 1);
+    } while (result < 0 && errno == EINTR);
+    if (result != static_cast<ssize_t>(sizeof(kCurrentProcess) - 1)) {
+        return result < 0 ? errno : EIO;
+    }
+    return 0;
+}
+
+int Spawn(const PreparedProcess &process, int isolation_attach_file, pid_t *pid) {
     std::vector<char *> arguments;
     arguments.reserve(process.arguments.size() + 1);
     for (const auto &argument : process.arguments) {
@@ -232,6 +251,9 @@ int Spawn(const PreparedProcess &process, pid_t *pid) {
         sigset_t empty_signals{};
         if (sigemptyset(&empty_signals) != 0) {
             child_error = errno;
+        }
+        if (child_error == 0) {
+            child_error = AttachCurrentProcess(isolation_attach_file);
         }
         if (child_error == 0 &&
             sigprocmask(SIG_SETMASK, &empty_signals, nullptr) != 0) {
@@ -343,6 +365,9 @@ class LocalProcessExecutor::Impl {
             options_.reap_interval <= std::chrono::milliseconds::zero()) {
             throw std::invalid_argument("process executor intervals must be positive");
         }
+        if (options_.task_isolator == nullptr) {
+            throw std::invalid_argument("process executor requires a task isolator");
+        }
         if (!options_.unix_now_ms) {
             options_.unix_now_ms = SystemUnixNowMilliseconds;
         }
@@ -357,6 +382,8 @@ class LocalProcessExecutor::Impl {
                 (void)allocation_id;
                 if (process.running) {
                     process.termination_reason = TerminationReason::kAgentShutdown;
+                    std::string isolation_error;
+                    (void)process.isolation->Kill(&isolation_error);
                     SignalProcessGroup(process.pid, SIGKILL);
                 }
             }
@@ -407,12 +434,41 @@ class LocalProcessExecutor::Impl {
             return *existing;
         }
 
+        TaskIsolationRequest isolation_request;
+        isolation_request.allocation_id = launch.allocation().allocation_id();
+        isolation_request.cpu_core_ids.assign(
+            launch.allocation().cpu_core_ids().begin(),
+            launch.allocation().cpu_core_ids().end());
+        isolation_request.memory_bytes = launch.allocation().memory_bytes();
+        TaskIsolationPrepareResult isolation =
+            options_.task_isolator->Prepare(isolation_request);
+        if (!isolation.ok()) {
+            return CommandExecutionResult::Rejected(
+                "failed to prepare task isolation: " + isolation.error);
+        }
+        if (isolation.isolation->attach_file_descriptor() < 0) {
+            return CommandExecutionResult::Rejected(
+                "task isolator returned an invalid attach file");
+        }
+
         pid_t pid = -1;
-        const int spawn_error = Spawn(*prepared, &pid);
+        const int spawn_error =
+            Spawn(*prepared, isolation.isolation->attach_file_descriptor(), &pid);
+        isolation.isolation->CloseAttachFile();
         if (spawn_error != 0) {
+            const TaskIsolationCleanupResult cleanup =
+                isolation.isolation->Cleanup();
+            std::string cleanup_message;
+            if (cleanup.state != TaskIsolationCleanupState::kComplete) {
+                cleanup_message = "; task isolation cleanup failed";
+                if (!cleanup.error.empty()) {
+                    cleanup_message += ": " + cleanup.error;
+                }
+            }
             return CommandExecutionResult::Rejected(
                 "failed to launch workload: " +
-                std::error_code(spawn_error, std::generic_category()).message());
+                std::error_code(spawn_error, std::generic_category()).message() +
+                cleanup_message);
         }
         ChildProcess process;
         process.pid = pid;
@@ -422,6 +478,7 @@ class LocalProcessExecutor::Impl {
         process.lease_expiry_unix_ms =
             launch.allocation().lease().expires_at_unix_ms();
         process.process_spec = ProcessFingerprint(launch.process());
+        process.isolation = std::move(isolation.isolation);
         processes_.emplace(process.allocation_id, std::move(process));
         wakeup_.notify_all();
         return CommandExecutionResult::Applied("workload process started");
@@ -440,6 +497,17 @@ class LocalProcessExecutor::Impl {
                 "cancellation does not match the local allocation process");
         }
         if (!process->second.running) {
+            if (!process->second.finished &&
+                !exited_.wait_for(lock, options_.termination_grace,
+                                  [&process]() { return process->second.finished; })) {
+                return CommandExecutionResult::Rejected(
+                    "allocation process exited but its cgroup is not clean");
+            }
+            if (!process->second.isolation_error.empty()) {
+                return CommandExecutionResult::Rejected(
+                    "task isolation cleanup failed: " +
+                    process->second.isolation_error);
+            }
             return CommandExecutionResult::Applied(
                 "allocation process is already stopped");
         }
@@ -450,17 +518,27 @@ class LocalProcessExecutor::Impl {
         }
         wakeup_.notify_all();
         if (!exited_.wait_for(lock, options_.termination_grace,
-                              [&process]() { return !process->second.running; })) {
+                              [&process]() { return process->second.finished; })) {
+            std::string isolation_error;
+            if (!process->second.isolation->Kill(&isolation_error)) {
+                return CommandExecutionResult::Rejected(
+                    "failed to kill the workload cgroup: " + isolation_error);
+            }
             if (!SignalProcessGroup(process->second.pid, SIGKILL)) {
                 return CommandExecutionResult::Rejected(
                     "failed to kill the workload process group");
             }
             wakeup_.notify_all();
             if (!exited_.wait_for(lock, options_.termination_grace,
-                                  [&process]() { return !process->second.running; })) {
+                                  [&process]() { return process->second.finished; })) {
                 return CommandExecutionResult::Rejected(
-                    "workload process group did not exit after SIGKILL");
+                    "workload cgroup did not stop and clean up after SIGKILL");
             }
+        }
+        if (!process->second.isolation_error.empty()) {
+            return CommandExecutionResult::Rejected(
+                "task isolation cleanup failed: " +
+                process->second.isolation_error);
         }
         return CommandExecutionResult::Applied("workload process group stopped");
     }
@@ -571,10 +649,10 @@ class LocalProcessExecutor::Impl {
             "allocation process was already launched");
     }
 
-    bool HasRunningProcess() const {
+    bool HasUnfinishedProcess() const {
         for (const auto &[allocation_id, process] : processes_) {
             (void)allocation_id;
-            if (process.running) {
+            if (!process.finished) {
                 return true;
             }
         }
@@ -583,7 +661,7 @@ class LocalProcessExecutor::Impl {
 
     void ReapLoop() {
         std::unique_lock<std::mutex> lock(mutex_);
-        while (!stop_requested_ || HasRunningProcess()) {
+        while (!stop_requested_ || HasUnfinishedProcess()) {
             const std::int64_t now = options_.unix_now_ms();
             std::vector<std::pair<std::string, pid_t>> running;
             for (auto &[allocation_id, process] : processes_) {
@@ -591,6 +669,8 @@ class LocalProcessExecutor::Impl {
                     process.termination_reason == TerminationReason::kNone &&
                     now >= process.lease_expiry_unix_ms) {
                     process.termination_reason = TerminationReason::kLeaseExpired;
+                    std::string isolation_error;
+                    (void)process.isolation->Kill(&isolation_error);
                     SignalProcessGroup(process.pid, SIGKILL);
                 }
                 if (process.running) {
@@ -618,10 +698,39 @@ class LocalProcessExecutor::Impl {
                     continue;
                 }
                 process->second.running = false;
-                pending_exit_events_.push_back(
-                    MakeExitEvent(process->second, status));
+                process->second.wait_status = status;
             }
-            if (!exited.empty()) {
+
+            bool newly_finished = false;
+            for (auto &[allocation_id, process] : processes_) {
+                (void)allocation_id;
+                if (process.running || process.finished) {
+                    continue;
+                }
+                const TaskIsolationCleanupResult cleanup =
+                    process.isolation->Cleanup();
+                if (cleanup.state == TaskIsolationCleanupState::kRetry) {
+                    continue;
+                }
+                ProcessExitEvent event =
+                    MakeExitEvent(process, process.wait_status);
+                if (cleanup.state == TaskIsolationCleanupState::kFailed) {
+                    process.isolation_error = cleanup.error;
+                    if (process.termination_reason ==
+                        TerminationReason::kCancellation) {
+                        process.finished = true;
+                        newly_finished = true;
+                        continue;
+                    }
+                    event.kind = ProcessExitKind::kFailed;
+                    event.message = "task isolation cleanup failed: " +
+                                    process.isolation_error;
+                }
+                process.finished = true;
+                pending_exit_events_.push_back(std::move(event));
+                newly_finished = true;
+            }
+            if (newly_finished) {
                 exited_.notify_all();
             }
             const ProcessExitObserver observer = options_.exit_observer;

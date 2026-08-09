@@ -126,6 +126,7 @@ message NodeDescriptor {
     repeated ComputeResourceDescriptor compute_resources = 5;
     repeated NetworkChannelDescriptor network_channels = 6;
     bool accepts_tasks = 7;
+    repeated uint32 cpu_core_ids = 8;
 }
 
 message NodeRecord {

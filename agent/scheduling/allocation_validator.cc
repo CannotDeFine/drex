@@ -129,8 +129,14 @@ AllocationValidationResult NodeAllocationValidator::Validate(const api::Allocati
     }
 
     std::set<std::uint32_t> cpu_core_ids;
+    const std::set<std::uint32_t> inventory_cpu_core_ids(
+        inventory_.cpu_core_ids.begin(), inventory_.cpu_core_ids.end());
     for (const std::uint32_t core_id : allocation.cpu_core_ids()) {
-        if (core_id >= inventory_.cpu_core_count || !cpu_core_ids.insert(core_id).second) {
+        const bool present = inventory_cpu_core_ids.empty()
+                                 ? core_id < inventory_.cpu_core_count
+                                 : inventory_cpu_core_ids.find(core_id) !=
+                                       inventory_cpu_core_ids.end();
+        if (!present || !cpu_core_ids.insert(core_id).second) {
             return AllocationValidationResult::Failure(
                 "allocated CPU core IDs must be unique and present in local inventory");
         }

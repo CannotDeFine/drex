@@ -302,6 +302,8 @@ Status NodeFromProto(const api::NodeDescriptor &input, NodeDescriptor *output) {
         return status;
     }
     output->cpu_core_count = input.cpu_core_count();
+    output->cpu_core_ids.assign(input.cpu_core_ids().begin(),
+                                input.cpu_core_ids().end());
     output->memory_bytes = input.memory_bytes();
     output->accepts_tasks = input.accepts_tasks();
     for (const auto &input_resource : input.compute_resources()) {
@@ -478,6 +480,9 @@ bool NodeToProto(const NodeSnapshot &input, TimePoint monotonic_now, std::int64_
         return false;
     }
     node->set_cpu_core_count(input.descriptor.cpu_core_count);
+    for (const std::uint32_t cpu_core_id : input.descriptor.cpu_core_ids) {
+        node->add_cpu_core_ids(cpu_core_id);
+    }
     node->set_memory_bytes(input.descriptor.memory_bytes);
     node->set_accepts_tasks(input.descriptor.accepts_tasks);
     for (const auto &resource : input.descriptor.compute_resources) {

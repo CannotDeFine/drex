@@ -86,10 +86,10 @@ retargeted to the newly registered instance.
 The queue currently lives in Controller memory. The Agent command runtime can
 poll and acknowledge it through a replaceable executor boundary; an Ack retry
 reuses the cached execution result rather than launching twice. The production
-`drex-agent` process does not enable command handling until the real process
-executor and local lease enforcement exist. Authentication must be added before
-remote execution is enabled; node and instance IDs provide fencing, not
-identity proof.
+`drex-agent` process enables command handling only after its process executor,
+durable result outbox, and delegated cgroup v2 isolation have initialized.
+Authentication must be added before exposure to an untrusted network; node and
+instance IDs provide fencing, not identity proof.
 
 ## Compute resource semantics
 
@@ -104,6 +104,12 @@ through 100.
 Every registered compute resource declares its vendor, model, stable profile
 name, low/medium/high tier, capability labels, and capacity. Profiles describe
 inventory and are not hard-coded product names in the scheduler.
+
+An updated node may also advertise explicit `cpu_core_ids`. Their count must
+match `cpu_core_count` and IDs must be unique. The Controller allocates directly
+from that set, preserving non-contiguous Linux CPU numbering and delegated
+cpusets. An older node that omits the additive field retains the legacy
+contiguous `0..cpu_core_count-1` interpretation.
 
 An allocation has these guarantees:
 
@@ -246,6 +252,14 @@ not assume a cancellation request releases resources immediately.
 false, so an older Agent remains visible after registration but cannot receive
 an allocation it will never pull. Updated Agents set it only after their task
 execution runtime and local policy are configured. No existing field is
+renumbered or reused.
+
+`NodeDescriptor.cpu_core_ids` is added as field 8. Updated Agents populate it
+with real online CPU IDs, restricted to the delegated execution cpuset. An
+older Agent omits the field and keeps the contiguous-ID behavior, so the
+addition is wire-compatible in that direction. Upgrade the Controller before
+deploying updated Agents with non-contiguous CPU sets; an older Controller
+ignores field 8 and cannot allocate those IDs correctly. No existing field is
 renumbered or reused.
 
 Application failures use stable values from `drex.control.v1.ErrorCode` in

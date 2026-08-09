@@ -60,9 +60,10 @@ registration and heartbeat process, a command-pull runtime, and a local process
 executor. Its Controller client can submit task-state reports, and its
 durable outbox retains terminal results until those reports succeed. Its
 advertised bRPC endpoint exposes live runtime status. The executable composes
-these components only behind an explicit CPU execution flag. Production
-authentication and stronger cgroup/device enforcement remain the next runtime
-slice. The agent owns node-local behavior:
+these components only behind an explicit CPU execution flag and a successfully
+probed, delegated cgroup v2 subtree. Production authentication, workload
+credentials, namespaces, and device enforcement remain later runtime slices.
+The agent owns node-local behavior:
 
 - compute-provider and network-channel discovery with periodic heartbeats;
 - allocation-token validation;
@@ -175,15 +176,19 @@ results. It caches an execution result while an acknowledgement is uncertain,
 so a network retry does not launch the same allocation twice. Cancellation
 rejections are deliberately executed again on redelivery. `drex-agent` keeps
 this runtime disabled by default and requires explicit workspace, executable,
-and state-directory policy before enabling the CPU execution loop. Nodes with
-that loop disabled register `accepts_tasks=false` and are excluded from
-placement. The current enabled mode advertises only CPU and memory.
+state-directory, and delegated-cgroup policy before enabling the CPU execution
+loop. Nodes with that loop disabled register `accepts_tasks=false` and are
+excluded from placement. The current enabled mode advertises only delegated
+online CPU IDs and memory.
 
 The local process executor revalidates the allocation and deadline, confines
 canonical executable and working-directory paths to Agent policy roots, merges
 optional scheduling-backend launch configuration, and calls `execve` without a
 shell. It owns one process group per allocation, escalates cancellation from
 `SIGTERM` to `SIGKILL`, reaps children, and kills work at local lease expiry.
+Before `execve`, the child joins an allocation cgroup that enforces the assigned
+cpuset, memory and swap policy, and PID limit. Terminal reporting waits until
+the complete descendant cgroup is empty and removed.
 The bRPC Controller client can report those task states and preserves stable
 Controller error codes. `DurableTaskResultOutbox` persists each terminal event
 before returning to the executor, reloads pending records after restart, and

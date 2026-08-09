@@ -28,7 +28,7 @@ Controller、Agent 和 Client 三层架构，并独立实现资源发现、准�
   XSched 透明调度启动配置；
 - 标准、sanitizer、静态分析和仓库策略统一由 `scripts/check.sh` 执行。
 
-cgroup/设备隔离、Controller 持久化、高可用和网络带宽强制执行仍是后续功能。
+进程凭据/设备隔离、Controller 持久化、高可用和网络带宽强制执行仍是后续功能。
 `drex-agent` 已能通过显式开关组成 CPU 任务闭环；该模式尚未达到不可信多租户
 生产隔离要求。
 仓库不保留旧远程执行服务或迁移期客户端，以免形成第二套架构。
@@ -109,7 +109,8 @@ bRPC 失败；Controller 重启丢失内存状态后，Agent 会自动重新注�
 必须能从资源池网络访问，`GetStatus` 会返回实时注册状态、心跳代次和最近错误。
 Controller 与 Agent 当前都没有认证，不应暴露到不可信网络。
 
-如需在可信测试环境启用 CPU 任务闭环，必须显式配置三个本地策略目录：
+如需在可信环境启用 CPU 任务闭环，必须同时配置本地策略目录和一个由服务管理器
+预先委派的空 cgroup v2 子树：
 
 ```bash
 ./build/standard/agent/drex-agent \
@@ -120,14 +121,23 @@ Controller 与 Agent 当前都没有认证，不应暴露到不可信网络。
   --enable_task_execution \
   --workspace_root=/srv/drex/workspaces \
   --executable_root=/srv/drex/bin \
-  --state_directory=/var/lib/drex
+  --state_directory=/var/lib/drex \
+  --cgroup_root=/sys/fs/cgroup/drex-agent \
+  --task_pids_limit=256
 ```
 
-任务工作目录和可执行文件必须分别位于对应根目录内。当前组合没有配置加速器
-调度后端，也没有网络通道强制执行，因此只向 Controller 广告 CPU 和内存为
-可调度资源；执行器还会防御性拒绝意外到达的 compute/network allocation，
-不会在这条 CPU 闭环中启动 GPU 工作负载。未启用执行时节点以
-`accepts_tasks=false` 注册，不会获得任务。
+该 cgroup 根必须位于 cgroup v2，向 Agent 委派 `cpuset`、`memory` 和 `pids`
+controller，并允许创建子 cgroup。Agent 启动时会实际创建、配置、附加和删除
+探测 cgroup；任一步失败都会拒绝开启执行，而不是降级成只记账。每个任务必须
+申请正数 CPU core 和内存，执行器使用 cpuset、`memory.max`、禁用 swap、
+`pids.max` 和 group OOM policy 强制约束，并在终态前清理整个 cgroup。
+
+任务工作目录和可执行文件仍必须分别位于对应策略根目录内。当前组合没有配置
+加速器调度后端，也没有网络通道强制执行，因此只向 Controller 广告 CPU 和
+内存为可调度资源；执行器会防御性拒绝意外到达的 accelerator/network
+allocation，不会在这条 CPU 闭环中启动 GPU 工作负载。未启用执行时节点以
+`accepts_tasks=false` 注册，不会获得任务。cgroup 约束尚不等同于不可信多租户
+沙箱；进程凭据、namespace、seccomp、认证和设备节点隔离仍未实现。
 
 ## 提交和管理任务
 

@@ -79,6 +79,20 @@ drex_enable_static_analysis(local_process_executor_test)
 add_test(NAME local_process_executor_test COMMAND local_process_executor_test)
 set_tests_properties(local_process_executor_test PROPERTIES TIMEOUT 15)
 
+add_executable(cgroup_v2_task_isolator_test
+    cgroup_v2_task_isolator_test.cc
+)
+target_link_libraries(cgroup_v2_task_isolator_test
+    PRIVATE
+        project_options
+        project_warnings
+        drex::agent_execution
+)
+drex_enable_static_analysis(cgroup_v2_task_isolator_test)
+
+add_test(NAME cgroup_v2_task_isolator_test COMMAND cgroup_v2_task_isolator_test)
+set_tests_properties(cgroup_v2_task_isolator_test PROPERTIES TIMEOUT 15)
+
 add_executable(task_result_outbox_test
     task_result_outbox_test.cc
 )

@@ -89,6 +89,9 @@ accelerator kinds or three physical models for three kinds. Therefore:
   suitable devices or remote test agents are available;
 - non-Ethernet channel enforcement remains pending until a corresponding
   fabric or a controlled emulator is available.
+- cgroup v2 file operations and failure paths are validated with an
+  unprivileged adapter test; each execution-enabled deployment performs a real
+  create/configure/attach/remove kernel probe at Agent startup.
 
 This boundary is part of the acceptance report and must not be hidden by mock
 results.
@@ -112,7 +115,8 @@ results.
 8. Restart-safe Agent exit-event outbox and exact lease-expiry reporting.
 9. Explicit CPU execution composition and end-to-end task lifecycle closure.
 10. User Client for remote submission, lookup, cancellation, and waiting.
-11. Authentication, cgroup and device isolation, and XSched readiness.
-12. Network topology graph and multi-node scheduling.
-13. Additional real providers and hardware-specific enforcement as devices
+11. cgroup v2 CPU, memory, descendant, and PID resource enforcement.
+12. Authentication, workload credentials, device isolation, and XSched readiness.
+13. Network topology graph and multi-node scheduling.
+14. Additional real providers and hardware-specific enforcement as devices
    become available.

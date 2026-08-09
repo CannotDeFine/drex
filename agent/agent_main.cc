@@ -1,5 +1,6 @@
 #include "agent/agent_runtime.h"
 #include "agent/agent_service.h"
+#include "agent/cgroup_v2_task_isolator.h"
 #include "agent/controller_client.h"
 #include "agent/execution_inventory.h"
 #include "agent/inventory_collector.h"
@@ -22,9 +23,11 @@
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 ABSL_FLAG(std::string, controller_address, "127.0.0.1:8070", "Central Controller bRPC address.");
 ABSL_FLAG(std::string, node_id, "", "Stable ID of this device node.");
@@ -43,6 +46,10 @@ ABSL_FLAG(std::string, executable_root, "",
           "Absolute root containing task executables.");
 ABSL_FLAG(std::string, state_directory, "",
           "Absolute directory for durable Agent task results.");
+ABSL_FLAG(std::string, cgroup_root, "",
+          "Existing delegated cgroup v2 root used for task isolation.");
+ABSL_FLAG(std::int64_t, task_pids_limit, 256,
+          "Maximum processes allowed in each task cgroup.");
 ABSL_FLAG(std::int64_t, command_poll_timeout_ms, 1'000,
           "Maximum duration of each Controller command long poll.");
 ABSL_FLAG(std::int64_t, process_termination_grace_ms, 1'000,
@@ -62,6 +69,22 @@ bool RunAgent(const sigset_t &signals) {
     const std::string node_id = absl::GetFlag(FLAGS_node_id);
     const std::string listen_address = absl::GetFlag(FLAGS_listen_address);
     const std::string advertise_address = absl::GetFlag(FLAGS_advertise_address);
+
+    std::unique_ptr<drex::agent::CgroupV2TaskIsolator> task_isolator;
+    if (absl::GetFlag(FLAGS_enable_task_execution)) {
+        drex::agent::CgroupV2TaskIsolatorOptions isolation_options;
+        isolation_options.root = absl::GetFlag(FLAGS_cgroup_root);
+        isolation_options.pids_limit = static_cast<std::uint32_t>(
+            absl::GetFlag(FLAGS_task_pids_limit));
+        auto isolation = drex::agent::CgroupV2TaskIsolator::Create(
+            std::move(isolation_options));
+        if (!isolation.ok()) {
+            std::cerr << "failed to initialize cgroup v2 task isolation: "
+                      << isolation.error << '\n';
+            return false;
+        }
+        task_isolator = std::move(isolation.isolator);
+    }
 
     drex::agent::InventoryCollector collector(node_id, advertise_address);
     drex::agent::LinuxCpuProviderOptions cpu_options;
@@ -96,7 +119,17 @@ bool RunAgent(const sigset_t &signals) {
     drex::resource::NodeDescriptor node_inventory =
         drex::agent::ConfigureCpuExecutionInventory(
             std::move(*inventory.node),
-            absl::GetFlag(FLAGS_enable_task_execution));
+            absl::GetFlag(FLAGS_enable_task_execution),
+            task_isolator == nullptr ? std::vector<std::uint32_t>{}
+                                     : task_isolator->available_cpu_ids(),
+            task_isolator == nullptr
+                ? 0
+                : task_isolator->delegated_memory_bytes());
+    if (absl::GetFlag(FLAGS_enable_task_execution) &&
+        !node_inventory.accepts_tasks) {
+        std::cerr << "delegated cgroup CPU set contains no discovered online CPU\n";
+        return false;
+    }
     const std::string instance_id = drex::agent::GenerateAgentInstanceId();
     drex::agent::AgentSession session(node_inventory, instance_id, client);
     drex::agent::AgentRuntimeOptions runtime_options;
@@ -149,6 +182,7 @@ bool RunAgent(const sigset_t &signals) {
             absl::GetFlag(FLAGS_executable_root));
         executor_options.termination_grace = std::chrono::milliseconds(
             absl::GetFlag(FLAGS_process_termination_grace_ms));
+        executor_options.task_isolator = task_isolator.get();
         executor_options.exit_observer =
             [outbox = result_outbox.get(), last_error = std::string{}](
                 const drex::agent::ProcessExitEvent &event) mutable {
@@ -303,10 +337,13 @@ int main(int argc, char **argv) {
             absl::GetFlag(FLAGS_executable_root);
         const std::filesystem::path state =
             absl::GetFlag(FLAGS_state_directory);
+        const std::filesystem::path cgroup =
+            absl::GetFlag(FLAGS_cgroup_root);
         if (!workspace.is_absolute() || !executable.is_absolute() ||
-            !state.is_absolute()) {
+            !state.is_absolute() || !cgroup.is_absolute()) {
             std::cerr << "task execution requires absolute --workspace_root, "
-                         "--executable_root, and --state_directory paths\n";
+                         "--executable_root, --state_directory, and "
+                         "--cgroup_root paths\n";
             return 1;
         }
         std::error_code filesystem_error;
@@ -315,9 +352,18 @@ int main(int argc, char **argv) {
         filesystem_error.clear();
         const bool executable_exists =
             std::filesystem::is_directory(executable, filesystem_error);
-        if (!workspace_exists || !executable_exists) {
-            std::cerr << "--workspace_root and --executable_root must be existing "
-                         "directories\n";
+        filesystem_error.clear();
+        const bool cgroup_exists =
+            std::filesystem::is_directory(cgroup, filesystem_error);
+        if (!workspace_exists || !executable_exists || !cgroup_exists) {
+            std::cerr << "--workspace_root, --executable_root, and --cgroup_root "
+                         "must be existing directories\n";
+            return 1;
+        }
+        if (absl::GetFlag(FLAGS_task_pids_limit) <= 0 ||
+            absl::GetFlag(FLAGS_task_pids_limit) >
+                std::numeric_limits<std::uint32_t>::max()) {
+            std::cerr << "--task_pids_limit must be between 1 and UINT32_MAX\n";
             return 1;
         }
     }

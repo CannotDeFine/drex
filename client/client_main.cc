@@ -29,7 +29,7 @@ ABSL_FLAG(std::vector<std::string>, environment, {},
 ABSL_FLAG(std::int64_t, cpu_core_count, 1,
           "Number of CPU cores requested by a submitted task.");
 ABSL_FLAG(std::uint64_t, memory_bytes, 0,
-          "Node memory requested by a submitted task.");
+          "Positive node-memory limit required by a submitted CPU task.");
 ABSL_FLAG(std::int64_t, lease_duration_ms, 30'000,
           "Initial allocation lease duration for a submitted task.");
 ABSL_FLAG(std::int64_t, poll_interval_ms, 500,

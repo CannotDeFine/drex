@@ -55,6 +55,9 @@ api::RegisterNodeRequest MakeRegisterNodeRequest(TestNodeIdentity identity = {})
     node->mutable_endpoint()->set_host("127.0.0.1");
     node->mutable_endpoint()->set_port(identity.port);
     node->set_cpu_core_count(8);
+    for (std::uint32_t cpu = 0; cpu < 8; ++cpu) {
+        node->add_cpu_core_ids(cpu);
+    }
     node->set_memory_bytes(64ULL * 1024ULL);
     node->set_accepts_tasks(true);
 
@@ -114,6 +117,9 @@ bool TestControllerServiceLifecycle() {
     ok &= Expect(register_response.node().node().endpoint().host() == "127.0.0.1" &&
                      register_response.node().node().endpoint().port() == 8063,
                  "registered node should preserve its agent endpoint");
+    ok &= Expect(register_response.node().node().cpu_core_ids_size() == 8 &&
+                     register_response.node().node().cpu_core_ids(7) == 7,
+                 "registered node should preserve explicit CPU core IDs");
     ok &= Expect(register_response.node().last_heartbeat_unix_ms() == unix_now_ms,
                  "node heartbeat time should be converted to Unix milliseconds");
     ok &= Expect(register_response.node().agent_instance_id() == "agent-instance-a",

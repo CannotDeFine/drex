@@ -1,4 +1,5 @@
 #include "agent/local_process_executor.h"
+#include "tests/test_task_isolator.h"
 
 #include "drex/control/v1/controller.pb.h"
 
@@ -9,6 +10,7 @@
 #include <filesystem>
 #include <iostream>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -192,6 +194,18 @@ bool TestLocalProcessLifecycle(const std::filesystem::path &self) {
     std::atomic<std::int64_t> now_ms{1'700'000'000'000};
     TestSchedulingBackend scheduling_backend;
     ExitRecorder exits;
+    drex::test::TestTaskIsolator task_isolator;
+
+    bool missing_isolation_rejected = false;
+    try {
+        LocalProcessExecutorOptions unsafe_options;
+        unsafe_options.workspace_root = workspace;
+        unsafe_options.executable_roots.push_back(self.parent_path());
+        LocalProcessExecutor unsafe_executor(MakeInventory(),
+                                             std::move(unsafe_options));
+    } catch (const std::invalid_argument &) {
+        missing_isolation_rejected = true;
+    }
 
     LocalProcessExecutorOptions options;
     options.workspace_root = workspace;
@@ -199,13 +213,15 @@ bool TestLocalProcessLifecycle(const std::filesystem::path &self) {
     options.termination_grace = 200ms;
     options.reap_interval = 5ms;
     options.scheduling_backend = &scheduling_backend;
+    options.task_isolator = &task_isolator;
     options.unix_now_ms = [&now_ms]() { return now_ms.load(); };
     options.exit_observer = [&exits](const ProcessExitEvent &event) {
         exits.Record(event);
         return true;
     };
 
-    bool ok = true;
+    bool ok = Expect(missing_isolation_rejected,
+                     "process executor must fail closed without task isolation");
     {
         LocalProcessExecutor executor(MakeInventory(), std::move(options));
         const api::LaunchTaskCommand successful = MakeLaunch(
@@ -259,11 +275,17 @@ bool TestLocalProcessLifecycle(const std::filesystem::path &self) {
         ok &= Expect(exits.WaitFor(ProcessExitKind::kLeaseExpired, 1),
                      "executor should kill and reap work at the exact lease boundary");
     }
+    ok &= Expect(task_isolator.requests.size() == 3 &&
+                     task_isolator.requests.front().cpu_core_ids ==
+                         std::vector<std::uint32_t>({0}) &&
+                     task_isolator.requests.front().memory_bytes == 1'024,
+                 "executor should isolate each launched allocation with assigned CPU and memory");
 
     LocalProcessExecutorOptions restricted_options;
     restricted_options.workspace_root = workspace;
     restricted_options.executable_roots.push_back(self.parent_path());
     restricted_options.unix_now_ms = [&now_ms]() { return now_ms.load(); };
+    restricted_options.task_isolator = &task_isolator;
     LocalProcessExecutor restricted(MakeInventory(),
                                     std::move(restricted_options));
     api::LaunchTaskCommand accelerator_launch = MakeLaunch(

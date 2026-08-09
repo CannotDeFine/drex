@@ -64,6 +64,16 @@ InventoryCollectionResult InventoryCollector::Collect() const {
                 return Failure(ProviderError(registration.provider->Name(), "CPU capacity has more than one provider"));
             }
             node.cpu_core_count = *inventory.cpu_core_count;
+            node.cpu_core_ids = inventory.cpu_core_ids;
+            const std::set<std::uint32_t> unique_cpu_ids(
+                node.cpu_core_ids.begin(), node.cpu_core_ids.end());
+            if (!node.cpu_core_ids.empty() &&
+                (unique_cpu_ids.size() != node.cpu_core_ids.size() ||
+                 unique_cpu_ids.size() != node.cpu_core_count)) {
+                return Failure(ProviderError(
+                    registration.provider->Name(),
+                    "CPU core IDs must be unique and match CPU capacity"));
+            }
             has_cpu_capacity = true;
         }
         if (inventory.memory_bytes.has_value()) {

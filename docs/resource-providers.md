@@ -24,6 +24,7 @@ returns an error without a partial inventory.
 enforces these boundaries:
 
 - only one provider may own CPU core capacity;
+- explicit CPU IDs must be unique and match that capacity;
 - only one provider may own node memory capacity;
 - compute-resource and network-channel IDs must be unique across providers;
 - a required provider failure rejects the complete inventory;
@@ -50,8 +51,11 @@ Controller under distinct stable node IDs.
 - the machine architecture through `uname`.
 
 It publishes node CPU and memory capacity plus one aggregate `cpu:host`
-compute resource. Node memory remains the allocatable RAM pool, so the CPU
-compute resource does not advertise a second independent memory capacity.
+compute resource. It preserves the actual online CPU IDs, including a
+non-contiguous Linux CPU set. In execution mode, the Agent intersects those IDs
+with its delegated cgroup cpuset before registration. Node memory remains the
+allocatable RAM pool, so the CPU compute resource does not advertise a second
+independent memory capacity.
 
 ## NVIDIA GPU provider
 

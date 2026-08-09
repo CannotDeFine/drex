@@ -4,6 +4,7 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -45,6 +46,7 @@ ComputeResourceDescriptor MakeComputeResource(std::string id, ComputeKind kind) 
 bool TestMergesProviderInventory() {
     ProviderInventory host;
     host.cpu_core_count = 8;
+    host.cpu_core_ids = {0, 1, 2, 3, 8, 9, 10, 11};
     host.memory_bytes = 32'768;
     host.compute_resources.push_back(MakeComputeResource("cpu:0", ComputeKind::kCpu));
 
@@ -67,6 +69,8 @@ bool TestMergesProviderInventory() {
                  "collector should preserve node identity");
     ok &= Expect(result.node->cpu_core_count == 8 && result.node->memory_bytes == 32'768,
                  "collector should merge scalar host capacity");
+    ok &= Expect(result.node->cpu_core_ids == host.cpu_core_ids,
+                 "collector should preserve explicit host CPU IDs");
     ok &= Expect(result.node->compute_resources.size() == 2,
                  "collector should merge compute resources from multiple providers");
     return ok;
@@ -115,10 +119,25 @@ bool TestRejectsDuplicateResourceIds() {
                   "duplicate resource IDs should reject the complete inventory");
 }
 
+bool TestRejectsInvalidCpuIds() {
+    ProviderInventory host;
+    host.cpu_core_count = 4;
+    host.cpu_core_ids = {0, 1, 1, 3};
+    InventoryCollector collector("node-a", "127.0.0.1:8063");
+    collector.AddProvider(
+        std::make_unique<StaticProvider>("host", ProviderResult::Success(host)),
+        ProviderFailurePolicy::kRequired);
+    const auto result = collector.Collect();
+    return Expect(!result.ok() &&
+                      result.error.find("CPU core IDs") != std::string::npos,
+                  "duplicate CPU IDs should reject provider inventory");
+}
+
 } // namespace
 
 int main() {
-    const bool ok = TestMergesProviderInventory() && TestProviderFailurePolicies() && TestRejectsDuplicateResourceIds();
+    const bool ok = TestMergesProviderInventory() && TestProviderFailurePolicies() &&
+                    TestRejectsDuplicateResourceIds() && TestRejectsInvalidCpuIds();
     if (ok) {
         std::cout << "inventory_collector_test: PASS\n";
         return 0;

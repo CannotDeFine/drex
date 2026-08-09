@@ -11,6 +11,7 @@
 #include <system_error>
 #include <sys/utsname.h>
 #include <utility>
+#include <vector>
 
 namespace drex::agent {
 namespace {
@@ -37,12 +38,14 @@ bool ParseUint32(std::string_view text, std::uint32_t *value) {
     return true;
 }
 
-bool ParseOnlineCpuCount(std::string_view text, std::uint32_t *count, std::string *error) {
-    if (count == nullptr) {
+bool ParseOnlineCpuSet(std::string_view text,
+                       std::vector<std::uint32_t> *output_cpu_ids,
+                       std::string *error) {
+    if (output_cpu_ids == nullptr) {
         return false;
     }
 
-    std::set<std::uint32_t> cpu_ids;
+    std::set<std::uint32_t> parsed_cpu_ids;
     while (!text.empty()) {
         const std::size_t comma = text.find(',');
         const std::string_view token = Trim(text.substr(0, comma));
@@ -77,14 +80,15 @@ bool ParseOnlineCpuCount(std::string_view text, std::uint32_t *count, std::strin
 
         constexpr std::uint64_t kMaximumLogicalCpuCount = 1'048'576;
         const std::uint64_t range_size = static_cast<std::uint64_t>(last) - first + 1;
-        if (range_size > kMaximumLogicalCpuCount || cpu_ids.size() + range_size > kMaximumLogicalCpuCount) {
+        if (range_size > kMaximumLogicalCpuCount ||
+            parsed_cpu_ids.size() + range_size > kMaximumLogicalCpuCount) {
             if (error != nullptr) {
                 *error = "CPU online set is unreasonably large";
             }
             return false;
         }
         for (std::uint64_t cpu_id = first; cpu_id <= last; ++cpu_id) {
-            cpu_ids.insert(static_cast<std::uint32_t>(cpu_id));
+            parsed_cpu_ids.insert(static_cast<std::uint32_t>(cpu_id));
         }
         if (comma == std::string_view::npos) {
             break;
@@ -92,13 +96,13 @@ bool ParseOnlineCpuCount(std::string_view text, std::uint32_t *count, std::strin
         text.remove_prefix(comma + 1);
     }
 
-    if (cpu_ids.empty()) {
+    if (parsed_cpu_ids.empty()) {
         if (error != nullptr) {
             *error = "CPU online set contains no usable CPUs";
         }
         return false;
     }
-    *count = static_cast<std::uint32_t>(cpu_ids.size());
+    output_cpu_ids->assign(parsed_cpu_ids.begin(), parsed_cpu_ids.end());
     return true;
 }
 
@@ -208,10 +212,11 @@ ProviderResult LinuxCpuProvider::Discover() const {
     if (!ReadTextFile(options_.cpu_online_path, &online_cpus, &error)) {
         return ProviderResult::Failure(std::move(error));
     }
-    std::uint32_t cpu_count = 0;
-    if (!ParseOnlineCpuCount(Trim(online_cpus), &cpu_count, &error)) {
+    std::vector<std::uint32_t> cpu_ids;
+    if (!ParseOnlineCpuSet(Trim(online_cpus), &cpu_ids, &error)) {
         return ProviderResult::Failure(std::move(error));
     }
+    const auto cpu_count = static_cast<std::uint32_t>(cpu_ids.size());
 
     std::string memory_info;
     if (!ReadTextFile(options_.memory_info_path, &memory_info, &error)) {
@@ -251,6 +256,7 @@ ProviderResult LinuxCpuProvider::Discover() const {
 
     ProviderInventory inventory;
     inventory.cpu_core_count = cpu_count;
+    inventory.cpu_core_ids = std::move(cpu_ids);
     inventory.memory_bytes = memory_bytes;
     inventory.compute_resources.push_back(std::move(cpu));
     return ProviderResult::Success(std::move(inventory));

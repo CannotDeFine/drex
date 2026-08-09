@@ -1,12 +1,14 @@
 #include "agent/providers/linux_cpu_provider.h"
 
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
 #include <system_error>
 #include <unistd.h>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -76,6 +78,9 @@ bool TestDiscoversLinuxCpuInventory() {
     bool ok = true;
     ok &= Expect(result.ok(), "valid Linux CPU fixture should be discovered");
     ok &= Expect(result.inventory.cpu_core_count == 7, "CPU ranges should count online logical CPUs exactly");
+    ok &= Expect(result.inventory.cpu_core_ids ==
+                     std::vector<std::uint32_t>({0, 1, 2, 3, 8, 10, 11}),
+                 "CPU provider should preserve non-contiguous logical CPU IDs");
     ok &= Expect(result.inventory.memory_bytes == 32ULL * 1024 * 1024,
                  "MemTotal should convert from KiB to bytes");
     ok &= Expect(result.inventory.compute_resources.size() == 1,

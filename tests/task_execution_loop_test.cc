@@ -4,6 +4,7 @@
 #include "agent/node_command_runtime.h"
 #include "agent/task_result_outbox.h"
 #include "controller/controller_service.h"
+#include "tests/test_task_isolator.h"
 
 #include "drex/control/v1/controller.pb.h"
 
@@ -167,6 +168,7 @@ bool TestCpuTaskExecutionLoop(const std::filesystem::path &self) {
     outbox_options.state_directory = state_directory;
     outbox_options.retry_interval = 10ms;
     DurableTaskResultOutbox outbox(client, std::move(outbox_options));
+    drex::test::TestTaskIsolator task_isolator;
     ok &= Expect(outbox.Start(), "execution-loop result outbox should start");
     if (ok) {
         LocalProcessExecutorOptions executor_options;
@@ -174,6 +176,7 @@ bool TestCpuTaskExecutionLoop(const std::filesystem::path &self) {
         executor_options.executable_roots.push_back(self.parent_path());
         executor_options.termination_grace = 100ms;
         executor_options.reap_interval = 5ms;
+        executor_options.task_isolator = &task_isolator;
         executor_options.exit_observer =
             [&outbox](const drex::agent::ProcessExitEvent &event) {
                 std::string error;
@@ -223,6 +226,8 @@ bool TestCpuTaskExecutionLoop(const std::filesystem::path &self) {
     }
     ok &= Expect(WaitForEmptyOutbox(&outbox),
                  "Controller should acknowledge every durable process result");
+    ok &= Expect(task_isolator.requests.size() == 2,
+                 "every remotely launched CPU task should cross the isolation boundary");
     outbox.Stop();
 
     server.Stop(0);

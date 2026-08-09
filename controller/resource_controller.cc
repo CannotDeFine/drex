@@ -107,7 +107,9 @@ bool NetworkDescriptorEqual(const NetworkChannelDescriptor &left, const NetworkC
 bool NodeDescriptorEqual(const NodeDescriptor &left, const NodeDescriptor &right) {
     if (left.node_id != right.node_id || left.endpoint != right.endpoint ||
         left.accepts_tasks != right.accepts_tasks ||
-        left.cpu_core_count != right.cpu_core_count || left.memory_bytes != right.memory_bytes ||
+        left.cpu_core_count != right.cpu_core_count ||
+        left.cpu_core_ids != right.cpu_core_ids ||
+        left.memory_bytes != right.memory_bytes ||
         left.compute_resources.size() != right.compute_resources.size() ||
         left.network_channels.size() != right.network_channels.size()) {
         return false;
@@ -163,6 +165,16 @@ Status ResourceController::ValidateNode(const NodeDescriptor &node, const std::s
     }
     if (node.cpu_core_count == 0 && node.memory_bytes == 0 && node.compute_resources.empty() && node.network_channels.empty()) {
         return Status::Error(StatusCode::kInvalidArgument, "node must advertise at least one resource");
+    }
+    if (!node.cpu_core_ids.empty()) {
+        const std::set<std::uint32_t> cpu_core_ids(node.cpu_core_ids.begin(),
+                                                   node.cpu_core_ids.end());
+        if (cpu_core_ids.size() != node.cpu_core_ids.size() ||
+            cpu_core_ids.size() != node.cpu_core_count) {
+            return Status::Error(
+                StatusCode::kInvalidArgument,
+                "explicit CPU core IDs must be unique and match cpu_core_count");
+        }
     }
 
     std::set<std::string> resource_ids;
@@ -500,7 +512,19 @@ bool ResourceController::TryCreateAllocation(const NodeRecord &node, const TaskS
     candidate.node_id = node.descriptor.node_id;
     candidate.memory_bytes = task.memory_bytes;
 
-    for (std::uint32_t core = 0; core < node.descriptor.cpu_core_count && candidate.cpu_core_ids.size() < task.cpu_core_count; ++core) {
+    std::vector<std::uint32_t> candidate_cpu_ids =
+        node.descriptor.cpu_core_ids;
+    if (candidate_cpu_ids.empty()) {
+        candidate_cpu_ids.reserve(node.descriptor.cpu_core_count);
+        for (std::uint32_t core = 0; core < node.descriptor.cpu_core_count;
+             ++core) {
+            candidate_cpu_ids.push_back(core);
+        }
+    }
+    for (const std::uint32_t core : candidate_cpu_ids) {
+        if (candidate.cpu_core_ids.size() >= task.cpu_core_count) {
+            break;
+        }
         if (node.allocated_cpu_cores.find(core) == node.allocated_cpu_cores.end()) {
             candidate.cpu_core_ids.push_back(core);
         }

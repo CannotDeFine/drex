@@ -12,6 +12,7 @@ namespace drex::agent {
 
 struct ProviderInventory {
     std::optional<std::uint32_t> cpu_core_count;
+    std::vector<std::uint32_t> cpu_core_ids;
     std::optional<std::uint64_t> memory_bytes;
     std::vector<resource::ComputeResourceDescriptor> compute_resources;
     std::vector<resource::NetworkChannelDescriptor> network_channels;

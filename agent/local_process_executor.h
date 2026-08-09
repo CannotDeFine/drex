@@ -2,6 +2,7 @@
 
 #include "agent/node_command_runtime.h"
 #include "agent/scheduling/scheduling_backend.h"
+#include "agent/task_isolator.h"
 #include "common/resource_model.h"
 
 #include <chrono>
@@ -42,6 +43,7 @@ struct LocalProcessExecutorOptions {
     std::chrono::milliseconds termination_grace{1'000};
     std::chrono::milliseconds reap_interval{20};
     const SchedulingBackend *scheduling_backend{nullptr};
+    TaskIsolator *task_isolator{nullptr};
     UnixTimeSource unix_now_ms;
     ProcessExitObserver exit_observer;
 };
