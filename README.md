@@ -93,7 +93,3 @@ untrusted network.
 Standalone hardware experiments live under `application/`. They are not part
 of the DReX runtime and may require separate CUDA, TensorRT, DOCA, or XSched
 toolchains.
-
-## License
-
-See [LICENSE](LICENSE).
