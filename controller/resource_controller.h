@@ -54,6 +54,7 @@ enum class TaskState {
     kRunning,
     kSucceeded,
     kFailed,
+    kCanceling,
     kCanceled,
     kExpired,
 };

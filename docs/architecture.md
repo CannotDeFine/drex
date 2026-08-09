@@ -117,7 +117,8 @@ models, and every profile declares a low, medium, or high tier.
 
 ## Required invariants
 
-1. A successful allocation is released exactly once or expires by lease.
+1. A successful allocation is released exactly once after completion,
+   cancellation acknowledgement, or lease expiry.
 2. Controller accounting changes and allocation generations are monotonic.
 3. An agent starts work only for a valid allocation issued to that node.
 4. Assigned compute, CPU, and network resources are applied before user code

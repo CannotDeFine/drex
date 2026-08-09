@@ -75,10 +75,13 @@ queue and wakes a waiting poll.
 Delivery is at least once. Until `AckNodeCommand` succeeds, repeated polls
 return the same command ID and sequence. An identical acknowledgement is
 idempotent. Applying a launch moves the task to running; rejecting it fails the
-task and releases its allocation. A rejected cancellation remains queued for
-retry. Polls and acknowledgements from an Agent instance other than the current
-node owner are fenced. When a stale Agent is replaced, its unacknowledged node
-commands are retained and retargeted to the newly registered instance.
+task and releases its allocation. Canceling an allocated or running task first
+moves it to `TASK_STATE_CANCELING` and retains the allocation. An applied Agent
+acknowledgement then moves it to `TASK_STATE_CANCELED` and releases resources;
+a rejected cancellation remains queued for retry. Polls and acknowledgements
+from an Agent instance other than the current node owner are fenced. When a
+stale Agent is replaced, its unacknowledged node commands are retained and
+retargeted to the newly registered instance.
 
 The queue currently lives in Controller memory. The Agent command runtime can
 poll and acknowledge it through a replaceable executor boundary; an Ack retry
@@ -220,6 +223,10 @@ RPCs.
 wire fields. A process is mandatory for new submissions, so an older v1 Client
 that omits `TaskSpec.process` receives `ERROR_CODE_INVALID_ARGUMENT` and must be
 upgraded. Existing field numbers were not changed or reused.
+
+`TASK_STATE_CANCELING` is appended as enum value 8. Existing values retain
+their numbers. Clients must treat it as an active, non-terminal state and must
+not assume a cancellation request releases resources immediately.
 
 Application failures use stable values from `drex.control.v1.ErrorCode` in
 `brpc::Controller::ErrorCode()`. Clients must treat other values as bRPC or

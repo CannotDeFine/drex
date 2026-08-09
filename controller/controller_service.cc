@@ -155,6 +155,9 @@ Status ParseTaskState(api::TaskState input, TaskState *output) {
     case api::TASK_STATE_FAILED:
         *output = TaskState::kFailed;
         return Status::Ok();
+    case api::TASK_STATE_CANCELING:
+        *output = TaskState::kCanceling;
+        return Status::Ok();
     case api::TASK_STATE_CANCELED:
         *output = TaskState::kCanceled;
         return Status::Ok();
@@ -241,6 +244,8 @@ api::TaskState ToProto(TaskState input) {
         return api::TASK_STATE_SUCCEEDED;
     case TaskState::kFailed:
         return api::TASK_STATE_FAILED;
+    case TaskState::kCanceling:
+        return api::TASK_STATE_CANCELING;
     case TaskState::kCanceled:
         return api::TASK_STATE_CANCELED;
     case TaskState::kExpired:
@@ -978,6 +983,28 @@ void ControllerServiceImpl::AckNodeCommand(
         status = controller_.ReportTaskState(command.allocation.task_id,
                                              command.allocation.lease.generation, state,
                                              Now().monotonic, message);
+        if (!status.ok()) {
+            command_queue_.ReleaseAcknowledgement(command.command_id);
+            FailRpc(rpc_controller, status);
+            return;
+        }
+    } else {
+        const std::string message = request->message().empty()
+                                        ? "node cancellation applied"
+                                        : request->message();
+        status = controller_.ReportTaskState(command.allocation.task_id,
+                                             command.allocation.lease.generation,
+                                             TaskState::kCanceled, Now().monotonic,
+                                             message);
+        if (!status.ok()) {
+            const auto task = controller_.GetTask(command.allocation.task_id);
+            if (task.has_value() &&
+                task->last_allocation_generation ==
+                    command.allocation.lease.generation &&
+                task->state == TaskState::kExpired) {
+                status = Status::Ok();
+            }
+        }
         if (!status.ok()) {
             command_queue_.ReleaseAcknowledgement(command.command_id);
             FailRpc(rpc_controller, status);

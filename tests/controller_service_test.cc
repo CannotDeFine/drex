@@ -410,8 +410,9 @@ bool TestNodeCommandPullLifecycle() {
     service.CancelTask(&cancel_rpc, &cancel_request, &cancel_response, nullptr);
     waiting_poll.join();
     ok &= Expect(!cancel_rpc.Failed() &&
-                     cancel_response.task().state() == api::TASK_STATE_CANCELED,
-                 "client cancellation should update Controller task state");
+                     cancel_response.task().state() == api::TASK_STATE_CANCELING &&
+                     cancel_response.task().has_allocation(),
+                 "client cancellation should retain allocation while the Agent stops work");
     ok &= Expect(!cancellation_poll_rpc.Failed() &&
                      cancellation_commands.commands_size() == 1 &&
                      cancellation_commands.commands(0).has_cancel_task() &&
@@ -442,11 +443,35 @@ bool TestNodeCommandPullLifecycle() {
                          cancellation_commands.commands(0).command_id(),
                  "rejected cancellation should be redelivered unchanged");
 
+    api::SubmitTaskRequest held_submit =
+        MakeSubmitTaskRequest("pull-task-rejected");
+    held_submit.mutable_task()
+        ->mutable_resources()
+        ->mutable_compute_resources(0)
+        ->set_utilization_percent(60);
+    api::SubmitTaskResponse held_submit_response;
+    brpc::Controller held_submit_rpc;
+    service.SubmitTask(&held_submit_rpc, &held_submit, &held_submit_response,
+                       nullptr);
+    ok &= ExpectRpcError(held_submit_rpc, api::ERROR_CODE_RESOURCE_EXHAUSTED,
+                         "canceling task must retain capacity until Agent acknowledgement");
+
+    cancel_ack.set_result(api::NODE_COMMAND_RESULT_APPLIED);
+    api::AckNodeCommandResponse applied_cancel_response;
+    brpc::Controller applied_cancel_rpc;
+    service.AckNodeCommand(&applied_cancel_rpc, &cancel_ack, &applied_cancel_response,
+                           nullptr);
+    const auto canceled_task = controller.GetTask("pull-task-a");
+    ok &= Expect(!applied_cancel_rpc.Failed() && canceled_task.has_value() &&
+                     canceled_task->state == drex::controller::TaskState::kCanceled &&
+                     !canceled_task->allocation.has_value(),
+                 "applied cancellation should release allocation and remove the command");
+
     const auto heartbeat_b =
         controller.Heartbeat("node-b", "agent-instance-b", 2, monotonic_now);
     ok &= Expect(heartbeat_b.ok(), "second node should remain healthy during restart test");
     ok &= Expect(controller.MarkStaleNodes(monotonic_now, 1s) == 1,
-                 "only the silent first Agent instance should become stale");
+                 "only the idle first Agent instance should become stale");
     const api::RegisterNodeRequest replacement_a =
         MakeRegisterNodeRequest({"node-a", "agent-instance-a2", 8063, "gpu-0"});
     api::RegisterNodeResponse replacement_a_response;
@@ -454,34 +479,18 @@ bool TestNodeCommandPullLifecycle() {
     service.RegisterNode(&replacement_a_rpc, &replacement_a,
                          &replacement_a_response, nullptr);
     ok &= Expect(!replacement_a_rpc.Failed(),
-                 "replacement Agent should register after its predecessor becomes stale");
+                 "replacement Agent should register after allocation release");
 
-    api::PollNodeCommandsResponse replacement_commands;
-    brpc::Controller replacement_poll_rpc;
-    poll({"node-a", "agent-instance-a2", 8063, "gpu-0"}, 0,
-         &replacement_commands, &replacement_poll_rpc);
-    ok &= Expect(!replacement_poll_rpc.Failed() &&
-                     replacement_commands.commands_size() == 1 &&
-                     replacement_commands.commands(0).command_id() ==
-                         cancellation_commands.commands(0).command_id() &&
-                     replacement_commands.commands(0).agent_instance_id() ==
-                         "agent-instance-a2",
-                 "replacement Agent should inherit the node's pending cancellation");
+    api::PollNodeCommandsResponse replaced_instance_commands;
+    brpc::Controller replaced_instance_rpc;
+    poll({}, 0, &replaced_instance_commands, &replaced_instance_rpc);
+    ok &= ExpectRpcError(replaced_instance_rpc,
+                         api::ERROR_CODE_FAILED_PRECONDITION,
+                         "replaced Agent instance must be fenced from later commands");
 
-    cancel_ack.set_agent_instance_id("agent-instance-a2");
-    cancel_ack.set_result(api::NODE_COMMAND_RESULT_APPLIED);
-    api::AckNodeCommandResponse applied_cancel_response;
-    brpc::Controller applied_cancel_rpc;
-    service.AckNodeCommand(&applied_cancel_rpc, &cancel_ack, &applied_cancel_response,
-                           nullptr);
-    ok &= Expect(!applied_cancel_rpc.Failed(),
-                 "applied cancellation acknowledgement should remove the command");
-
-    const api::SubmitTaskRequest rejected_submit =
-        MakeSubmitTaskRequest("pull-task-rejected");
     api::SubmitTaskResponse rejected_submit_response;
     brpc::Controller rejected_submit_rpc;
-    service.SubmitTask(&rejected_submit_rpc, &rejected_submit,
+    service.SubmitTask(&rejected_submit_rpc, &held_submit,
                        &rejected_submit_response, nullptr);
     ok &= Expect(!rejected_submit_rpc.Failed(),
                  "released node capacity should accept another queued task");

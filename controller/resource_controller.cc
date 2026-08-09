@@ -336,6 +336,9 @@ bool ResourceController::CanReportTransition(TaskState from, TaskState to) {
     if (from == TaskState::kRunning) {
         return to == TaskState::kSucceeded || to == TaskState::kFailed || to == TaskState::kCanceled;
     }
+    if (from == TaskState::kCanceling) {
+        return to == TaskState::kCanceled;
+    }
     return false;
 }
 
@@ -735,8 +738,16 @@ Status ResourceController::CancelTask(const std::string &task_id, std::string me
     if (task->second.state == TaskState::kCanceled) {
         return Status::Ok();
     }
+    if (task->second.state == TaskState::kCanceling) {
+        return Status::Ok();
+    }
     if (IsTerminal(task->second.state)) {
         return Status::Error(StatusCode::kFailedPrecondition, "terminal task cannot be canceled");
+    }
+    if (task->second.allocation.has_value()) {
+        task->second.state = TaskState::kCanceling;
+        task->second.status_message = std::move(message);
+        return Status::Ok();
     }
     return FinishTask(&task->second, TaskState::kCanceled, std::move(message));
 }
