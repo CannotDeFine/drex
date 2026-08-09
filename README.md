@@ -190,6 +190,7 @@ allocation，不会在这条 CPU 闭环中启动 GPU 工作负载。未启用执
 - [本地进程执行器](docs/process-executor.md)
 - [任务结果 outbox](docs/task-result-outbox.md)
 - [Client CLI](docs/client.md)
+- [多节点 CPU 验收](docs/multi-node-acceptance.md)
 - [开发流程](docs/workflow.md)
 - [Git 规范](docs/git-guidelines.md)
 

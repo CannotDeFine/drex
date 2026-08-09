@@ -125,6 +125,23 @@ drex_enable_static_analysis(task_execution_loop_test)
 add_test(NAME task_execution_loop_test COMMAND task_execution_loop_test)
 set_tests_properties(task_execution_loop_test PROPERTIES TIMEOUT 15)
 
+add_executable(multi_node_execution_test
+    multi_node_execution_test.cc
+)
+target_link_libraries(multi_node_execution_test
+    PRIVATE
+        project_options
+        project_warnings
+        drex::agent_execution
+        drex::controller_service
+        ${BRPC_LIB}
+        ${BRPC_DEPS}
+)
+drex_enable_static_analysis(multi_node_execution_test)
+
+add_test(NAME multi_node_execution_test COMMAND multi_node_execution_test)
+set_tests_properties(multi_node_execution_test PROPERTIES TIMEOUT 20)
+
 add_executable(client_command_test
     client_command_test.cc
 )

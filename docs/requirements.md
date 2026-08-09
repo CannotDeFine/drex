@@ -116,7 +116,8 @@ results.
 9. Explicit CPU execution composition and end-to-end task lifecycle closure.
 10. User Client for remote submission, lookup, cancellation, and waiting.
 11. cgroup v2 CPU, memory, descendant, and PID resource enforcement.
-12. Authentication, workload credentials, device isolation, and XSched readiness.
-13. Network topology graph and multi-node scheduling.
-14. Additional real providers and hardware-specific enforcement as devices
+12. Repeatable two-Agent CPU execution, failure, and replacement acceptance.
+13. Authentication, workload credentials, device isolation, and XSched readiness.
+14. Network topology graph and multi-node scheduling.
+15. Additional real providers and hardware-specific enforcement as devices
    become available.
