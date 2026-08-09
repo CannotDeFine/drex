@@ -7,10 +7,10 @@ Client can run on a different host from every device Agent. It never chooses or
 contacts a device node directly: the Controller selects a healthy Agent, and
 that Agent pulls the launch or cancellation command.
 
-All commands accept `--controller_address`, `--rpc_timeout_ms`, and
-`--rpc_max_retry`. The default Controller address is `127.0.0.1:8070`. DReX
-currently has no transport authentication, so these endpoints must remain on a
-trusted network.
+All commands accept `--controller_address`, `--rpc_timeout_ms`,
+`--rpc_max_retry`, and `--output`. The default Controller address is
+`127.0.0.1:8070`. DReX currently has no transport authentication, so these
+endpoints must remain on a trusted network.
 
 ## Submit
 
@@ -50,6 +50,27 @@ When capacity is temporarily unavailable, `submit` succeeds with
 `TASK_STATE_PENDING`; the Controller schedules it automatically after a node or
 capacity becomes available.
 
+## Pool status
+
+Inspect every node and retained task known to the Controller:
+
+```bash
+drex-client nodes --controller_address=10.0.0.10:8070 --output=table
+drex-client tasks --controller_address=10.0.0.10:8070 --output=table
+```
+
+`nodes` returns a `ListNodesResponse`. Each record includes the stable node ID,
+advertised endpoint, inventory, heartbeat health, admission state, owning Agent
+instance, and any workload health error reported by the Agent. A healthy node
+with `accepts_tasks=false` is visible but excluded from new placement; inspect
+`workload_health_error` for the drain reason.
+
+`tasks` returns a `ListTasksResponse` containing active tasks and the bounded
+terminal-task history retained by the in-memory Controller. Records are ordered
+by stable ID. These initial list operations are unfiltered and unpaginated;
+they are intended for the current private resource-pool deployment rather than
+an unbounded durable history.
+
 ## Query, cancel, and wait
 
 ```bash
@@ -74,10 +95,29 @@ command delivery, and the fail-closed renewal window.
 
 ## Output and exit status
 
-Every successful RPC writes the complete `TaskRecord` as protobuf JSON to
-standard output using protobuf `snake_case` field names such as
-`allocation.node_id`. Diagnostics go to standard error. The command exit
-statuses are stable for scripting:
+`--output=auto` is the default. On a terminal it writes a compact DReX operator
+panel with a resource-pool summary, borderless aligned columns, and semantic
+colors for health, admission, and task state. Secondary heartbeat, diagnostic,
+and status information is indented below its node or task instead of widening
+the main table. It writes the complete protobuf JSON response when output is
+redirected or captured by a script. Operators can force `--output=table`;
+automation should force `--output=json` so its contract does not depend on the
+terminal. Set `NO_COLOR` or use a non-interactive terminal to disable ANSI
+colors; the table layout remains readable.
+
+JSON uses protobuf `snake_case` field names such as `allocation.node_id` and
+`workload_health_error`. Task operations write a `TaskRecord`; `nodes` and
+`tasks` write their complete list response objects. The table view summarizes
+node health, admission, capacity, heartbeat and diagnostics, or task state,
+placement, resources, lease and status. Long cells are bounded for terminal
+readability; use JSON whenever every field or complete text is required.
+In the node panel, `CAPACITY` is the Agent's host CPU-core and memory capacity;
+`DEVICES` counts its published heterogeneous compute-resource descriptors, such
+as `CPU x1, GPU x1`. Device models, profiles, tiers, capacities, and resource
+IDs remain available in JSON rather than being compressed into the table.
+
+Diagnostics go to standard error. The command exit statuses are stable for
+scripting:
 
 | Status | Meaning |
 | --- | --- |
@@ -86,7 +126,7 @@ statuses are stable for scripting:
 | 2 | Controller application error or bRPC transport failure. |
 | 3 | `wait` observed failed, canceled, or expired. |
 | 4 | `wait` reached its overall timeout. |
-| 5 | The task response could not be serialized or written. |
+| 5 | The Controller response could not be serialized or written. |
 
 Controller application errors include their stable numeric
 `drex.control.v1.ErrorCode`. Transport errors use bRPC or operating-system error

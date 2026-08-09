@@ -14,11 +14,14 @@ using drex::client::ClientCommand;
 using drex::client::ClientCommandInput;
 using drex::client::ClientCommandKind;
 using drex::client::ClientExitCode;
+using drex::client::ClientOutputFormat;
 using drex::client::ControllerCallStatus;
 using drex::client::ControllerClient;
+using drex::client::NodeListCallResult;
 using drex::client::ParseClientCommand;
 using drex::client::RunClientCommand;
 using drex::client::TaskCallResult;
+using drex::client::TaskListCallResult;
 
 bool Expect(bool condition, const std::string &message) {
     if (!condition) {
@@ -53,6 +56,16 @@ class FakeControllerClient final : public ControllerClient {
         return fallback_get_result;
     }
 
+    NodeListCallResult ListNodes() override {
+        ++list_nodes_calls;
+        return node_list_result;
+    }
+
+    TaskListCallResult ListTasks() override {
+        ++list_tasks_calls;
+        return task_list_result;
+    }
+
     TaskCallResult CancelTask(const std::string &task_id) override {
         ++cancel_calls;
         last_task_id = task_id;
@@ -60,13 +73,17 @@ class FakeControllerClient final : public ControllerClient {
     }
 
     std::size_t submit_calls{0};
+    std::size_t list_nodes_calls{0};
     std::size_t get_calls{0};
+    std::size_t list_tasks_calls{0};
     std::size_t cancel_calls{0};
     std::string last_task_id;
     api::SubmitTaskRequest submitted;
     TaskCallResult submit_result;
     TaskCallResult cancel_result;
     TaskCallResult fallback_get_result;
+    NodeListCallResult node_list_result;
+    TaskListCallResult task_list_result;
     std::deque<TaskCallResult> get_results;
 };
 
@@ -154,6 +171,101 @@ bool TestParsingFailures() {
     input.cpu_core_count = 1;
     ok &= Expect(!ParseClientCommand(input).ok(),
                  "lookup commands should reject process arguments");
+
+    input.positional_arguments = {"nodes", "unexpected"};
+    ok &= Expect(!ParseClientCommand(input).ok(),
+                 "list commands should reject positional arguments");
+
+    input.positional_arguments = {"nodes"};
+    input.output_format = "yaml";
+    ok &= Expect(!ParseClientCommand(input).ok(),
+                 "unknown output formats should be rejected locally");
+    return ok;
+}
+
+bool TestPoolStatusCommands() {
+    ClientCommandInput nodes_input;
+    nodes_input.positional_arguments = {"nodes"};
+    nodes_input.output_format = "table";
+    nodes_input.rich_output = true;
+    const auto nodes = ParseClientCommand(nodes_input);
+    ClientCommandInput tasks_input;
+    tasks_input.positional_arguments = {"tasks"};
+    const auto tasks = ParseClientCommand(tasks_input);
+    bool ok = Expect(nodes.ok() && tasks.ok() &&
+                         nodes.command->kind == ClientCommandKind::kNodes &&
+                         tasks.command->kind == ClientCommandKind::kTasks &&
+                         nodes.command->output_format ==
+                             ClientOutputFormat::kTable &&
+                         nodes.command->rich_output &&
+                         tasks.command->output_format ==
+                             ClientOutputFormat::kJson &&
+                         !tasks.command->rich_output,
+                     "pool status commands should preserve their output format");
+    if (!nodes.ok() || !tasks.ok()) {
+        return false;
+    }
+
+    FakeControllerClient client;
+    auto *node = client.node_list_result.response.add_nodes();
+    node->mutable_node()->set_node_id("node-a");
+    node->mutable_node()->set_accepts_tasks(false);
+    node->mutable_node()->set_cpu_core_count(8);
+    node->mutable_node()->set_memory_bytes(16ULL * 1'024 * 1'024 * 1'024);
+    node->mutable_node()->add_compute_resources()->set_kind(
+        api::COMPUTE_KIND_GPU);
+    node->set_health(api::NODE_HEALTH_HEALTHY);
+    node->set_workload_health_error("task isolation cleanup is blocked");
+    auto *task = client.task_list_result.response.add_tasks();
+    task->mutable_spec()->set_task_id("task-a");
+    task->mutable_spec()->mutable_resources()->set_cpu_core_count(2);
+    task->mutable_spec()->mutable_resources()->set_memory_bytes(
+        4ULL * 1'024 * 1'024 * 1'024);
+    task->set_state(api::TASK_STATE_PENDING);
+    task->set_status_message("waiting for compatible capacity");
+
+    std::ostringstream output;
+    std::ostringstream error;
+    ok &= Expect(RunClientCommand(client, *nodes.command, output, error) ==
+                         ClientExitCode::kSuccess &&
+                     client.list_nodes_calls == 1 &&
+                     output.str().find("DReX // RESOURCE POOL / NODES") !=
+                         std::string::npos &&
+                     output.str().find("\033[1;36m") != std::string::npos &&
+                     output.str().find("1 total  |  1 healthy") !=
+                         std::string::npos &&
+                     output.str().find("draining") != std::string::npos &&
+                     output.str().find("CAPACITY") != std::string::npos &&
+                     output.str().find("DEVICES") != std::string::npos &&
+                     output.str().find("GPU x1") != std::string::npos &&
+                     output.str().find("task isolation cleanup") !=
+                         std::string::npos,
+                 "nodes should expose a compact operator table");
+    output.str({});
+    output.clear();
+    ok &= Expect(RunClientCommand(client, *tasks.command, output, error) ==
+                         ClientExitCode::kSuccess &&
+                     client.list_tasks_calls == 1 &&
+                     output.str().find("\"task_id\": \"task-a\"") !=
+                         std::string::npos &&
+                     error.str().empty(),
+                 "tasks should expose the Controller task inventory");
+    output.str({});
+    output.clear();
+    ClientCommand table_tasks = *tasks.command;
+    table_tasks.output_format = ClientOutputFormat::kTable;
+    ok &= Expect(RunClientCommand(client, table_tasks, output, error) ==
+                         ClientExitCode::kSuccess &&
+                     output.str().find("DReX // RESOURCE POOL / TASKS") !=
+                         std::string::npos &&
+                     output.str().find("━━━━") != std::string::npos &&
+                     output.str().find("\033[") == std::string::npos &&
+                     output.str().find("pending") != std::string::npos &&
+                     output.str().find("2 cores / 4.0 GiB") !=
+                         std::string::npos &&
+                     output.str().find("waiting for compatible capacity") !=
+                         std::string::npos,
+                 "tasks should expose a compact operator table");
     return ok;
 }
 
@@ -225,7 +337,8 @@ bool TestRpcFailure() {
 
 int main() {
     if (TestSubmitParsingAndExecution() && TestParsingFailures() &&
-        TestLookupCancelAndWait() && TestRpcFailure()) {
+        TestPoolStatusCommands() && TestLookupCancelAndWait() &&
+        TestRpcFailure()) {
         std::cout << "client_command_test: PASS\n";
         return 0;
     }

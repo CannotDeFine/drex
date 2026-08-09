@@ -1,11 +1,16 @@
 #include "controller/controller_service.h"
 #include "controller/resource_controller.h"
+#include "common/runtime_log.h"
 
 #include <absl/flags/flag.h>
 #include <absl/flags/parse.h>
+#include <absl/flags/usage.h>
+#include <absl/log/absl_log.h>
 #include <absl/log/initialize.h>
 
 #include <brpc/server.h>
+
+#include <butil/logging.h>
 
 #include <chrono>
 #include <condition_variable>
@@ -13,13 +18,22 @@
 #include <iostream>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 
 ABSL_FLAG(std::string, listen_address, "0.0.0.0:8070", "Controller bRPC listen address.");
 ABSL_FLAG(std::int64_t, heartbeat_timeout_ms, 15'000, "Time without a heartbeat before a node becomes stale.");
 ABSL_FLAG(std::int64_t, maintenance_interval_ms, 1'000, "Controller lease and node-health sweep interval.");
+ABSL_FLAG(bool, verbose_brpc_logs, false,
+          "Show informational logs emitted by the bRPC runtime.");
 
 namespace {
+
+constexpr std::string_view kUsage = R"(drex-controller manages one DReX resource pool.
+
+Agents register inventory and pull task commands from this bRPC endpoint.
+Clients use the same endpoint to submit and manage remote tasks.
+)";
 
 struct MaintenanceLoopOptions {
     std::chrono::milliseconds heartbeat_timeout;
@@ -91,17 +105,24 @@ bool RunController(const std::string &listen_address, std::chrono::milliseconds 
 
     MaintenanceLoop maintenance(
         service, {heartbeat_timeout, maintenance_interval});
-    std::cout << "drex-controller listening on " << listen_address << " using bRPC\n";
+    ABSL_LOG(INFO) << "server.started listen=" << listen_address;
     server.RunUntilAskedToQuit();
+    ABSL_LOG(INFO) << "server.shutdown_requested";
     maintenance.Stop();
+    ABSL_LOG(INFO) << "server.stopped";
     return true;
 }
 
 } // namespace
 
 int main(int argc, char **argv) {
+    absl::SetProgramUsageMessage(std::string(kUsage));
     absl::ParseCommandLine(argc, argv);
     absl::InitializeLog();
+    [[maybe_unused]] drex::logging::RuntimeLogSession runtime_log("controller");
+    logging::SetMinLogLevel(absl::GetFlag(FLAGS_verbose_brpc_logs)
+                                ? logging::BLOG_INFO
+                                : logging::BLOG_WARNING);
 
     const std::string listen_address = absl::GetFlag(FLAGS_listen_address);
     const std::int64_t heartbeat_timeout_ms = absl::GetFlag(FLAGS_heartbeat_timeout_ms);

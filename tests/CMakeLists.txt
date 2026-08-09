@@ -6,6 +6,34 @@ add_test(
 )
 set_tests_properties(console_ui_test PROPERTIES TIMEOUT 5)
 
+add_test(
+    NAME command_help_test
+    COMMAND
+        ${CMAKE_CURRENT_SOURCE_DIR}/command_help_test.sh
+        $<TARGET_FILE:drex_controller>
+        "manages one DReX resource pool"
+        $<TARGET_FILE:drex_agent>
+        "runs on one DReX device node"
+        $<TARGET_FILE:drex_client>
+        "controls tasks through the bRPC Controller"
+)
+set_tests_properties(command_help_test PROPERTIES TIMEOUT 5)
+
+add_executable(runtime_log_test
+    runtime_log_test.cc
+)
+target_link_libraries(runtime_log_test
+    PRIVATE
+        project_options
+        project_warnings
+        drex::runtime_log
+        ${ABSL_LIBRARIES}
+)
+drex_enable_static_analysis(runtime_log_test)
+
+add_test(NAME runtime_log_test COMMAND runtime_log_test)
+set_tests_properties(runtime_log_test PROPERTIES TIMEOUT 5)
+
 add_executable(resource_controller_test
     resource_controller_test.cc
 )

@@ -91,9 +91,10 @@ accelerator enforcement, and network enforcement remain future slices:
 Clients submit declarative task and resource requirements to the controller.
 They do not choose a worker, mutate controller accounting directly, or rely on
 an inbound connection to a worker. The production `drex-client` uses the same
-versioned bRPC Controller API for submission, lookup, cancellation, and task
-waiting. Submitted executable and working-directory paths are interpreted by
-the selected Agent and must satisfy that Agent's configured policy roots.
+versioned bRPC Controller API for submission, node and task inventory queries,
+single-task lookup, cancellation, and task waiting. Submitted executable and
+working-directory paths are interpreted by the selected Agent and must satisfy
+that Agent's configured policy roots.
 
 ### Scheduling adapters
 
@@ -178,8 +179,9 @@ must not be restored alongside the target architecture.
 The first controller runtime is implemented in `controller/`. It combines an
 in-memory, thread-safe domain core with a bRPC adapter for the public
 `drex.control.v1.ControllerService` contract. The `drex-controller` process
-serves node registration and heartbeats, task submission and lookup, lease
-renewal, cancellation, agent task-state reports, and per-node command polling.
+serves node registration and heartbeats, node and task inventory queries, task
+submission and lookup, lease renewal, cancellation, agent task-state reports,
+and per-node command polling.
 Launch commands remain pending until acknowledged and are redelivered with a
 stable ID and sequence. Cancellation wakes the target node's long poll. A
 maintenance loop marks silent nodes stale and expires allocation leases.
@@ -188,10 +190,13 @@ release, command acknowledgement, and maintenance sweeps.
 
 The first user Client is implemented in `client/`. Its reusable bRPC adapter
 preserves stable Controller error codes, while `drex-client` provides submit,
-get, cancel, and wait commands. The CLI preserves process arguments as an argv
-vector, emits complete task records as protobuf JSON, and returns distinct exit
-codes for RPC failure, unsuccessful task completion, and wait timeout. It does
-not contact Agents directly or renew a task lease while waiting.
+nodes, get, tasks, cancel, and wait commands. The CLI preserves process
+arguments as an argv vector, selects a compact operator table on a terminal and
+a complete protobuf JSON response when redirected. The operator view uses a
+compact, borderless DReX status panel with semantic color only on interactive
+terminals. The Client returns distinct exit codes for RPC failure, unsuccessful
+task completion, and wait timeout. It does not contact Agents directly or renew
+a task lease while waiting.
 
 The Agent command runtime uses a separate thread from heartbeats to perform the
 long poll, dispatch commands through a replaceable executor, and acknowledge

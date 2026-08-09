@@ -20,6 +20,14 @@ TaskCallResult Unavailable(const std::string &message) {
     return {ControllerCallStatus::Failure(-1, message), {}};
 }
 
+NodeListCallResult UnavailableNodeList(const std::string &message) {
+    return {ControllerCallStatus::Failure(-1, message), {}};
+}
+
+TaskListCallResult UnavailableTaskList(const std::string &message) {
+    return {ControllerCallStatus::Failure(-1, message), {}};
+}
+
 TaskCallResult MissingTaskResponse() {
     return {ControllerCallStatus::Failure(api::ERROR_CODE_INTERNAL,
                                           "Controller returned an empty task response"),
@@ -105,6 +113,40 @@ TaskCallResult BrpcControllerClient::GetTask(const std::string &task_id) {
         return MissingTaskResponse();
     }
     return {std::move(call), std::move(*response.mutable_task())};
+}
+
+NodeListCallResult BrpcControllerClient::ListNodes() {
+    if (!ready()) {
+        return UnavailableNodeList(initialization_error_);
+    }
+
+    api::ListNodesRequest request;
+    api::ListNodesResponse response;
+    brpc::Controller rpc;
+    api::ControllerService_Stub stub(&channel_);
+    stub.ListNodes(&rpc, &request, &response, nullptr);
+    ControllerCallStatus call = RpcStatus(rpc);
+    if (!call.ok()) {
+        return {std::move(call), {}};
+    }
+    return {std::move(call), std::move(response)};
+}
+
+TaskListCallResult BrpcControllerClient::ListTasks() {
+    if (!ready()) {
+        return UnavailableTaskList(initialization_error_);
+    }
+
+    api::ListTasksRequest request;
+    api::ListTasksResponse response;
+    brpc::Controller rpc;
+    api::ControllerService_Stub stub(&channel_);
+    stub.ListTasks(&rpc, &request, &response, nullptr);
+    ControllerCallStatus call = RpcStatus(rpc);
+    if (!call.ok()) {
+        return {std::move(call), {}};
+    }
+    return {std::move(call), std::move(response)};
 }
 
 TaskCallResult BrpcControllerClient::CancelTask(const std::string &task_id) {

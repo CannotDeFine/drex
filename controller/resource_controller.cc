@@ -943,21 +943,35 @@ std::optional<NodeSnapshot> ResourceController::GetNode(const std::string &node_
     if (node == nodes_.end()) {
         return std::nullopt;
     }
+    return MakeNodeSnapshot(node->second);
+}
 
+std::vector<NodeSnapshot> ResourceController::ListNodes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<NodeSnapshot> snapshots;
+    snapshots.reserve(nodes_.size());
+    for (const auto &[node_id, node] : nodes_) {
+        (void)node_id;
+        snapshots.push_back(MakeNodeSnapshot(node));
+    }
+    return snapshots;
+}
+
+NodeSnapshot ResourceController::MakeNodeSnapshot(const NodeRecord &node) {
     NodeSnapshot snapshot;
-    snapshot.descriptor = node->second.descriptor;
-    snapshot.agent_instance_id = node->second.agent_instance_id;
-    snapshot.health = node->second.health;
-    snapshot.heartbeat_generation = node->second.heartbeat_generation;
-    snapshot.last_heartbeat = node->second.last_heartbeat;
-    snapshot.used_cpu_core_count = static_cast<std::uint32_t>(node->second.allocated_cpu_cores.size());
-    snapshot.used_memory_bytes = node->second.used_memory_bytes;
-    snapshot.workload_health_error = node->second.workload_health_error;
-    for (const auto &[resource_id, resource] : node->second.compute_resources) {
+    snapshot.descriptor = node.descriptor;
+    snapshot.agent_instance_id = node.agent_instance_id;
+    snapshot.health = node.health;
+    snapshot.heartbeat_generation = node.heartbeat_generation;
+    snapshot.last_heartbeat = node.last_heartbeat;
+    snapshot.used_cpu_core_count = static_cast<std::uint32_t>(node.allocated_cpu_cores.size());
+    snapshot.used_memory_bytes = node.used_memory_bytes;
+    snapshot.workload_health_error = node.workload_health_error;
+    for (const auto &[resource_id, resource] : node.compute_resources) {
         (void)resource_id;
         snapshot.compute_resources.push_back(ComputeResourceSnapshot{resource.descriptor, resource.used});
     }
-    for (const auto &[channel_id, channel] : node->second.network_channels) {
+    for (const auto &[channel_id, channel] : node.network_channels) {
         (void)channel_id;
         snapshot.network_channels.push_back(NetworkChannelSnapshot{channel.descriptor, channel.used_bandwidth_mbps});
     }
@@ -970,12 +984,24 @@ std::optional<TaskSnapshot> ResourceController::GetTask(const std::string &task_
     if (task == tasks_.end()) {
         return std::nullopt;
     }
-    return TaskSnapshot{task->second.spec,
-                        task->second.state,
-                        task->second.allocation,
-                        task->second.last_allocation_generation,
-                        task->second.lease_duration,
-                        task->second.status_message};
+    return MakeTaskSnapshot(task->second);
+}
+
+std::vector<TaskSnapshot> ResourceController::ListTasks() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<TaskSnapshot> snapshots;
+    snapshots.reserve(tasks_.size());
+    for (const auto &[task_id, task] : tasks_) {
+        (void)task_id;
+        snapshots.push_back(MakeTaskSnapshot(task));
+    }
+    return snapshots;
+}
+
+TaskSnapshot ResourceController::MakeTaskSnapshot(const TaskRecord &task) {
+    return TaskSnapshot{task.spec, task.state, task.allocation,
+                        task.last_allocation_generation, task.lease_duration,
+                        task.status_message};
 }
 
 } // namespace drex::controller

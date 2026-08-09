@@ -28,6 +28,10 @@ real cgroup v2 capability probe before registering as execution capable.
   argument, such as `/usr/bin/sleep`, and include it in each Agent's configured
   executable root.
 
+Before deployment, use `drex-controller --helpfull`, `drex-agent --helpfull`,
+and `drex-client --helpfull` to inspect the flags supported by the exact binary
+revision installed on each host.
+
 Start the Controller on its host:
 
 ```sh
@@ -57,6 +61,16 @@ directories, and cgroup roots are node-local and must not be shared:
 
 Use `cpu-node-b`, the second host address, its own state directory, and its own
 delegated cgroup root for the second Agent.
+
+From the Client host, confirm that both Agents are visible and accepting work:
+
+```sh
+drex-client nodes --controller_address=10.0.0.10:8070
+```
+
+Investigate `health`, `accepts_tasks`, and `workload_health_error` before
+submitting work. During later steps, `drex-client tasks` provides a pool-wide
+view without contacting either Agent directly.
 
 ## Automated pool smoke test
 

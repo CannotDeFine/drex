@@ -24,13 +24,25 @@ struct TaskCallResult {
     ::drex::control::v1::TaskRecord task;
 };
 
+struct NodeListCallResult {
+    ControllerCallStatus call;
+    ::drex::control::v1::ListNodesResponse response;
+};
+
+struct TaskListCallResult {
+    ControllerCallStatus call;
+    ::drex::control::v1::ListTasksResponse response;
+};
+
 class ControllerClient {
   public:
     virtual ~ControllerClient() = default;
 
     [[nodiscard]] virtual TaskCallResult SubmitTask(
         const ::drex::control::v1::SubmitTaskRequest &request) = 0;
+    [[nodiscard]] virtual NodeListCallResult ListNodes() = 0;
     [[nodiscard]] virtual TaskCallResult GetTask(const std::string &task_id) = 0;
+    [[nodiscard]] virtual TaskListCallResult ListTasks() = 0;
     [[nodiscard]] virtual TaskCallResult CancelTask(const std::string &task_id) = 0;
 };
 
@@ -49,7 +61,9 @@ class BrpcControllerClient final : public ControllerClient {
 
     [[nodiscard]] TaskCallResult SubmitTask(
         const ::drex::control::v1::SubmitTaskRequest &request) override;
+    [[nodiscard]] NodeListCallResult ListNodes() override;
     [[nodiscard]] TaskCallResult GetTask(const std::string &task_id) override;
+    [[nodiscard]] TaskListCallResult ListTasks() override;
     [[nodiscard]] TaskCallResult CancelTask(const std::string &task_id) override;
 
   private:

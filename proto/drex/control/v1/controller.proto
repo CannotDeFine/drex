@@ -11,8 +11,10 @@ option cc_generic_services = true;
 service ControllerService {
     rpc RegisterNode(RegisterNodeRequest) returns (RegisterNodeResponse);
     rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+    rpc ListNodes(ListNodesRequest) returns (ListNodesResponse);
     rpc SubmitTask(SubmitTaskRequest) returns (SubmitTaskResponse);
     rpc GetTask(GetTaskRequest) returns (GetTaskResponse);
+    rpc ListTasks(ListTasksRequest) returns (ListTasksResponse);
     rpc CancelTask(CancelTaskRequest) returns (CancelTaskResponse);
     rpc RenewLease(RenewLeaseRequest) returns (RenewLeaseResponse);
     rpc ReportTaskState(ReportTaskStateRequest) returns (ReportTaskStateResponse);
@@ -264,6 +266,12 @@ message HeartbeatResponse {
     NodeRecord node = 1;
 }
 
+message ListNodesRequest {}
+
+message ListNodesResponse {
+    repeated NodeRecord nodes = 1;
+}
+
 message SubmitTaskRequest {
     TaskSpec task = 1;
     uint64 lease_duration_ms = 2;
@@ -279,6 +287,12 @@ message GetTaskRequest {
 
 message GetTaskResponse {
     TaskRecord task = 1;
+}
+
+message ListTasksRequest {}
+
+message ListTasksResponse {
+    repeated TaskRecord tasks = 1;
 }
 
 message CancelTaskRequest {

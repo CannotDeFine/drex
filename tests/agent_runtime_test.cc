@@ -189,6 +189,39 @@ bool TestSessionReconcilesAdmissionChanges() {
     return ok;
 }
 
+bool TestRuntimePreservesMutableObserverState() {
+    ScriptedControllerClient client;
+    AgentSession session(
+        MakeNode("observer-node", "127.0.0.1:8063", "gpu-observer"),
+        "observer-instance", client);
+    std::mutex observer_mutex;
+    std::condition_variable observer_wakeup;
+    std::vector<int> observed_counts;
+    AgentRuntimeOptions options;
+    options.heartbeat_interval = 1ms;
+    options.retry_interval = 1ms;
+    AgentRuntime runtime(
+        session, options,
+        [count = 0, &observer_mutex, &observer_wakeup,
+         &observed_counts](const auto &) mutable {
+            std::lock_guard<std::mutex> lock(observer_mutex);
+            observed_counts.push_back(++count);
+            observer_wakeup.notify_one();
+        });
+    if (!Expect(runtime.Start(), "observer runtime should start")) {
+        return false;
+    }
+    {
+        std::unique_lock<std::mutex> lock(observer_mutex);
+        observer_wakeup.wait_for(lock, 1s,
+                                 [&]() { return observed_counts.size() >= 2; });
+    }
+    runtime.Stop();
+    return Expect(observed_counts.size() >= 2 && observed_counts[0] == 1 &&
+                      observed_counts[1] == 2,
+                  "runtime should not reset mutable observer state between steps");
+}
+
 bool TestRuntimeStatusAndReachableAgentService() {
     ScriptedControllerClient client;
     client.registration_results.push_back(ControllerCallResult::Failure(111, "Controller unavailable"));
@@ -444,6 +477,7 @@ int main() {
     const bool ok =
         TestSessionRetriesAndControllerRestart() &&
         TestSessionReconcilesAdmissionChanges() &&
+        TestRuntimePreservesMutableObserverState() &&
         TestRuntimeStatusAndReachableAgentService() &&
         TestTwoDeviceAgentsUseOneController() && TestTaskStateReportingOverBrpc();
     if (ok) {

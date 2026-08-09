@@ -15,15 +15,24 @@ namespace drex::client {
 
 enum class ClientCommandKind {
     kSubmit,
+    kNodes,
     kGet,
+    kTasks,
     kCancel,
     kWait,
+};
+
+enum class ClientOutputFormat {
+    kJson,
+    kTable,
 };
 
 struct ClientCommand {
     ClientCommandKind kind{ClientCommandKind::kGet};
     ::drex::control::v1::SubmitTaskRequest submit_request;
     std::string task_id;
+    ClientOutputFormat output_format{ClientOutputFormat::kJson};
+    bool rich_output{false};
     std::chrono::milliseconds poll_interval{500};
     std::chrono::milliseconds wait_timeout{60'000};
 };
@@ -33,6 +42,8 @@ struct ClientCommandInput {
     std::string task_id;
     std::string working_directory;
     std::map<std::string, std::string> environment;
+    std::string output_format{"json"};
+    bool rich_output{false};
     std::int64_t cpu_core_count{1};
     std::uint64_t memory_bytes{0};
     std::int64_t lease_duration_ms{30'000};

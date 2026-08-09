@@ -7,6 +7,7 @@
 #include <absl/log/initialize.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <iterator>
 #include <map>
@@ -15,12 +16,17 @@
 #include <utility>
 #include <vector>
 
+#include <unistd.h>
+
 ABSL_FLAG(std::string, controller_address, "127.0.0.1:8070",
           "Controller bRPC address.");
 ABSL_FLAG(std::int32_t, rpc_timeout_ms, 3'000,
           "Timeout for each Controller RPC.");
 ABSL_FLAG(std::int32_t, rpc_max_retry, 0,
           "Maximum bRPC transport retries per call.");
+ABSL_FLAG(std::string, output, "auto",
+          "Response format: auto, table, or json. Auto uses a table on a "
+          "terminal and JSON when redirected.");
 ABSL_FLAG(std::string, task_id, "", "Stable task identifier.");
 ABSL_FLAG(std::string, working_directory, "",
           "Absolute task working directory on the selected Agent.");
@@ -43,13 +49,22 @@ constexpr std::string_view kUsage = R"(drex-client controls tasks through the bR
 
 Commands:
   drex-client submit --task_id=ID --working_directory=/path [flags] -- /absolute/program [args...]
+  drex-client nodes [flags]
   drex-client get --task_id=ID [flags]
+  drex-client tasks [flags]
   drex-client cancel --task_id=ID [flags]
   drex-client wait --task_id=ID [flags]
 
-Task responses are written as protobuf JSON. Use -- before a submitted
-executable when any process argument begins with '-'.
+Use --output=table for an operator view or --output=json for stable machine
+input. The default selects table on a terminal and JSON when redirected. Use --
+before a submitted executable when any process argument begins with '-'.
 )";
+
+bool RichTerminalOutput() {
+    const char *term = std::getenv("TERM");
+    return isatty(STDOUT_FILENO) != 0 && std::getenv("NO_COLOR") == nullptr &&
+           term != nullptr && std::string_view(term) != "dumb";
+}
 
 bool ParseEnvironment(const std::vector<std::string> &entries,
                       std::map<std::string, std::string> *environment,
@@ -78,6 +93,11 @@ drex::client::ClientCommandInput MakeCommandInput(
         input.positional_arguments.emplace_back(*argument);
     }
     input.task_id = absl::GetFlag(FLAGS_task_id);
+    input.output_format = absl::GetFlag(FLAGS_output);
+    if (input.output_format == "auto") {
+        input.output_format = isatty(STDOUT_FILENO) != 0 ? "table" : "json";
+    }
+    input.rich_output = input.output_format == "table" && RichTerminalOutput();
     input.working_directory = absl::GetFlag(FLAGS_working_directory);
     input.cpu_core_count = absl::GetFlag(FLAGS_cpu_core_count);
     input.memory_bytes = absl::GetFlag(FLAGS_memory_bytes);

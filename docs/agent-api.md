@@ -107,7 +107,15 @@ remain absent.
 When execution is disabled, the Agent may still report discovered accelerator
 and network inventory for inspection, but registers `accepts_tasks=false`.
 Controller placement skips that node, preventing a status-only Agent from
-holding an allocation it will never pull.
+holding an allocation it will never pull. Its workload health reason explicitly
+reports that task execution is disabled, so pool status does not show an
+unexplained drained node.
+
+Agent logs use the same compact time, severity, component, event name, and
+key/value format as the Controller. Interactive terminals color semantic
+fields; redirected output and `NO_COLOR` remain free of ANSI sequences. Routine
+bRPC informational messages are hidden; `--verbose_brpc_logs` restores them for
+transport debugging while bRPC warnings and errors remain visible by default.
 
 ## Status semantics
 

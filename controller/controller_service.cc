@@ -3,8 +3,12 @@
 #include <brpc/closure_guard.h>
 #include <brpc/controller.h>
 
+#include <absl/log/absl_log.h>
+
+#include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cctype>
 #include <cstddef>
 #include <limits>
 #include <string>
@@ -18,6 +22,22 @@ namespace api = ::drex::control::v1;
 
 constexpr std::uint32_t kMaximumPolledCommands = 16;
 constexpr std::uint32_t kMaximumPollWaitMilliseconds = 30'000;
+
+std::string ShortEnumName(std::string name) {
+    const std::size_t separator = name.rfind('_');
+    if (separator != std::string::npos) {
+        name.erase(0, separator + 1);
+    }
+    std::transform(name.begin(), name.end(), name.begin(),
+                   [](unsigned char ch) {
+                       return static_cast<char>(std::tolower(ch));
+                   });
+    return name;
+}
+
+const char *AdmissionName(bool accepts_tasks) {
+    return accepts_tasks ? "accepting" : "draining";
+}
 
 Status InvalidArgument(std::string message) {
     return Status::Error(StatusCode::kInvalidArgument, std::move(message));
@@ -636,8 +656,15 @@ ControllerServiceImpl::ControllerServiceImpl(ResourceController &controller, Con
 
 void ControllerServiceImpl::Maintain(
     TimePoint now, std::chrono::milliseconds heartbeat_timeout) {
-    controller_.MarkStaleNodes(now, heartbeat_timeout);
-    controller_.ExpireLeases(now);
+    const std::size_t stale_nodes =
+        controller_.MarkStaleNodes(now, heartbeat_timeout);
+    const std::size_t expired_tasks = controller_.ExpireLeases(now);
+    if (stale_nodes != 0) {
+        ABSL_LOG(WARNING) << "nodes.stale count=" << stale_nodes;
+    }
+    if (expired_tasks != 0) {
+        ABSL_LOG(WARNING) << "leases.expired count=" << expired_tasks;
+    }
     coordinator_.Reconcile(now);
 }
 
@@ -677,6 +704,15 @@ void ControllerServiceImpl::RegisterNode(google::protobuf::RpcController *rpc_co
     const auto snapshot = controller_.GetNode(node.node_id);
     if (!snapshot.has_value() || !NodeToProto(*snapshot, now.monotonic, now.unix_ms, response->mutable_node())) {
         FailInternal(rpc_controller, "registered node could not be serialized");
+        return;
+    }
+    ABSL_LOG(INFO) << "node.registered node=" << node.node_id
+                   << " admission="
+                   << AdmissionName(snapshot->descriptor.accepts_tasks);
+    if (!snapshot->workload_health_error.empty()) {
+        ABSL_LOG(WARNING) << "node.workload_unhealthy node="
+                          << node.node_id << " error="
+                          << snapshot->workload_health_error;
     }
 }
 
@@ -689,6 +725,7 @@ void ControllerServiceImpl::Heartbeat(google::protobuf::RpcController *rpc_contr
         FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT, "heartbeat request and response are required");
         return;
     }
+    const auto previous = controller_.GetNode(request->node_id());
     const CurrentTime now = Now();
     std::optional<bool> accepts_tasks;
     std::string workload_health_error;
@@ -708,6 +745,40 @@ void ControllerServiceImpl::Heartbeat(google::protobuf::RpcController *rpc_contr
     const auto snapshot = controller_.GetNode(request->node_id());
     if (!snapshot.has_value() || !NodeToProto(*snapshot, now.monotonic, now.unix_ms, response->mutable_node())) {
         FailInternal(rpc_controller, "heartbeat node could not be serialized");
+        return;
+    }
+    if (!previous.has_value() ||
+        previous->descriptor.accepts_tasks != snapshot->descriptor.accepts_tasks ||
+        previous->workload_health_error != snapshot->workload_health_error) {
+        ABSL_LOG(INFO) << "node.runtime_changed node=" << request->node_id()
+                       << " admission="
+                       << AdmissionName(snapshot->descriptor.accepts_tasks)
+                       << " error="
+                       << (snapshot->workload_health_error.empty()
+                               ? "none"
+                               : snapshot->workload_health_error);
+    }
+}
+
+void ControllerServiceImpl::ListNodes(
+    google::protobuf::RpcController *rpc_controller,
+    const api::ListNodesRequest *request, api::ListNodesResponse *response,
+    google::protobuf::Closure *done) {
+    brpc::ClosureGuard done_guard(done);
+    if (request == nullptr || response == nullptr) {
+        FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT,
+                "list-nodes request and response are required");
+        return;
+    }
+    const CurrentTime now = Now();
+    for (const auto &node : controller_.ListNodes()) {
+        if (!NodeToProto(node, now.monotonic, now.unix_ms,
+                         response->add_nodes())) {
+            response->clear_nodes();
+            FailInternal(rpc_controller,
+                         "controller node inventory could not be serialized");
+            return;
+        }
     }
 }
 
@@ -735,6 +806,7 @@ void ControllerServiceImpl::SubmitTask(google::protobuf::RpcController *rpc_cont
 
     const CurrentTime now = Now();
     status = coordinator_.SubmitTask(task, lease_duration, now.monotonic);
+    const bool new_submission = status.ok();
     if (!status.ok() && status.code() != StatusCode::kAlreadyExists) {
         FailRpc(rpc_controller, status);
         return;
@@ -756,6 +828,15 @@ void ControllerServiceImpl::SubmitTask(google::protobuf::RpcController *rpc_cont
         return;
     }
     TaskToProto(*snapshot, now.monotonic, now.unix_ms, response->mutable_task());
+    if (new_submission) {
+        ABSL_LOG(INFO) << "task.submitted task=" << task.task_id << " state="
+                       << ShortEnumName(
+                              api::TaskState_Name(ToProto(snapshot->state)))
+                       << " placement="
+                       << (snapshot->allocation.has_value()
+                               ? snapshot->allocation->node_id
+                               : "unallocated");
+    }
 }
 
 void ControllerServiceImpl::GetTask(google::protobuf::RpcController *rpc_controller,
@@ -774,6 +855,22 @@ void ControllerServiceImpl::GetTask(google::protobuf::RpcController *rpc_control
     }
     const CurrentTime now = Now();
     TaskToProto(*snapshot, now.monotonic, now.unix_ms, response->mutable_task());
+}
+
+void ControllerServiceImpl::ListTasks(
+    google::protobuf::RpcController *rpc_controller,
+    const api::ListTasksRequest *request, api::ListTasksResponse *response,
+    google::protobuf::Closure *done) {
+    brpc::ClosureGuard done_guard(done);
+    if (request == nullptr || response == nullptr) {
+        FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT,
+                "list-tasks request and response are required");
+        return;
+    }
+    const CurrentTime now = Now();
+    for (const auto &task : controller_.ListTasks()) {
+        TaskToProto(task, now.monotonic, now.unix_ms, response->add_tasks());
+    }
 }
 
 void ControllerServiceImpl::CancelTask(google::protobuf::RpcController *rpc_controller,
@@ -812,6 +909,10 @@ void ControllerServiceImpl::CancelTask(google::protobuf::RpcController *rpc_cont
     }
     TaskToProto(*snapshot, now.monotonic, now.unix_ms, response->mutable_task());
     coordinator_.Reconcile(now.monotonic);
+    ABSL_LOG(INFO) << "task.cancel_requested task=" << request->task_id()
+                   << " state="
+                   << ShortEnumName(
+                          api::TaskState_Name(ToProto(snapshot->state)));
 }
 
 void ControllerServiceImpl::RenewLease(google::protobuf::RpcController *rpc_controller,
@@ -896,6 +997,16 @@ void ControllerServiceImpl::ReportTaskState(google::protobuf::RpcController *rpc
         duplicate ? api::TASK_STATE_REPORT_DISPOSITION_DUPLICATE
                   : api::TASK_STATE_REPORT_DISPOSITION_APPLIED);
     TaskToProto(*snapshot, now.monotonic, now.unix_ms, response->mutable_task());
+    if (!duplicate) {
+        ABSL_LOG(INFO) << "task.state_changed task=" << request->task_id()
+                       << " state="
+                       << ShortEnumName(
+                              api::TaskState_Name(ToProto(snapshot->state)))
+                       << " status="
+                       << (snapshot->status_message.empty()
+                               ? "none"
+                               : snapshot->status_message);
+    }
     coordinator_.Reconcile(now.monotonic);
 }
 
@@ -1078,6 +1189,10 @@ void ControllerServiceImpl::AckNodeCommand(
     coordinator_.Reconcile(Now().monotonic);
     response->set_acknowledged_sequence(command.sequence);
     response->set_duplicate(false);
+    ABSL_LOG(INFO) << "command.acknowledged node=" << request->node_id()
+                   << " command=" << command.command_id << " result="
+                   << ShortEnumName(
+                          api::NodeCommandResult_Name(request->result()));
 }
 
 } // namespace drex::controller

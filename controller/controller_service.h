@@ -32,6 +32,10 @@ class ControllerServiceImpl final : public ::drex::control::v1::ControllerServic
                    const ::drex::control::v1::HeartbeatRequest *request,
                    ::drex::control::v1::HeartbeatResponse *response,
                    google::protobuf::Closure *done) override;
+    void ListNodes(google::protobuf::RpcController *rpc_controller,
+                   const ::drex::control::v1::ListNodesRequest *request,
+                   ::drex::control::v1::ListNodesResponse *response,
+                   google::protobuf::Closure *done) override;
     void SubmitTask(google::protobuf::RpcController *rpc_controller,
                     const ::drex::control::v1::SubmitTaskRequest *request,
                     ::drex::control::v1::SubmitTaskResponse *response,
@@ -40,6 +44,10 @@ class ControllerServiceImpl final : public ::drex::control::v1::ControllerServic
                  const ::drex::control::v1::GetTaskRequest *request,
                  ::drex::control::v1::GetTaskResponse *response,
                  google::protobuf::Closure *done) override;
+    void ListTasks(google::protobuf::RpcController *rpc_controller,
+                   const ::drex::control::v1::ListTasksRequest *request,
+                   ::drex::control::v1::ListTasksResponse *response,
+                   google::protobuf::Closure *done) override;
     void CancelTask(google::protobuf::RpcController *rpc_controller,
                     const ::drex::control::v1::CancelTaskRequest *request,
                     ::drex::control::v1::CancelTaskResponse *response,

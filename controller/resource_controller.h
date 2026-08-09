@@ -225,7 +225,9 @@ class ResourceController {
     void PruneTerminalTasks(const std::set<std::string> &protected_task_ids = {});
 
     [[nodiscard]] std::optional<NodeSnapshot> GetNode(const std::string &node_id) const;
+    [[nodiscard]] std::vector<NodeSnapshot> ListNodes() const;
     [[nodiscard]] std::optional<TaskSnapshot> GetTask(const std::string &task_id) const;
+    [[nodiscard]] std::vector<TaskSnapshot> ListTasks() const;
 
   private:
     struct ComputeResourceRecord {
@@ -271,6 +273,8 @@ class ResourceController {
     static bool HasActiveAllocations(const NodeRecord &node);
     static bool IsTerminal(TaskState state);
     static bool CanReportTransition(TaskStateTransition transition);
+    static NodeSnapshot MakeNodeSnapshot(const NodeRecord &node);
+    static TaskSnapshot MakeTaskSnapshot(const TaskRecord &task);
 
     bool TryCreateAllocation(const NodeRecord &node, const TaskSpec &task, Allocation *allocation) const;
     void ReserveAllocation(NodeRecord *node, const Allocation &allocation);

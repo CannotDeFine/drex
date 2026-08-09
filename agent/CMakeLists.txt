@@ -137,6 +137,7 @@ target_link_libraries(drex_agent
         drex::agent_inventory
         drex::agent_control
         drex::agent_execution
+        drex::runtime_log
         ${BRPC_LIB}
         ${BRPC_DEPS}
         ${ABSL_LIBRARIES}

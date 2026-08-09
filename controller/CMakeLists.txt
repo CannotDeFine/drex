@@ -48,6 +48,7 @@ target_link_libraries(drex_controller
         drex::project_options
         drex::project_warnings
         drex::controller_service
+        drex::runtime_log
         ${BRPC_LIB}
         ${BRPC_DEPS}
         ${ABSL_LIBRARIES}

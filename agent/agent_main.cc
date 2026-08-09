@@ -10,12 +10,17 @@
 #include "agent/providers/nvidia_gpu_provider.h"
 #include "agent/task_result_outbox.h"
 #include "agent/task_lease_runtime.h"
+#include "common/runtime_log.h"
 
 #include <absl/flags/flag.h>
 #include <absl/flags/parse.h>
+#include <absl/flags/usage.h>
+#include <absl/log/absl_log.h>
 #include <absl/log/initialize.h>
 
 #include <brpc/server.h>
+
+#include <butil/logging.h>
 
 #include <pthread.h>
 
@@ -62,8 +67,16 @@ ABSL_FLAG(std::int64_t, lease_renew_before_ms, 10'000,
           "Renew a running task lease when this duration remains.");
 ABSL_FLAG(std::int64_t, lease_renewal_duration_ms, 30'000,
           "Lease duration requested by the Agent renewer.");
+ABSL_FLAG(bool, verbose_brpc_logs, false,
+          "Show informational logs emitted by the bRPC runtime.");
 
 namespace {
+
+constexpr std::string_view kUsage = R"(drex-agent runs on one DReX device node.
+
+The Agent publishes local resources, pulls task commands from the Controller,
+and optionally enables the trusted-environment CPU execution path.
+)";
 
 bool BlockTerminationSignals(sigset_t *signals) {
     if (signals == nullptr || sigemptyset(signals) != 0 || sigaddset(signals, SIGINT) != 0 ||
@@ -122,7 +135,7 @@ bool RunAgent(const sigset_t &signals) {
         return false;
     }
     for (const auto &warning : inventory.warnings) {
-        std::cerr << "warning: " << warning << '\n';
+        ABSL_LOG(WARNING) << "inventory.warning reason=" << warning;
     }
 
     drex::agent::BrpcControllerClientOptions client_options;
@@ -159,6 +172,10 @@ bool RunAgent(const sigset_t &signals) {
          &lease_runtime]() {
             drex::agent::AgentWorkloadStatus status;
             status.accepts_tasks = configured_accepts_tasks;
+            if (!configured_accepts_tasks) {
+                AppendHealthError("task execution is disabled",
+                                  &status.health_error);
+            }
             if (result_outbox) {
                 const auto outbox = result_outbox->Snapshot();
                 status.accepts_tasks = status.accepts_tasks && outbox.healthy;
@@ -204,7 +221,7 @@ bool RunAgent(const sigset_t &signals) {
         [node_id, connected = false, last_error = std::string{}](const drex::agent::AgentStepResult &result) mutable {
             if (result.call.ok()) {
                 if (!connected) {
-                    std::cout << "drex-agent node " << node_id << " registered with Controller\n";
+                    ABSL_LOG(INFO) << "controller.registered node=" << node_id;
                 }
                 connected = true;
                 last_error.clear();
@@ -212,8 +229,8 @@ bool RunAgent(const sigset_t &signals) {
             }
             connected = false;
             if (result.call.message != last_error) {
-                std::cerr << "Controller connection retry for node " << node_id << ": "
-                          << result.call.message << '\n';
+                ABSL_LOG(WARNING) << "controller.retry node=" << node_id
+                                  << " error=" << result.call.message;
                 last_error = result.call.message;
             }
         };
@@ -266,7 +283,7 @@ bool RunAgent(const sigset_t &signals) {
                     return true;
                 }
                 if (error != last_error) {
-                    std::cerr << "failed to persist task result: " << error << '\n';
+                    ABSL_LOG(ERROR) << "task_result.persist_failed error=" << error;
                     last_error = std::move(error);
                 }
                 return false;
@@ -304,8 +321,8 @@ bool RunAgent(const sigset_t &signals) {
                     return;
                 }
                 if (result.call.message != last_error) {
-                    std::cerr << "task command retry for node " << node_id << ": "
-                              << result.call.message << '\n';
+                    ABSL_LOG(WARNING) << "command.retry node=" << node_id
+                                      << " error=" << result.call.message;
                     last_error = result.call.message;
                 }
             });
@@ -332,11 +349,11 @@ bool RunAgent(const sigset_t &signals) {
         return false;
     }
 
-    std::cout << "drex-agent node " << node_id << " listening on " << listen_address
-              << " and advertising " << advertise_address << "; registering with "
-              << absl::GetFlag(FLAGS_controller_address) << " using bRPC"
-              << " (instance " << instance_id << ", task execution "
-              << (command_runtime ? "enabled" : "disabled") << ")\n";
+    ABSL_LOG(INFO) << "server.started node=" << node_id
+                   << " endpoint=" << advertise_address << " controller="
+                   << absl::GetFlag(FLAGS_controller_address)
+                   << " execution="
+                   << (command_runtime ? "enabled" : "disabled");
     if (!runtime.Start()) {
         std::cerr << "failed to start Agent runtime; heartbeat and retry intervals must be positive\n";
         server.Stop(0);
@@ -385,6 +402,8 @@ bool RunAgent(const sigset_t &signals) {
         }
         return false;
     }
+    ABSL_LOG(INFO) << "server.shutdown_requested node=" << node_id
+                   << " signal=" << received_signal;
     if (command_runtime) {
         command_runtime->Stop();
     }
@@ -398,14 +417,20 @@ bool RunAgent(const sigset_t &signals) {
     if (result_outbox) {
         result_outbox->Stop();
     }
+    ABSL_LOG(INFO) << "server.stopped node=" << node_id;
     return true;
 }
 
 } // namespace
 
 int main(int argc, char **argv) {
+    absl::SetProgramUsageMessage(std::string(kUsage));
     absl::ParseCommandLine(argc, argv);
     absl::InitializeLog();
+    [[maybe_unused]] drex::logging::RuntimeLogSession runtime_log("agent");
+    logging::SetMinLogLevel(absl::GetFlag(FLAGS_verbose_brpc_logs)
+                                ? logging::BLOG_INFO
+                                : logging::BLOG_WARNING);
 
     if (absl::GetFlag(FLAGS_node_id).empty()) {
         std::cerr << "--node_id must not be empty\n";

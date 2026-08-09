@@ -131,11 +131,10 @@ void AgentRuntime::Run() {
             snapshot_.last_error_code = result.call.error_code;
             snapshot_.last_error = result.call.message;
         }
-        const AgentStepObserver observer = observer_;
         const auto delay = result.call.ok() ? options_.heartbeat_interval : options_.retry_interval;
         lock.unlock();
-        if (observer) {
-            observer(result);
+        if (observer_) {
+            observer_(result);
         }
         lock.lock();
         wakeup_.wait_for(lock, delay, [this]() { return stop_requested_; });

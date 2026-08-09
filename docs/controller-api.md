@@ -43,6 +43,46 @@ acknowledgement, and lease maintenance automatically reconcile pending tasks;
 clients do not resubmit work to trigger scheduling. The lease duration from the
 first accepted submission is retained while the task waits.
 
+## Pool observation
+
+`ListNodes` and `ListTasks` provide read-only snapshots for operators and the
+first-party Client. Node records include static inventory together with current
+heartbeat health, `accepts_tasks`, the owning Agent instance, and
+`workload_health_error`. Task records expose the current lifecycle state,
+allocation, lease, and status message. Both responses are ordered by stable ID
+so repeated queries and automation receive deterministic output.
+
+The list RPCs take an empty request and currently return the complete in-memory
+snapshot. `ListTasks` includes active tasks plus the bounded terminal history;
+it is not a durable audit log. Pagination and filtering belong with a future
+persistent state backend rather than being implied by this initial API.
+
+The Controller logs node registration, admission-health changes, task
+submission and state changes, command acknowledgements, stale-node detection,
+lease expiry, startup, and graceful shutdown. Periodic successful heartbeats
+are deliberately not logged, keeping state-change diagnostics visible. Runtime
+processes use one DReX presentation with compact local time, a bracketed
+severity, component, stable event name, and searchable key/value fields. A `›`
+separates the component from the event and a `·` separates the event from its
+fields. Each section uses one space rather than fixed-width padding. The console
+intentionally omits the date, timezone, and source file so the operational
+event remains prominent:
+
+```text
+20:06:31.491 [INFO] controller › task.submitted · task=job-42 state=allocated placement=cpu-node-a
+20:06:31.612 [WARN] controller › node.workload_unhealthy · node=cpu-node-b error=task isolation cleanup is blocked
+```
+
+Interactive terminals render INFO events in cyan, warnings in yellow, and
+errors or fatal events in red. The bracketed severity uses the corresponding
+priority color while the component and separators remain visually subdued.
+Redirected logs contain no ANSI sequences, and `NO_COLOR` disables coloring
+explicitly.
+
+Routine informational output from bRPC is hidden so it does not interleave with
+DReX events. Use `--verbose_brpc_logs` when diagnosing the transport itself;
+bRPC warnings and errors remain visible by default.
+
 ## Process specification
 
 Every submitted task includes a `ProcessSpec` and positive host CPU and memory
@@ -283,6 +323,12 @@ changes. Older peers ignore the new message fields. Updated Agents use the
 relative duration and dynamic heartbeat status; updated result producers treat
 `RETRY_LATER` as retryable and successful `SUPERSEDED` reports as reconciled.
 
+`ListNodes`, `ListTasks`, and their empty request and repeated-record response
+messages are additive v1 RPCs. They reuse no field number and do not change the
+semantics of registration, task submission, or single-task lookup. Older peers
+continue using the existing RPCs; clients must feature-detect or upgrade before
+calling the new methods on an older Controller.
+
 Application failures use stable values from `drex.control.v1.ErrorCode` in
 `brpc::Controller::ErrorCode()`. Clients must treat other values as bRPC or
 operating-system transport failures and must not parse error text for control
@@ -291,10 +337,11 @@ flow.
 ## User Client behavior
 
 `drex-client` is the first-party user entry point for this API. It connects only
-to the Controller and implements `submit`, `get`, `cancel`, and `wait`. Each
-successful operation writes the complete `TaskRecord` as protobuf JSON, using
-the protocol field names. Application errors retain their numeric
-`drex.control.v1.ErrorCode` value on standard error.
+to the Controller and implements `submit`, `nodes`, `get`, `tasks`, `cancel`,
+and `wait`. Its automatic presentation uses an operator table on a terminal and
+the complete protobuf JSON response when redirected. `--output=table` and
+`--output=json` select either contract explicitly. Application errors retain
+their numeric `drex.control.v1.ErrorCode` value on standard error.
 
 The `wait` command polls `GetTask` until the task succeeds, fails, is canceled,
 or expires. Waiting is observational: it neither renews the allocation lease nor

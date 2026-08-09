@@ -180,6 +180,31 @@ bool TestControllerServiceLifecycle() {
                          "task isolation cleanup is blocked",
                  "heartbeat should drain new work while retaining an active allocation");
 
+    api::ListNodesRequest list_nodes_request;
+    api::ListNodesResponse list_nodes_response;
+    brpc::Controller list_nodes_rpc;
+    service.ListNodes(&list_nodes_rpc, &list_nodes_request,
+                      &list_nodes_response, nullptr);
+    ok &= Expect(!list_nodes_rpc.Failed() &&
+                     list_nodes_response.nodes_size() == 1 &&
+                     list_nodes_response.nodes(0).node().node_id() == "node-a" &&
+                     !list_nodes_response.nodes(0).node().accepts_tasks() &&
+                     list_nodes_response.nodes(0).workload_health_error() ==
+                         "task isolation cleanup is blocked",
+                 "node listing should expose health and admission diagnostics");
+
+    api::ListTasksRequest list_tasks_request;
+    api::ListTasksResponse list_tasks_response;
+    brpc::Controller list_tasks_rpc;
+    service.ListTasks(&list_tasks_rpc, &list_tasks_request,
+                      &list_tasks_response, nullptr);
+    ok &= Expect(!list_tasks_rpc.Failed() &&
+                     list_tasks_response.tasks_size() == 1 &&
+                     list_tasks_response.tasks(0).spec().task_id() == "task-a" &&
+                     list_tasks_response.tasks(0).state() ==
+                         api::TASK_STATE_ALLOCATED,
+                 "task listing should expose current lifecycle state");
+
     api::SubmitTaskResponse retry_response;
     brpc::Controller retry_rpc;
     service.SubmitTask(&retry_rpc, &submit_request, &retry_response, nullptr);

@@ -42,8 +42,8 @@ DReX follows a Controller-Agent-Client architecture:
   accelerators, and heterogeneous network channels.
 - Multi-node inventory, health tracking, admission control, placement, leases,
   and transactional resource accounting.
-- Remote task submission, lookup, cancellation, waiting, and automatic
-  rescheduling when capacity becomes available.
+- Remote task submission, pool-status inspection, lookup, cancellation,
+  waiting, and automatic rescheduling when capacity becomes available.
 - Outbound Agent command pulling, allowing Clients, the Controller, and device
   nodes to run at separate network locations.
 - A trusted-environment CPU execution path with constrained process lifecycle,

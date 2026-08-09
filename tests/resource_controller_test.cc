@@ -663,6 +663,41 @@ bool TestFirstSubmissionOwnsLeaseDuration() {
     return ok;
 }
 
+bool TestStableInventorySnapshots() {
+    ResourceController controller;
+    const auto now = MonotonicClock::time_point{};
+    NodeDescriptor node_b = MakeGpuNode();
+    node_b.node_id = "node-b";
+    node_b.endpoint = "127.0.0.1:50052";
+    node_b.compute_resources.front().resource_id = "gpu-b";
+    NodeDescriptor node_a = MakeGpuNode();
+
+    bool ok = ExpectStatus(
+        controller.RegisterNode(node_b, "agent-b", 1, now), StatusCode::kOk,
+        "second inventory node should register");
+    ok &= ExpectStatus(
+        controller.RegisterNode(node_a, "agent-a", 1, now), StatusCode::kOk,
+        "first inventory node should register");
+    ok &= ExpectStatus(controller.SubmitTask(MakeGpuTask("task-b", 10)),
+                       StatusCode::kOk,
+                       "second inventory task should submit");
+    ok &= ExpectStatus(controller.SubmitTask(MakeGpuTask("task-a", 10)),
+                       StatusCode::kOk,
+                       "first inventory task should submit");
+
+    const auto nodes = controller.ListNodes();
+    const auto tasks = controller.ListTasks();
+    ok &= Expect(nodes.size() == 2 &&
+                     nodes[0].descriptor.node_id == "node-a" &&
+                     nodes[0].agent_instance_id == "agent-a" &&
+                     nodes[1].descriptor.node_id == "node-b",
+                 "node inventory snapshots should be ordered by stable ID");
+    ok &= Expect(tasks.size() == 2 && tasks[0].spec.task_id == "task-a" &&
+                     tasks[1].spec.task_id == "task-b",
+                 "task inventory snapshots should be ordered by stable ID");
+    return ok;
+}
+
 class LastFitPlacementPolicy final : public PlacementPolicy {
   public:
     [[nodiscard]] std::optional<std::size_t> Select(
@@ -728,6 +763,7 @@ int main() {
                     TestValidationAndTaskTransitions() && TestExplicitCpuCoreIds() &&
                     TestTerminalTaskRetentionBound() &&
                     TestFirstSubmissionOwnsLeaseDuration() &&
+                    TestStableInventorySnapshots() &&
                     TestReplaceablePlacementPolicy();
     if (ok) {
         std::cout << "resource_controller_test: PASS\n";
