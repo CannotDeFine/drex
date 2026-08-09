@@ -224,7 +224,9 @@ cleanup() {
         rm -rf -- "$run_directory"
     fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 json_value() {
     local input_file="$1"
@@ -241,6 +243,26 @@ print(value)
 PY
 }
 
+json_optional_value() {
+    local input_file="$1"
+    local field_path="$2"
+    python3 - "$input_file" "$field_path" <<'PY'
+import json
+import pathlib
+import sys
+
+value = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+try:
+    for component in sys.argv[2].split("."):
+        value = value[component]
+except (KeyError, TypeError):
+    raise SystemExit(1)
+if value is None:
+    raise SystemExit(1)
+print(value)
+PY
+}
+
 get_task_state() {
     local task_id="$1"
     local output_file="$2"
@@ -248,6 +270,35 @@ get_task_state() {
         --controller_address="$controller_address" \
         --task_id="$task_id" >"$output_file"
     json_value "$output_file" state
+}
+
+wait_for_allocation() {
+    local task_id="$1"
+    local output_file="$2"
+    local timeout_steps=$((wait_timeout_ms / poll_interval_ms + 1))
+    local node_id=""
+    local state=""
+    local step
+    for ((step = 0; step < timeout_steps; step++)); do
+        "$client_binary" get \
+            --controller_address="$controller_address" \
+            --task_id="$task_id" >"$output_file"
+        if node_id="$(json_optional_value "$output_file" allocation.node_id)"; then
+            printf '%s\n' "$node_id"
+            return 0
+        fi
+        state="$(json_value "$output_file" state)"
+        if [[ "$state" == "TASK_STATE_SUCCEEDED" ||
+            "$state" == "TASK_STATE_FAILED" ||
+            "$state" == "TASK_STATE_CANCELED" ||
+            "$state" == "TASK_STATE_EXPIRED" ]]; then
+            echo "ERROR: task $task_id reached $state before allocation" >&2
+            return 1
+        fi
+        sleep "$poll_interval_seconds"
+    done
+    echo "ERROR: task $task_id remained $state without an allocation" >&2
+    return 1
 }
 
 wait_for_state() {
@@ -292,7 +343,9 @@ for ((index = 1; index <= max_tasks; index++)); do
         echo "Increase per-task resources to fill one node or inspect Agent policy paths." >&2
         exit 1
     fi
-    node_id="$(json_value "$output_file" allocation.nodeId)"
+    if ! node_id="$(json_optional_value "$output_file" allocation.node_id)"; then
+        node_id="$(wait_for_allocation "$task_id" "$output_file")"
+    fi
     allocated_tasks+=("$task_id")
     node_ids["$node_id"]=1
     printf 'allocated %-36s -> %s\n' "$task_id" "$node_id"

@@ -70,8 +70,12 @@ ctest --preset standard
 如需使用自定义三方依赖安装前缀：
 
 ```bash
+RPC_THIRD_PARTY_PREFIX=/path/to/install ./scripts/build_deps.sh
 cmake --preset standard -DRPC_THIRD_PARTY_PREFIX=/path/to/install
 ```
+
+该前缀必须是独立的绝对安装目录，不能指向仓库根目录、三方源码目录或三方
+构建目录。
 
 ## 运行 Controller
 

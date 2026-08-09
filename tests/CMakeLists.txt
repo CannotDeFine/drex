@@ -1,3 +1,11 @@
+add_test(
+    NAME console_ui_test
+    COMMAND
+        ${CMAKE_CURRENT_SOURCE_DIR}/console_ui_test.sh
+        ${PROJECT_SOURCE_DIR}/scripts/lib/console.sh
+)
+set_tests_properties(console_ui_test PROPERTIES TIMEOUT 5)
+
 add_executable(resource_controller_test
     resource_controller_test.cc
 )
@@ -11,6 +19,15 @@ drex_enable_static_analysis(resource_controller_test)
 
 add_test(NAME resource_controller_test COMMAND resource_controller_test)
 set_tests_properties(resource_controller_test PROPERTIES TIMEOUT 15)
+
+add_test(
+    NAME accept_multi_node_script_test
+    COMMAND
+        ${CMAKE_CURRENT_SOURCE_DIR}/accept_multi_node_script_test.sh
+        --run-test
+        ${PROJECT_SOURCE_DIR}/scripts/accept_multi_node.sh
+)
+set_tests_properties(accept_multi_node_script_test PROPERTIES TIMEOUT 15)
 
 add_executable(controller_service_test
     controller_service_test.cc

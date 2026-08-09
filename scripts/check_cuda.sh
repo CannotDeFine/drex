@@ -6,18 +6,27 @@ readonly DREX_ROOT
 
 cd "$DREX_ROOT"
 
-mapfile -d '' cuda_sources < <(find application -type f -name '*.cu' \
+if ! command -v clang-format >/dev/null 2>&1; then
+    echo "ERROR: clang-format is required for CUDA source checks" >&2
+    exit 1
+fi
+
+mapfile -d '' cuda_files < <(find application -type f \
+    \( -name '*.cu' -o -name '*.cuh' \) \
     -not -path '*/build/*' -not -path '*/output/*' -print0 | sort -z)
 
-if ((${#cuda_sources[@]} == 0)); then
+if ((${#cuda_files[@]} == 0)); then
     echo "cuda: no CUDA source files"
     exit 0
 fi
 
-clang-format --dry-run --Werror "${cuda_sources[@]}"
+clang-format --dry-run --Werror "${cuda_files[@]}"
+
+mapfile -d '' cuda_sources < <(find application -type f -name '*.cu' \
+    -not -path '*/build/*' -not -path '*/output/*' -print0 | sort -z)
 
 if ! command -v nvcc >/dev/null 2>&1; then
-    echo "SKIP: CUDA compilation (${#cuda_sources[@]} source file(s); nvcc is not installed)"
+    echo "SKIP: CUDA compilation (${#cuda_sources[@]} translation unit(s); nvcc is not installed)"
     exit 0
 fi
 
@@ -35,4 +44,4 @@ for source in "${cuda_sources[@]}"; do
     index=$((index + 1))
 done
 
-echo "cuda: ${#cuda_sources[@]} source file(s) passed formatting and compilation"
+echo "cuda: ${#cuda_files[@]} file(s) passed formatting; ${#cuda_sources[@]} translation unit(s) compiled"

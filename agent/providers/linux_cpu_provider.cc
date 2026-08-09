@@ -106,24 +106,24 @@ bool ParseOnlineCpuSet(std::string_view text,
     return true;
 }
 
-bool ReadTextFile(const std::filesystem::path &path, std::string *contents, std::string *error) {
+struct TextFileReadResult {
+    std::string contents;
+    std::string error;
+
+    [[nodiscard]] bool ok() const { return error.empty(); }
+};
+
+TextFileReadResult ReadTextFile(const std::filesystem::path &path) {
     std::ifstream input(path);
     if (!input.is_open()) {
-        if (error != nullptr) {
-            *error = "failed to open " + path.string();
-        }
-        return false;
+        return {{}, "failed to open " + path.string()};
     }
     std::ostringstream buffer;
     buffer << input.rdbuf();
     if (input.bad()) {
-        if (error != nullptr) {
-            *error = "failed to read " + path.string();
-        }
-        return false;
+        return {{}, "failed to read " + path.string()};
     }
-    *contents = buffer.str();
-    return true;
+    return {buffer.str(), {}};
 }
 
 void ParseCpuIdentity(const std::string &cpu_info, std::string *vendor, std::string *model) {
@@ -207,33 +207,35 @@ ProviderResult LinuxCpuProvider::Discover() const {
         return ProviderResult::Failure("CPU tier is invalid");
     }
 
-    std::string online_cpus;
+    TextFileReadResult online_cpus =
+        ReadTextFile(options_.cpu_online_path);
     std::string error;
-    if (!ReadTextFile(options_.cpu_online_path, &online_cpus, &error)) {
-        return ProviderResult::Failure(std::move(error));
+    if (!online_cpus.ok()) {
+        return ProviderResult::Failure(std::move(online_cpus.error));
     }
     std::vector<std::uint32_t> cpu_ids;
-    if (!ParseOnlineCpuSet(Trim(online_cpus), &cpu_ids, &error)) {
+    if (!ParseOnlineCpuSet(Trim(online_cpus.contents), &cpu_ids, &error)) {
         return ProviderResult::Failure(std::move(error));
     }
     const auto cpu_count = static_cast<std::uint32_t>(cpu_ids.size());
 
-    std::string memory_info;
-    if (!ReadTextFile(options_.memory_info_path, &memory_info, &error)) {
-        return ProviderResult::Failure(std::move(error));
+    TextFileReadResult memory_info =
+        ReadTextFile(options_.memory_info_path);
+    if (!memory_info.ok()) {
+        return ProviderResult::Failure(std::move(memory_info.error));
     }
     std::uint64_t memory_bytes = 0;
-    if (!ParseMemoryBytes(memory_info, &memory_bytes, &error)) {
+    if (!ParseMemoryBytes(memory_info.contents, &memory_bytes, &error)) {
         return ProviderResult::Failure(std::move(error));
     }
 
-    std::string cpu_info;
-    if (!ReadTextFile(options_.cpu_info_path, &cpu_info, &error)) {
-        return ProviderResult::Failure(std::move(error));
+    TextFileReadResult cpu_info = ReadTextFile(options_.cpu_info_path);
+    if (!cpu_info.ok()) {
+        return ProviderResult::Failure(std::move(cpu_info.error));
     }
     std::string vendor;
     std::string model;
-    ParseCpuIdentity(cpu_info, &vendor, &model);
+    ParseCpuIdentity(cpu_info.contents, &vendor, &model);
     if (vendor.empty()) {
         vendor = "unknown";
     }

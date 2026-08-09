@@ -54,7 +54,10 @@ function(drex_enable_static_analysis target)
         return()
     endif()
 
+    set(drex_clang_tidy_header_filter
+        "^${PROJECT_SOURCE_DIR}/(agent|client|controller|common|adapters|tests)/"
+    )
     set_property(TARGET ${target} PROPERTY CXX_CLANG_TIDY
-        "${DREX_CLANG_TIDY_EXECUTABLE};--config-file=${PROJECT_SOURCE_DIR}/.clang-tidy"
+        "${DREX_CLANG_TIDY_EXECUTABLE};--config-file=${PROJECT_SOURCE_DIR}/.clang-tidy;--header-filter=${drex_clang_tidy_header_filter}"
     )
 endfunction()

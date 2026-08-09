@@ -8,7 +8,7 @@ Checks: >
   readability-container-size-empty,
   readability-redundant-string-cstr,
   readability-simplify-boolean-expr
-WarningsAsErrors: ''
+WarningsAsErrors: '*'
 HeaderFilterRegex: '(^|/)(client|server|controller|agent|common|adapters|tests)/'
 FormatStyle: file
 CheckOptions:

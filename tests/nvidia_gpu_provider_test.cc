@@ -33,14 +33,19 @@ bool Expect(bool condition, const std::string &message) {
     return condition;
 }
 
-NvidiaDeviceInfo MakeDevice(std::string uuid, std::string name, std::uint64_t memory_bytes,
-                            std::uint32_t multiprocessors) {
+struct TestDeviceCapacity {
+    std::uint64_t memory_bytes;
+    std::uint32_t multiprocessors;
+};
+
+NvidiaDeviceInfo MakeDevice(std::string uuid, std::string name,
+                            TestDeviceCapacity capacity) {
     NvidiaDeviceInfo device;
     device.uuid = std::move(uuid);
     device.name = std::move(name);
     device.pci_bus_id = "00000000:3b:00.0";
-    device.memory_bytes = memory_bytes;
-    device.compute_units = multiprocessors;
+    device.memory_bytes = capacity.memory_bytes;
+    device.compute_units = capacity.multiprocessors;
     device.compute_capability_major = 7;
     device.compute_capability_minor = 0;
     return device;
@@ -48,8 +53,10 @@ NvidiaDeviceInfo MakeDevice(std::string uuid, std::string name, std::uint64_t me
 
 bool TestMapsNvidiaDevicesToGpuResources() {
     std::vector<NvidiaDeviceInfo> devices;
-    devices.push_back(MakeDevice("GPU-stable-one", "Test GPU 1", 16ULL * 1024 * 1024 * 1024, 80));
-    devices.push_back(MakeDevice("GPU-stable-two", "Test GPU 2", 32ULL * 1024 * 1024 * 1024, 120));
+    devices.push_back(MakeDevice(
+        "GPU-stable-one", "Test GPU 1", {16ULL * 1024 * 1024 * 1024, 80}));
+    devices.push_back(MakeDevice(
+        "GPU-stable-two", "Test GPU 2", {32ULL * 1024 * 1024 * 1024, 120}));
 
     NvidiaGpuProviderOptions options;
     options.profile = "gpu-high";
@@ -89,8 +96,8 @@ bool TestPropagatesDeviceSourceFailure() {
 
 bool TestRejectsDuplicateGpuUuid() {
     std::vector<NvidiaDeviceInfo> devices;
-    devices.push_back(MakeDevice("GPU-duplicate", "Test GPU", 1024, 1));
-    devices.push_back(MakeDevice("GPU-duplicate", "Test GPU", 1024, 1));
+    devices.push_back(MakeDevice("GPU-duplicate", "Test GPU", {1024, 1}));
+    devices.push_back(MakeDevice("GPU-duplicate", "Test GPU", {1024, 1}));
     const auto source = std::make_shared<StaticNvidiaDeviceSource>(NvidiaDeviceQueryResult::Success(std::move(devices)));
     const auto result = NvidiaGpuProvider(source).Discover();
     return Expect(!result.ok() && result.error.find("duplicate GPU UUID") != std::string::npos,

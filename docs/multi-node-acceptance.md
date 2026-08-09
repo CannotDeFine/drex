@@ -72,9 +72,11 @@ From the Client host, run:
 ```
 
 The script submits holding tasks until allocations contain two distinct node
-IDs. It then waits until every submitted task is running, cancels them through
-the Controller, and requires every task to reach `CANCELED`. It never contacts
-an Agent directly and always attempts to cancel submitted tasks on exit.
+IDs. If submission initially returns `PENDING`, it polls that task until the
+Controller assigns a node or the state timeout expires. It then waits until
+every submitted task is running, cancels them through the Controller, and
+requires every task to reach `CANCELED`. It never contacts an Agent directly
+and always attempts to cancel submitted tasks on exit.
 
 Choose `--cpu-core-count` large enough that one node fills before
 `--max-tasks` is reached, but no larger than the smallest participating Agent.

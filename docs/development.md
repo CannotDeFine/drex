@@ -41,7 +41,10 @@ ctest --preset sanitizer
 ```
 
 `lint` attaches the repository clang-tidy configuration to first-party
-targets. It requires `clang-tidy` to be installed.
+targets. Every enabled clang-tidy diagnostic is an error. The CMake integration
+anchors its header filter to the repository's first-party source directories,
+so generated protobuf and third-party headers are not mistaken for DReX source.
+The preset requires `clang-tidy` to be installed.
 
 ```sh
 cmake --preset lint
@@ -67,6 +70,10 @@ The unified `scripts/check.sh` entrypoint always checks the complete core source
 formatting baseline. CI, Git hooks, and local validation call this entrypoint so
 the check policy has one implementation.
 
+When `DREX_FORMAT_BASE` is set, changed committed files are selected from that
+base while staged, unstaged, and untracked local source files are still included.
+An invalid base is an error rather than a reason to silently reduce coverage.
+
 ## Unified checks
 
 `scripts/check.sh` is the only supported check orchestrator. Its default mode
@@ -85,6 +92,20 @@ runs:
 
 `--repository-only` runs items 1–5 for fast CI policy feedback.
 `--commit-message-file <path>` is used by the managed Git hook.
+
+## Script conventions
+
+Executable scripts use lower `snake_case` names, with action-oriented names for
+entrypoints and a `_test.sh` suffix for shell tests. Functions and local
+variables use lower `snake_case`; script-level constants and DReX environment
+controls use upper `DREX_*` names. External names that intentionally mirror
+another interface, such as the CMake cache variable `RPC_THIRD_PARTY_PREFIX`,
+retain that interface's spelling. Long command-line options use `kebab-case`.
+
+User-facing shell entrypoints share `scripts/lib/console.sh`. It provides the
+DReX banner, numbered phases, pass/skip/fail status, and elapsed-time summary.
+Decoration and color are enabled only on an interactive terminal; redirected
+output, CI logs, and `NO_COLOR` mode remain plain text.
 
 ## Testing policy
 

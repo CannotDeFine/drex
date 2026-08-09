@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import pathlib
 import re
 import subprocess
@@ -20,6 +21,7 @@ def documentation_files() -> list[pathlib.Path]:
         "ls-files",
         "-co",
         "--exclude-standard",
+        "-z",
         "--",
         "README",
         "AGENTS.md",
@@ -28,13 +30,15 @@ def documentation_files() -> list[pathlib.Path]:
         ":(glob)docs/**/*.md",
         ":(glob).github/**/*.md",
     ]
-    output = subprocess.check_output(command, cwd=ROOT, text=True)
-    return [ROOT / line for line in output.splitlines() if line and (ROOT / line).is_file()]
+    output = subprocess.check_output(command, cwd=ROOT)
+    paths = [pathlib.Path(os.fsdecode(item)) for item in output.split(b"\0") if item]
+    return [ROOT / path for path in paths if (ROOT / path).is_file()]
 
 
 def local_link_target(document: pathlib.Path, raw_target: str) -> pathlib.Path | None:
     target = raw_target.strip().strip("<>")
-    if not target or target.startswith("#") or target.startswith(IGNORED_SCHEMES):
+    if (not target or target.startswith("#") or
+            target.lower().startswith(IGNORED_SCHEMES)):
         return None
     target = unquote(target.split("#", 1)[0])
     if not target:
@@ -62,7 +66,17 @@ def main() -> int:
 
         for match in LINK_PATTERN.finditer(text):
             target = local_link_target(document, match.group(1))
-            if target is not None and not target.exists():
+            if target is None:
+                continue
+            try:
+                target.relative_to(ROOT)
+            except ValueError:
+                errors.append(
+                    f"{document.relative_to(ROOT)}: local link escapes repository: "
+                    f"{match.group(1)}"
+                )
+                continue
+            if not target.exists():
                 errors.append(
                     f"{document.relative_to(ROOT)}: broken local link: {match.group(1)}"
                 )

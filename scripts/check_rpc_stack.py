@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import pathlib
 import subprocess
 import sys
@@ -14,7 +15,11 @@ FORBIDDEN_TOKEN = "g" + "rpc"
 def repository_files() -> list[pathlib.Path]:
     command = ["git", "ls-files", "-co", "--exclude-standard", "-z"]
     output = subprocess.check_output(command, cwd=ROOT)
-    return [ROOT / pathlib.Path(path.decode()) for path in output.split(b"\0") if path]
+    return [
+        ROOT / pathlib.Path(os.fsdecode(path))
+        for path in output.split(b"\0")
+        if path
+    ]
 
 
 def main() -> int:
@@ -29,7 +34,11 @@ def main() -> int:
             errors.append(f"forbidden alternate RPC stack path: {relative}")
             continue
 
-        data = path.read_bytes()
+        try:
+            data = path.read_bytes()
+        except OSError as error:
+            errors.append(f"cannot read repository file {relative}: {error}")
+            continue
         if token not in data.lower():
             continue
         for line_number, line in enumerate(data.splitlines(), start=1):

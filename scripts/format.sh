@@ -73,18 +73,21 @@ if ((all_files)); then
         -type f \( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.h' -o -name '*.hpp' -o -name '*.cu' -o -name '*.cuh' \) \
         -not -path '*/build/*' -not -path '*/output/*' -print0 2>/dev/null)
 else
-    if [[ -n "${DREX_FORMAT_BASE:-}" ]] && git cat-file -e "${DREX_FORMAT_BASE}^{commit}" 2>/dev/null; then
+    if [[ -n "${DREX_FORMAT_BASE:-}" ]]; then
+        if ! git cat-file -e "${DREX_FORMAT_BASE}^{commit}" 2>/dev/null; then
+            echo "ERROR: DREX_FORMAT_BASE is not a commit: $DREX_FORMAT_BASE" >&2
+            exit 1
+        fi
         while IFS= read -r -d '' path; do
             append_file "$path"
         done < <(git diff --name-only --diff-filter=ACMR -z "${DREX_FORMAT_BASE}...HEAD")
-    else
-        while IFS= read -r -d '' path; do
-            append_file "$path"
-        done < <(git diff --name-only --diff-filter=ACMR -z HEAD)
-        while IFS= read -r -d '' path; do
-            append_file "$path"
-        done < <(git ls-files --others --exclude-standard -z)
     fi
+    while IFS= read -r -d '' path; do
+        append_file "$path"
+    done < <(git diff --name-only --diff-filter=ACMR -z HEAD)
+    while IFS= read -r -d '' path; do
+        append_file "$path"
+    done < <(git ls-files --others --exclude-standard -z)
 fi
 
 if ((${#files[@]} == 0)); then
