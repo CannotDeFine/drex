@@ -12,6 +12,10 @@ from urllib.parse import unquote
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 LINK_PATTERN = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
+CJK_CHARACTER_PATTERN = re.compile(
+    r"[\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf"
+    r"\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]"
+)
 IGNORED_SCHEMES = ("http://", "https://", "mailto:", "app://")
 
 
@@ -63,6 +67,11 @@ def main() -> int:
         for line_number, line in enumerate(text.splitlines(), start=1):
             if line.rstrip() != line:
                 errors.append(f"{document.relative_to(ROOT)}:{line_number}: trailing whitespace")
+            if CJK_CHARACTER_PATTERN.search(line):
+                errors.append(
+                    f"{document.relative_to(ROOT)}:{line_number}: "
+                    "repository documentation must be written in English"
+                )
 
         for match in LINK_PATTERN.finditer(text):
             target = local_link_target(document, match.group(1))

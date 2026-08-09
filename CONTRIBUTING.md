@@ -14,6 +14,7 @@ compatible license and an explicit project decision.
 3. Keep the change limited to one logical outcome.
 4. Add or update tests for behavior changes.
 5. Update user-facing documentation when an interface or workflow changes.
+6. Write repository documentation in English.
 
 ## Configure and build
 
