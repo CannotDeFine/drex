@@ -10,7 +10,7 @@ builds or invokes a shell command.
 Before launch it:
 
 1. revalidates the allocation against the Agent's current node inventory and
-   the current Unix lease deadline;
+   the Controller-provided remaining lease duration;
 2. validates the process argument vector and environment independently of the
    Controller;
 3. resolves the workspace, working directory, executable, and allowed
@@ -49,17 +49,20 @@ user-controlled allocation ID is used directly as a filesystem path.
 Cancellation sends `SIGTERM` to the complete process group, waits for the
 configured grace period, and escalates to `SIGKILL`. Repeated cancellation of a
 stopped or absent allocation succeeds. A reaper thread collects every child and
-emits one structured `ProcessExitEvent`. At the exact local lease deadline it
-uses `SIGKILL`, classifies the exit as lease expiry, and prevents work from
-continuing under an expired allocation.
+emits one structured `ProcessExitEvent`. The relative duration is applied to a
+local monotonic clock and may be extended only by an acknowledged Controller
+renewal. At the exact local lease deadline the executor uses `SIGKILL`,
+classifies the exit as lease expiry, and prevents work from continuing under an
+expired allocation.
 
 Process-group signals provide graceful cancellation. Final cleanup additionally
 uses `cgroup.kill`, covering descendants that changed process group or session.
 The task terminal event is withheld while `cgroup.events` remains populated;
-the task group must become empty and be removed first. A cancellation cleanup
-failure rejects its command acknowledgement so Controller capacity is not
-released as though cleanup succeeded. Startup removes stale DReX task groups
-left by an earlier Agent process.
+the task group must become empty and be removed first. Any cleanup failure
+withholds the terminal event and blocks later local launches, so Controller
+capacity is not released as though cleanup succeeded. Cleanup is retried until
+it succeeds. Startup removes stale DReX task groups left by an earlier Agent
+process.
 
 ## Current boundary
 

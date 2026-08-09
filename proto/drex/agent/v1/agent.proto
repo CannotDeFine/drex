@@ -28,4 +28,9 @@ message GetStatusResponse {
     uint64 heartbeat_generation = 4;
     int32 last_error_code = 5;
     string last_error = 6;
+    bool accepts_tasks = 7;
+    string workload_health_error = 8;
+    uint64 pending_task_results = 9;
+    uint64 rejected_task_results = 10;
+    uint64 active_task_leases = 11;
 }

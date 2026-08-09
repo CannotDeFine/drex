@@ -1,4 +1,5 @@
 add_library(drex_controller_core
+    placement_policy.cc
     resource_controller.cc
 )
 target_include_directories(drex_controller_core
@@ -16,6 +17,7 @@ drex_enable_static_analysis(drex_controller_core)
 add_library(drex::controller_core ALIAS drex_controller_core)
 
 add_library(drex_controller_service
+    controller_coordinator.cc
     controller_service.cc
     node_command_queue.cc
 )

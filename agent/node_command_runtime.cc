@@ -25,8 +25,6 @@ bool IsControllerApplicationError(int error_code) {
     case api::ERROR_CODE_ALREADY_EXISTS:
     case api::ERROR_CODE_NOT_FOUND:
     case api::ERROR_CODE_FAILED_PRECONDITION:
-    case api::ERROR_CODE_RESOURCE_EXHAUSTED:
-    case api::ERROR_CODE_INTERNAL:
         return true;
     default:
         return false;

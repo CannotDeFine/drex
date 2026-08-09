@@ -5,7 +5,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -13,6 +15,8 @@
 #include <vector>
 
 namespace drex::controller {
+
+class PlacementPolicy;
 
 using MonotonicClock = std::chrono::steady_clock;
 using TimePoint = MonotonicClock::time_point;
@@ -24,6 +28,7 @@ enum class StatusCode {
     kNotFound,
     kFailedPrecondition,
     kResourceExhausted,
+    kRetryLater,
 };
 
 class Status {
@@ -163,6 +168,7 @@ struct NodeSnapshot {
     TimePoint last_heartbeat;
     std::uint32_t used_cpu_core_count{0};
     std::uint64_t used_memory_bytes{0};
+    std::string workload_health_error;
     std::vector<ComputeResourceSnapshot> compute_resources;
     std::vector<NetworkChannelSnapshot> network_channels;
 };
@@ -172,6 +178,7 @@ struct TaskSnapshot {
     TaskState state{TaskState::kPending};
     std::optional<Allocation> allocation;
     std::uint64_t last_allocation_generation{0};
+    std::chrono::milliseconds lease_duration{30'000};
     std::string status_message;
 };
 
@@ -185,22 +192,37 @@ struct LeaseResult {
     std::optional<Lease> lease;
 };
 
+struct TaskCancellationRequest {
+    std::string task_id;
+    std::string message;
+};
+
 class ResourceController {
   public:
+    explicit ResourceController(
+        std::size_t max_terminal_tasks = 4'096,
+        std::shared_ptr<const PlacementPolicy> placement_policy = {});
+
     Status RegisterNode(const NodeDescriptor &node, const std::string &agent_instance_id,
-                        std::uint64_t heartbeat_generation, TimePoint now);
+                        std::uint64_t heartbeat_generation, TimePoint now,
+                        std::string workload_health_error = {});
     Status Heartbeat(const std::string &node_id, const std::string &agent_instance_id,
-                     std::uint64_t heartbeat_generation, TimePoint now);
+                     std::uint64_t heartbeat_generation, TimePoint now,
+                     std::optional<bool> accepts_tasks = std::nullopt,
+                     std::string workload_health_error = {});
     [[nodiscard]] Status ValidateAgentSession(const std::string &node_id,
                                               const std::string &agent_instance_id) const;
     std::size_t MarkStaleNodes(TimePoint now, std::chrono::milliseconds heartbeat_timeout);
 
-    Status SubmitTask(const TaskSpec &task);
+    Status SubmitTask(
+        const TaskSpec &task,
+        std::chrono::milliseconds lease_duration = std::chrono::milliseconds(30'000));
     AllocationResult Allocate(const std::string &task_id, std::chrono::milliseconds lease_duration, TimePoint now);
     LeaseResult RenewLease(const std::string &task_id, std::uint64_t generation, std::chrono::milliseconds lease_duration, TimePoint now);
     Status ReportTaskState(const std::string &task_id, std::uint64_t generation, TaskState state, TimePoint now, std::string message = {});
-    Status CancelTask(const std::string &task_id, std::string message = {});
+    Status CancelTask(TaskCancellationRequest request);
     std::size_t ExpireLeases(TimePoint now);
+    void PruneTerminalTasks(const std::set<std::string> &protected_task_ids = {});
 
     [[nodiscard]] std::optional<NodeSnapshot> GetNode(const std::string &node_id) const;
     [[nodiscard]] std::optional<TaskSnapshot> GetTask(const std::string &task_id) const;
@@ -224,6 +246,7 @@ class ResourceController {
         TimePoint last_heartbeat;
         std::set<std::uint32_t> allocated_cpu_cores;
         std::uint64_t used_memory_bytes{0};
+        std::string workload_health_error;
         std::map<std::string, ComputeResourceRecord> compute_resources;
         std::map<std::string, NetworkChannelRecord> network_channels;
     };
@@ -233,7 +256,13 @@ class ResourceController {
         TaskState state{TaskState::kPending};
         std::optional<Allocation> allocation;
         std::uint64_t last_allocation_generation{0};
+        std::chrono::milliseconds lease_duration{30'000};
         std::string status_message;
+    };
+
+    struct TaskStateTransition {
+        TaskState from;
+        TaskState to;
     };
 
     static Status ValidateNode(const NodeDescriptor &node, const std::string &agent_instance_id,
@@ -241,16 +270,18 @@ class ResourceController {
     static Status ValidateTask(const TaskSpec &task);
     static bool HasActiveAllocations(const NodeRecord &node);
     static bool IsTerminal(TaskState state);
-    static bool CanReportTransition(TaskState from, TaskState to);
+    static bool CanReportTransition(TaskStateTransition transition);
 
     bool TryCreateAllocation(const NodeRecord &node, const TaskSpec &task, Allocation *allocation) const;
     void ReserveAllocation(NodeRecord *node, const Allocation &allocation);
     void ReleaseAllocation(TaskRecord *task);
     Status FinishTask(TaskRecord *task, TaskState state, std::string message);
-
     mutable std::mutex mutex_;
     std::map<std::string, NodeRecord> nodes_;
     std::map<std::string, TaskRecord> tasks_;
+    std::deque<std::string> terminal_task_order_;
+    std::size_t max_terminal_tasks_{4'096};
+    std::shared_ptr<const PlacementPolicy> placement_policy_;
     std::uint64_t next_allocation_generation_{1};
 };
 

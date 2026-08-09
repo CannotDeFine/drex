@@ -48,6 +48,12 @@ The controller owns cluster-wide state:
 It also owns a per-node command queue. Agents pull launch and cancellation
 intent over an outbound bRPC long poll, so task dispatch does not require the
 Controller or Client to open an inbound connection to a device node.
+`ControllerCoordinator` retains pending task order and reconciles it when nodes
+or capacity become available. Resource accounting remains in
+`ResourceController`, while a replaceable `PlacementPolicy` chooses among
+already-feasible full node and proposed-allocation snapshots. Policy code runs
+outside the state lock, and the selected candidate is revalidated before
+reservation.
 
 The controller must not manipulate a worker's local cgroups or device runtime.
 It records desired allocation and delegates enforcement to the agent.
@@ -57,13 +63,20 @@ It records desired allocation and delegates enforcement to the agent.
 One agent runs on each device node. The current implementation provides the
 resource-provider and atomic-inventory foundation, the `drex-agent`
 registration and heartbeat process, a command-pull runtime, and a local process
-executor. Its Controller client can submit task-state reports, and its
-durable outbox retains terminal results until those reports succeed. Its
+executor. Its Controller client reports task states and renews active leases;
+its durable outbox retains terminal results until those reports reconcile. Its
 advertised bRPC endpoint exposes live runtime status. The executable composes
 these components only behind an explicit CPU execution flag and a successfully
 probed, delegated cgroup v2 subtree. Production authentication, workload
 credentials, namespaces, and device enforcement remain later runtime slices.
-The agent owns node-local behavior:
+Retryable Controller responses retain a pending result, a superseded terminal
+race is acknowledged, and a stable rejection is quarantined durably. Lease,
+outbox, and isolation failures drain new admission through the next heartbeat
+without mutating node inventory.
+The Agent layer owns the following node-local responsibilities. The current
+CPU composition implements process creation, cancellation, cgroup enforcement,
+lease renewal, and terminal reporting; workspace transfer, output streaming,
+accelerator enforcement, and network enforcement remain future slices:
 
 - compute-provider and network-channel discovery with periodic heartbeats;
 - allocation-token validation;
@@ -117,6 +130,12 @@ An agent must receive the complete allocation, including assigned compute
 resource and network-channel IDs. Selecting only a node is insufficient because
 it cannot enforce the resource decision.
 
+One v1 `Task` owns one `Allocation`, and one allocation belongs to one node.
+The current multi-node pool distributes independent tasks across Agents; it
+does not claim gang scheduling for one distributed job. A future distributed
+job contract must use a new placement-group/job model with multiple child
+allocations and end-to-end network paths rather than overloading this field.
+
 Built-in compute kinds are CPU, GPU, NPU, FPGA, DPU, and ASIC. A named custom
 kind preserves extensibility without weakening validation for the built-in
 set. Resource profiles are inventory data rather than hard-coded product
@@ -133,6 +152,8 @@ models, and every profile declares a low, medium, or high tier.
 5. Task cancellation terminates the complete process group.
 6. User-provided paths never escape the agent workspace.
 7. External scheduler failures do not silently corrupt DReX accounting.
+8. Isolation cleanup and result reconciliation failures close admission before
+   Controller capacity can be reused unsafely.
 
 ## Source layout
 
@@ -162,6 +183,8 @@ renewal, cancellation, agent task-state reports, and per-node command polling.
 Launch commands remain pending until acknowledged and are redelivered with a
 stable ID and sequence. Cancellation wakes the target node's long poll. A
 maintenance loop marks silent nodes stale and expires allocation leases.
+Pending tasks are reconciled automatically after node registration, capacity
+release, command acknowledgement, and maintenance sweeps.
 
 The first user Client is implemented in `client/`. Its reusable bRPC adapter
 preserves stable Controller error codes, while `drex-client` provides submit,
@@ -186,6 +209,10 @@ canonical executable and working-directory paths to Agent policy roots, merges
 optional scheduling-backend launch configuration, and calls `execve` without a
 shell. It owns one process group per allocation, escalates cancellation from
 `SIGTERM` to `SIGKILL`, reaps children, and kills work at local lease expiry.
+Controller-provided remaining durations are applied to the Agent's monotonic
+clock and extended only after a renewal is acknowledged, avoiding dependence
+on synchronized host wall clocks. A separate lease runtime renews active work
+before that local deadline and drains admission while renewal is failing.
 Before `execve`, the child joins an allocation cgroup that enforces the assigned
 cpuset, memory and swap policy, and PID limit. Terminal reporting waits until
 the complete descendant cgroup is empty and removed.
@@ -212,11 +239,12 @@ The first node-scheduling boundary is also implemented in `agent/`. A
 DReX-owned validator binds Controller allocation data to the local node,
 current inventory, an unexpired lease generation, and concrete CPU, compute,
 memory, and network capacity before creating a scheduling request. This
-structural validation does not authenticate who sent the allocation; the future
-execution RPC must enforce Controller identity at its transport boundary. The
-transparent CUDA adapter converts validated options and hints into a structured
-XSched launch environment without adding XSched as a source or build dependency.
-The future Agent executor will apply this configuration to child processes. See
+structural validation does not authenticate who sent the allocation; the
+future authenticated control channel must enforce Controller identity at its
+transport boundary. The transparent CUDA adapter converts validated options
+and hints into a structured XSched launch environment without adding XSched as
+a source or build dependency. The local process executor applies this
+configuration to child processes. See
 [Node Scheduling Backends](scheduling-backends.md).
 
 The domain core remains independent of bRPC and wall-clock time. The service

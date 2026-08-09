@@ -23,6 +23,10 @@ bool MatchesAcknowledgement(const NodeCommand &command,
 
 } // namespace
 
+NodeCommandQueue::NodeCommandQueue(std::size_t max_completed_commands)
+    : max_completed_commands_(
+          std::max<std::size_t>(max_completed_commands, 1)) {}
+
 void NodeCommandQueue::EnqueueLaunch(const Allocation &allocation,
                                      const ProcessSpec &process,
                                      const std::string &agent_instance_id) {
@@ -50,6 +54,15 @@ void NodeCommandQueue::Enqueue(NodeCommandKind kind, const Allocation &allocatio
 
     auto &commands = pending_by_node_[allocation.node_id];
     if (kind == NodeCommandKind::kCancelTask) {
+        for (const auto &pending : commands) {
+            if (pending.command.kind == NodeCommandKind::kLaunchTask &&
+                pending.command.allocation.allocation_id ==
+                    allocation.allocation_id &&
+                pending.command.allocation.lease.generation ==
+                    allocation.lease.generation) {
+                known_command_ids_.erase(pending.command.command_id);
+            }
+        }
         commands.erase(std::remove_if(commands.begin(), commands.end(),
                                       [&allocation](const PendingCommand &pending) {
                                           return pending.command.kind == NodeCommandKind::kLaunchTask &&
@@ -163,8 +176,9 @@ AcknowledgementClaim NodeCommandQueue::ClaimAcknowledgement(
 void NodeCommandQueue::CompleteAcknowledgement(const std::string &command_id,
                                                NodeCommandOutcome outcome) {
     std::lock_guard<bthread::Mutex> lock(mutex_);
-    for (auto &[node_id, commands] : pending_by_node_) {
-        (void)node_id;
+    for (auto node = pending_by_node_.begin(); node != pending_by_node_.end();
+         ++node) {
+        auto &commands = node->second;
         const auto pending = std::find_if(
             commands.begin(), commands.end(), [&command_id](const PendingCommand &candidate) {
                 return candidate.command.command_id == command_id;
@@ -172,8 +186,22 @@ void NodeCommandQueue::CompleteAcknowledgement(const std::string &command_id,
         if (pending == commands.end() || !pending->acknowledgement_in_progress) {
             continue;
         }
-        completed_by_id_.emplace(command_id, CompletedCommand{pending->command, outcome});
+        const auto [completed, inserted] = completed_by_id_.emplace(
+            command_id, CompletedCommand{pending->command, outcome});
+        (void)completed;
+        if (inserted) {
+            completed_order_.push_back(command_id);
+        }
         commands.erase(pending);
+        if (commands.empty()) {
+            pending_by_node_.erase(node);
+        }
+        while (completed_order_.size() > max_completed_commands_) {
+            std::string expired_id = std::move(completed_order_.front());
+            completed_order_.pop_front();
+            completed_by_id_.erase(expired_id);
+            known_command_ids_.erase(expired_id);
+        }
         return;
     }
 }
@@ -196,17 +224,45 @@ void NodeCommandQueue::ReleaseAcknowledgement(const std::string &command_id) {
 
 void NodeCommandQueue::Discard(const std::string &command_id) {
     std::lock_guard<bthread::Mutex> lock(mutex_);
-    for (auto &[node_id, commands] : pending_by_node_) {
-        (void)node_id;
+    for (auto node = pending_by_node_.begin(); node != pending_by_node_.end();
+         ++node) {
+        auto &commands = node->second;
         const auto pending = std::find_if(
             commands.begin(), commands.end(), [&command_id](const PendingCommand &candidate) {
                 return candidate.command.command_id == command_id;
             });
         if (pending != commands.end()) {
             commands.erase(pending);
+            known_command_ids_.erase(command_id);
+            if (commands.empty()) {
+                pending_by_node_.erase(node);
+            }
             return;
         }
     }
+}
+
+NodeCommandQueue::Snapshot NodeCommandQueue::GetSnapshot() const {
+    std::lock_guard<bthread::Mutex> lock(mutex_);
+    std::size_t pending_commands = 0;
+    for (const auto &[node_id, commands] : pending_by_node_) {
+        (void)node_id;
+        pending_commands += commands.size();
+    }
+    return {pending_commands, completed_by_id_.size(),
+            known_command_ids_.size()};
+}
+
+std::set<std::string> NodeCommandQueue::ReferencedTaskIds() const {
+    std::lock_guard<bthread::Mutex> lock(mutex_);
+    std::set<std::string> task_ids;
+    for (const auto &[node_id, commands] : pending_by_node_) {
+        (void)node_id;
+        for (const auto &pending : commands) {
+            task_ids.insert(pending.command.allocation.task_id);
+        }
+    }
+    return task_ids;
 }
 
 } // namespace drex::controller

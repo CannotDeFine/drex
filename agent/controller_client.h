@@ -5,6 +5,7 @@
 
 #include <brpc/channel.h>
 
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -43,6 +44,23 @@ struct NodeCommandAcknowledgement {
     std::string message;
 };
 
+struct AgentAdmissionStatus {
+    bool accepts_tasks{false};
+    std::string health_error;
+};
+
+struct LeaseRenewalRequest {
+    std::string task_id;
+    std::uint64_t lease_generation{0};
+    std::chrono::milliseconds lease_duration{0};
+};
+
+struct LeaseRenewalResult {
+    ControllerCallResult call;
+    std::uint64_t lease_generation{0};
+    std::chrono::milliseconds remaining_duration{0};
+};
+
 struct TaskStateReport {
     std::string task_id;
     std::uint64_t lease_generation{0};
@@ -55,6 +73,7 @@ struct AgentHeartbeat {
     std::string node_id;
     std::string agent_instance_id;
     std::uint64_t generation{0};
+    AgentAdmissionStatus admission;
 };
 
 class ControllerClient {
@@ -63,7 +82,8 @@ class ControllerClient {
 
     [[nodiscard]] virtual ControllerCallResult RegisterNode(const resource::NodeDescriptor &node,
                                                             const std::string &agent_instance_id,
-                                                            std::uint64_t heartbeat_generation) = 0;
+                                                            std::uint64_t heartbeat_generation,
+                                                            const AgentAdmissionStatus &admission) = 0;
     [[nodiscard]] virtual ControllerCallResult Heartbeat(
         const AgentHeartbeat &heartbeat) = 0;
     [[nodiscard]] virtual NodeCommandPollResult PollNodeCommands(
@@ -72,6 +92,8 @@ class ControllerClient {
         const NodeCommandAcknowledgement &acknowledgement) = 0;
     [[nodiscard]] virtual ControllerCallResult ReportTaskState(
         const TaskStateReport &report) = 0;
+    [[nodiscard]] virtual LeaseRenewalResult RenewLease(
+        const LeaseRenewalRequest &request) = 0;
 };
 
 struct BrpcControllerClientOptions {
@@ -89,7 +111,8 @@ class BrpcControllerClient final : public ControllerClient {
 
     [[nodiscard]] ControllerCallResult RegisterNode(const resource::NodeDescriptor &node,
                                                     const std::string &agent_instance_id,
-                                                    std::uint64_t heartbeat_generation) override;
+                                                    std::uint64_t heartbeat_generation,
+                                                    const AgentAdmissionStatus &admission) override;
     [[nodiscard]] ControllerCallResult Heartbeat(
         const AgentHeartbeat &heartbeat) override;
     [[nodiscard]] NodeCommandPollResult PollNodeCommands(
@@ -98,6 +121,8 @@ class BrpcControllerClient final : public ControllerClient {
         const NodeCommandAcknowledgement &acknowledgement) override;
     [[nodiscard]] ControllerCallResult ReportTaskState(
         const TaskStateReport &report) override;
+    [[nodiscard]] LeaseRenewalResult RenewLease(
+        const LeaseRenewalRequest &request) override;
 
   private:
     brpc::Channel channel_;

@@ -1,9 +1,11 @@
 #include "controller/resource_controller.h"
+#include "controller/placement_policy.h"
 
 #include <algorithm>
 #include <chrono>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <utility>
@@ -22,6 +24,8 @@ using drex::controller::NetworkKind;
 using drex::controller::NetworkRequirement;
 using drex::controller::NodeDescriptor;
 using drex::controller::NodeHealth;
+using drex::controller::PlacementCandidate;
+using drex::controller::PlacementPolicy;
 using drex::controller::ProcessSpec;
 using drex::controller::ResourceController;
 using drex::controller::Status;
@@ -212,7 +216,7 @@ bool TestLeaseRenewalAndExpiry() {
     ok &= ExpectStatus(controller.ReportTaskState("expiry-report-task",
                                                   expiry_report_allocation.allocation->lease.generation,
                                                   TaskState::kExpired, now + 49ms),
-                       StatusCode::kFailedPrecondition,
+                       StatusCode::kRetryLater,
                        "Agent must not expire an allocation before the Controller deadline");
     ok &= ExpectStatus(controller.ReportTaskState("expiry-report-task",
                                                   expiry_report_allocation.allocation->lease.generation,
@@ -274,6 +278,23 @@ bool TestNodeTaskAdmissionCapability() {
     ok &= ExpectStatus(controller.Allocate("admission-task", 1s, now).status,
                        StatusCode::kOk,
                        "Controller should allocate after task admission is enabled");
+    ok &= ExpectStatus(
+        controller.Heartbeat("node-a", kAgentInstance, 3, now + 1ms, false,
+                             "task isolation cleanup is blocked"),
+        StatusCode::kOk,
+        "dynamic admission should change while an allocation is active");
+    const auto draining = controller.GetNode("node-a");
+    ok &= Expect(draining.has_value() &&
+                     !draining->descriptor.accepts_tasks &&
+                     draining->workload_health_error ==
+                         "task isolation cleanup is blocked",
+                 "dynamic workload health should be visible without inventory mutation");
+    ok &= ExpectStatus(controller.SubmitTask(MakeGpuTask("drained-task", 10)),
+                       StatusCode::kOk,
+                       "work should remain pending while a node is draining");
+    ok &= ExpectStatus(controller.Allocate("drained-task", 1s, now + 1ms).status,
+                       StatusCode::kResourceExhausted,
+                       "a dynamically degraded node must reject new allocations");
     return ok;
 }
 
@@ -353,7 +374,11 @@ bool TestSixComputeKindsProfilesAndNetworkPooling() {
         {ComputeTier::kLow, "low"}, {ComputeTier::kMedium, "medium"}, {ComputeTier::kHigh, "high"}};
     for (const auto &[kind, name] : tiered_kinds) {
         for (const auto &[tier, tier_name] : profile_tiers) {
-            node.compute_resources.push_back(MakeComputeResource(name + "-" + tier_name, kind, name + "-" + tier_name, tier));
+            std::string profile = name;
+            profile += '-';
+            profile += tier_name;
+            node.compute_resources.push_back(
+                MakeComputeResource(profile, kind, profile, tier));
         }
     }
     node.compute_resources.push_back(MakeComputeResource("fpga-medium", ComputeKind::kFpga, "fpga-medium", ComputeTier::kMedium));
@@ -449,10 +474,16 @@ bool TestSixComputeKindsProfilesAndNetworkPooling() {
     for (const auto &[kind, name] : tiered_kinds) {
         for (const auto &[tier, tier_name] : profile_tiers) {
             TaskSpec profile_task;
-            profile_task.task_id = name + "-" + tier_name + "-profile-task";
+            std::string profile = name;
+            profile += '-';
+            profile += tier_name;
+            profile_task.task_id = profile;
+            profile_task.task_id += "-profile-task";
             profile_task.process = ProcessSpec{{"/bin/true"}, {}, "/tmp"};
+            profile_task.cpu_core_count = 1;
+            profile_task.memory_bytes = 1'024;
             ComputeRequirement requirement = MakeComputeRequirement(kind, 1);
-            requirement.profile = name + "-" + tier_name;
+            requirement.profile = std::move(profile);
             requirement.memory_bytes = 128;
             requirement.compute_units = 1;
             profile_task.compute_resources.push_back(requirement);
@@ -473,10 +504,12 @@ bool TestSixComputeKindsProfilesAndNetworkPooling() {
     TaskSpec competing_network_task;
     competing_network_task.task_id = "competing-network-task";
     competing_network_task.process = ProcessSpec{{"/bin/true"}, {}, "/tmp"};
+    competing_network_task.cpu_core_count = 1;
+    competing_network_task.memory_bytes = 1'024;
     network.bandwidth_mbps = 50'000;
     competing_network_task.network = network;
     ok &= ExpectStatus(controller.SubmitTask(competing_network_task), StatusCode::kOk,
-                       "network-only reservation should be accepted");
+                       "network reservation with a host runtime should be accepted");
     ok &= ExpectStatus(controller.Allocate("competing-network-task", 30s, now).status, StatusCode::kResourceExhausted,
                        "network bandwidth must not be overcommitted");
 
@@ -509,17 +542,26 @@ bool TestValidationAndTaskTransitions() {
     TaskSpec invalid_custom_kind;
     invalid_custom_kind.task_id = "invalid-task";
     invalid_custom_kind.process = ProcessSpec{{"/bin/true"}, {}, "/tmp"};
+    invalid_custom_kind.cpu_core_count = 1;
+    invalid_custom_kind.memory_bytes = 1'024;
     invalid_custom_kind.compute_resources.push_back(MakeComputeRequirement(ComputeKind::kCustom, 10));
     ok &= ExpectStatus(controller.SubmitTask(invalid_custom_kind), StatusCode::kInvalidArgument,
                        "custom compute kind should require a stable name");
+
+    TaskSpec missing_host_memory = MakeGpuTask("missing-host-memory", 10);
+    missing_host_memory.memory_bytes = 0;
+    ok &= ExpectStatus(controller.SubmitTask(missing_host_memory),
+                       StatusCode::kInvalidArgument,
+                       "executable task should require positive host memory");
 
     TaskSpec pending;
     pending.task_id = "pending-task";
     pending.process = ProcessSpec{{"/bin/true"}, {}, "/tmp"};
     pending.cpu_core_count = 1;
+    pending.memory_bytes = 1'024;
     ok &= ExpectStatus(controller.SubmitTask(pending), StatusCode::kOk, "CPU task should be accepted");
-    ok &= ExpectStatus(controller.CancelTask("pending-task", "client canceled"), StatusCode::kOk, "pending task should be cancelable");
-    ok &= ExpectStatus(controller.CancelTask("pending-task", "client canceled again"), StatusCode::kOk,
+    ok &= ExpectStatus(controller.CancelTask({"pending-task", "client canceled"}), StatusCode::kOk, "pending task should be cancelable");
+    ok &= ExpectStatus(controller.CancelTask({"pending-task", "client canceled again"}), StatusCode::kOk,
                        "repeated cancellation should be idempotent");
     ok &= ExpectStatus(controller.Allocate("pending-task", 1s, now).status, StatusCode::kFailedPrecondition,
                        "canceled task must not be allocated");
@@ -558,6 +600,124 @@ bool TestExplicitCpuCoreIds() {
     return ok;
 }
 
+bool TestTerminalTaskRetentionBound() {
+    ResourceController controller(1);
+    const auto now = MonotonicClock::time_point{};
+    bool ok = ExpectStatus(
+        controller.RegisterNode(MakeGpuNode(), kAgentInstance, 1, now),
+        StatusCode::kOk, "retention test node should register");
+
+    for (std::uint64_t index = 1; index <= 2; ++index) {
+        const std::string task_id = "retained-task-" + std::to_string(index);
+        ok &= ExpectStatus(controller.SubmitTask(MakeGpuTask(task_id, 10)),
+                           StatusCode::kOk,
+                           "retention test task should submit");
+        const auto allocation = controller.Allocate(task_id, 30s, now);
+        ok &= ExpectStatus(allocation.status, StatusCode::kOk,
+                           "retention test task should allocate");
+        if (!allocation.allocation.has_value()) {
+            return false;
+        }
+        ok &= ExpectStatus(
+            controller.ReportTaskState(
+                task_id, allocation.allocation->lease.generation,
+                TaskState::kSucceeded, now),
+            StatusCode::kOk, "retention test task should finish");
+    }
+
+    controller.PruneTerminalTasks({"retained-task-1"});
+    ok &= Expect(controller.GetTask("retained-task-1").has_value() &&
+                     !controller.GetTask("retained-task-2").has_value(),
+                 "an unacknowledged command must protect its terminal task tombstone");
+
+    const std::string final_task_id = "retained-task-3";
+    ok &= ExpectStatus(controller.SubmitTask(MakeGpuTask(final_task_id, 10)),
+                       StatusCode::kOk, "final retention task should submit");
+    const auto final_allocation = controller.Allocate(final_task_id, 30s, now);
+    if (!final_allocation.allocation.has_value()) {
+        return false;
+    }
+    ok &= ExpectStatus(
+        controller.ReportTaskState(
+            final_task_id, final_allocation.allocation->lease.generation,
+            TaskState::kSucceeded, now),
+        StatusCode::kOk, "final retention task should finish");
+    controller.PruneTerminalTasks();
+    ok &= Expect(!controller.GetTask("retained-task-1").has_value() &&
+                     controller.GetTask(final_task_id).has_value(),
+                 "unprotected terminal history should evict its oldest tombstone");
+    return ok;
+}
+
+bool TestFirstSubmissionOwnsLeaseDuration() {
+    ResourceController controller;
+    TaskSpec task = MakeGpuTask("lease-owner-task", 10);
+    bool ok = ExpectStatus(controller.SubmitTask(task, 10s), StatusCode::kOk,
+                           "first lease-bearing submission should succeed");
+    ok &= ExpectStatus(controller.SubmitTask(task, 90s),
+                       StatusCode::kAlreadyExists,
+                       "duplicate submission should preserve the original task");
+    const auto snapshot = controller.GetTask(task.task_id);
+    ok &= Expect(snapshot.has_value() && snapshot->lease_duration == 10s,
+                 "the first accepted submission must own the scheduling lease duration");
+    return ok;
+}
+
+class LastFitPlacementPolicy final : public PlacementPolicy {
+  public:
+    [[nodiscard]] std::optional<std::size_t> Select(
+        const TaskSpec &,
+        const std::vector<PlacementCandidate> &candidates) const override {
+        if (candidates.empty()) {
+            return std::nullopt;
+        }
+        saw_complete_candidate_ = std::all_of(
+            candidates.begin(), candidates.end(), [](const auto &candidate) {
+                return !candidate.node.descriptor.node_id.empty() &&
+                       !candidate.node.compute_resources.empty() &&
+                       !candidate.proposed_allocation.compute_resources.empty();
+            });
+        return candidates.size() - 1;
+    }
+
+    [[nodiscard]] bool saw_complete_candidate() const {
+        return saw_complete_candidate_;
+    }
+
+  private:
+    mutable bool saw_complete_candidate_{false};
+};
+
+bool TestReplaceablePlacementPolicy() {
+    const auto policy = std::make_shared<LastFitPlacementPolicy>();
+    ResourceController controller(4'096, policy);
+    const auto now = MonotonicClock::time_point{};
+    NodeDescriptor first = MakeGpuNode();
+    NodeDescriptor second = MakeGpuNode();
+    second.node_id = "node-b";
+    second.endpoint = "127.0.0.1:50052";
+    second.compute_resources.front().resource_id = "gpu-1";
+
+    bool ok = ExpectStatus(
+        controller.RegisterNode(first, "agent-a", 1, now), StatusCode::kOk,
+        "first placement-policy node should register");
+    ok &= ExpectStatus(
+        controller.RegisterNode(second, "agent-b", 1, now), StatusCode::kOk,
+        "second placement-policy node should register");
+    ok &= ExpectStatus(controller.SubmitTask(MakeGpuTask("policy-task", 10)),
+                       StatusCode::kOk,
+                       "placement-policy task should submit");
+    const auto allocation = controller.Allocate("policy-task", 30s, now);
+    ok &= ExpectStatus(allocation.status, StatusCode::kOk,
+                       "placement-policy task should allocate");
+    ok &= Expect(allocation.allocation.has_value() &&
+                     allocation.allocation->node_id == "node-b",
+                 "ResourceController should honor its replaceable placement policy");
+    ok &= Expect(policy->saw_complete_candidate(),
+                 "placement policy should receive full node and proposed allocation snapshots");
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -565,7 +725,10 @@ int main() {
                     TestHeartbeatHealthAndGeneration() && TestNodeTaskAdmissionCapability() &&
                     TestAgentTakeoverAndInventoryReconciliation() &&
                     TestSixComputeKindsProfilesAndNetworkPooling() &&
-                    TestValidationAndTaskTransitions() && TestExplicitCpuCoreIds();
+                    TestValidationAndTaskTransitions() && TestExplicitCpuCoreIds() &&
+                    TestTerminalTaskRetentionBound() &&
+                    TestFirstSubmissionOwnsLeaseDuration() &&
+                    TestReplaceablePlacementPolicy();
     if (ok) {
         std::cout << "resource_controller_test: PASS\n";
         return 0;

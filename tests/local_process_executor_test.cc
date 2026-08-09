@@ -86,6 +86,67 @@ class ExitRecorder {
     std::vector<ProcessExitEvent> events_;
 };
 
+struct RecoverableCleanupState {
+    std::atomic<bool> allow_cleanup{false};
+    std::atomic<std::size_t> attempts{0};
+};
+
+class RecoverableCleanupIsolation final
+    : public drex::agent::PreparedTaskIsolation {
+  public:
+    RecoverableCleanupIsolation(int attach_file, RecoverableCleanupState *state)
+        : attach_file_(attach_file), state_(state) {}
+
+    ~RecoverableCleanupIsolation() override { CloseAttachFile(); }
+
+    [[nodiscard]] int attach_file_descriptor() const override {
+        return attach_file_;
+    }
+
+    void CloseAttachFile() override {
+        if (attach_file_ >= 0) {
+            (void)close(attach_file_);
+            attach_file_ = -1;
+        }
+    }
+
+    [[nodiscard]] bool Kill(std::string *) override { return true; }
+
+    [[nodiscard]] drex::agent::TaskIsolationCleanupResult Cleanup() override {
+        CloseAttachFile();
+        state_->attempts.fetch_add(1);
+        if (!state_->allow_cleanup.load()) {
+            return drex::agent::TaskIsolationCleanupResult::Failed(
+                "injected cleanup failure");
+        }
+        return drex::agent::TaskIsolationCleanupResult::Complete();
+    }
+
+  private:
+    int attach_file_{-1};
+    RecoverableCleanupState *state_;
+};
+
+class RecoverableCleanupIsolator final : public drex::agent::TaskIsolator {
+  public:
+    explicit RecoverableCleanupIsolator(RecoverableCleanupState *state)
+        : state_(state) {}
+
+    [[nodiscard]] drex::agent::TaskIsolationPrepareResult Prepare(
+        const drex::agent::TaskIsolationRequest &) override {
+        const int attach_file = open("/dev/null", O_WRONLY | O_CLOEXEC);
+        if (attach_file < 0) {
+            return drex::agent::TaskIsolationPrepareResult::Failure(
+                "failed to open test task isolation sink");
+        }
+        return drex::agent::TaskIsolationPrepareResult::Success(
+            std::make_unique<RecoverableCleanupIsolation>(attach_file, state_));
+    }
+
+  private:
+    RecoverableCleanupState *state_;
+};
+
 NodeDescriptor MakeInventory() {
     NodeDescriptor node;
     node.node_id = "process-node";
@@ -212,9 +273,14 @@ bool TestLocalProcessLifecycle(const std::filesystem::path &self) {
     options.executable_roots.push_back(self.parent_path());
     options.termination_grace = 200ms;
     options.reap_interval = 5ms;
+    options.max_retained_processes = 2;
     options.scheduling_backend = &scheduling_backend;
     options.task_isolator = &task_isolator;
     options.unix_now_ms = [&now_ms]() { return now_ms.load(); };
+    options.monotonic_now = [&now_ms]() {
+        return std::chrono::steady_clock::time_point(
+            std::chrono::milliseconds(now_ms.load()));
+    };
     options.exit_observer = [&exits](const ProcessExitEvent &event) {
         exits.Record(event);
         return true;
@@ -271,9 +337,22 @@ bool TestLocalProcessLifecycle(const std::filesystem::path &self) {
              self, workspace, "--child-wait"});
         ok &= Expect(executor.Launch(leased).applied,
                      "leased child should launch before its deadline");
+        const auto active_leases = executor.ActiveLeases();
+        ok &= Expect(active_leases.size() == 1 &&
+                         active_leases.front().task_id == "task-lease" &&
+                         executor.ApplyLeaseRenewal(active_leases.front(), 100ms),
+                     "running lease should be discoverable and accept a Controller renewal");
         now_ms.fetch_add(20);
+        std::this_thread::sleep_for(20ms);
+        ok &= Expect(executor.Snapshot().running_processes == 1,
+                     "renewal should prevent termination at the original deadline");
+        now_ms.fetch_add(80);
         ok &= Expect(exits.WaitFor(ProcessExitKind::kLeaseExpired, 1),
-                     "executor should kill and reap work at the exact lease boundary");
+                     "executor should kill and reap work at the renewed lease boundary");
+        const auto snapshot = executor.Snapshot();
+        ok &= Expect(snapshot.running_processes == 0 &&
+                         snapshot.retained_processes <= 2,
+                     "finished process tombstones should respect their retention bound");
     }
     ok &= Expect(task_isolator.requests.size() == 3 &&
                      task_isolator.requests.front().cpu_core_ids ==
@@ -315,9 +394,90 @@ bool TestLocalProcessLifecycle(const std::filesystem::path &self) {
     ok &= Expect(!restricted.Launch(network_launch).applied,
                  "executor must reject unenforced network allocations");
 
+    LocalProcessExecutorOptions unhealthy_options;
+    unhealthy_options.workspace_root = workspace;
+    unhealthy_options.executable_roots.push_back(self.parent_path());
+    unhealthy_options.unix_now_ms = [&now_ms]() { return now_ms.load(); };
+    unhealthy_options.task_isolator = &task_isolator;
+    unhealthy_options.admission_error = []() {
+        return "task result outbox requires reconciliation";
+    };
+    LocalProcessExecutor unhealthy(MakeInventory(),
+                                   std::move(unhealthy_options));
+    api::LaunchTaskCommand unhealthy_launch = MakeLaunch(
+        {"allocation-unhealthy", "task-unhealthy", 7,
+         now_ms.load() + 10'000, self, workspace, "--child-check"});
+    ok &= Expect(!unhealthy.Launch(unhealthy_launch).applied,
+                 "unhealthy result delivery must block new task admission");
+
     std::error_code cleanup_error;
     std::filesystem::remove_all(workspace, cleanup_error);
     ok &= Expect(!cleanup_error, "test workspace should be removable");
+    return ok;
+}
+
+bool TestCleanupFailureBlocksAdmission(const std::filesystem::path &self) {
+    char directory_template[] = "/tmp/drex-process-cleanup.XXXXXX";
+    char *created_directory = mkdtemp(directory_template);
+    if (!Expect(created_directory != nullptr,
+                "cleanup test workspace should be created")) {
+        return false;
+    }
+    const std::filesystem::path workspace = created_directory;
+    std::int64_t now_ms = 1'700'000'000'000;
+    RecoverableCleanupState cleanup_state;
+    RecoverableCleanupIsolator task_isolator(&cleanup_state);
+    TestSchedulingBackend scheduling_backend;
+    ExitRecorder exits;
+
+    LocalProcessExecutorOptions options;
+    options.workspace_root = workspace;
+    options.executable_roots.push_back(self.parent_path());
+    options.termination_grace = 200ms;
+    options.reap_interval = 5ms;
+    options.task_isolator = &task_isolator;
+    options.scheduling_backend = &scheduling_backend;
+    options.unix_now_ms = [now_ms]() { return now_ms; };
+    options.exit_observer = [&exits](const ProcessExitEvent &event) {
+        exits.Record(event);
+        return true;
+    };
+
+    bool ok = true;
+    {
+        LocalProcessExecutor executor(MakeInventory(), std::move(options));
+        const api::LaunchTaskCommand blocked = MakeLaunch(
+            {"allocation-cleanup-blocked", "task-cleanup-blocked", 10,
+             now_ms + 10'000, self, workspace, "--child-check"});
+        ok &= Expect(executor.Launch(blocked).applied,
+                     "cleanup failure fixture should launch");
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (cleanup_state.attempts.load() == 0 &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(5ms);
+        }
+        ok &= Expect(cleanup_state.attempts.load() > 0 && exits.size() == 0,
+                     "cleanup failure must retain the terminal event");
+
+        const api::LaunchTaskCommand held = MakeLaunch(
+            {"allocation-cleanup-held", "task-cleanup-held", 11,
+             now_ms + 10'000, self, workspace, "--child-check"});
+        ok &= Expect(!executor.Launch(held).applied,
+                     "unresolved cleanup failure must block new admission");
+
+        cleanup_state.allow_cleanup.store(true);
+        ok &= Expect(exits.WaitFor(ProcessExitKind::kSucceeded, 1),
+                     "terminal result should be emitted after cleanup recovers");
+        ok &= Expect(executor.Launch(held).applied,
+                     "admission should recover after isolation cleanup succeeds");
+        ok &= Expect(exits.WaitFor(ProcessExitKind::kSucceeded, 2),
+                     "post-recovery workload should complete normally");
+    }
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(workspace, cleanup_error);
+    ok &= Expect(!cleanup_error,
+                 "cleanup test workspace should be removable");
     return ok;
 }
 
@@ -332,7 +492,8 @@ int main(int argc, char **argv) {
     const std::filesystem::path self =
         std::filesystem::canonical("/proc/self/exe", error);
     const bool ok = Expect(!error, "test executable path should resolve") &&
-                    TestLocalProcessLifecycle(self);
+                    TestLocalProcessLifecycle(self) &&
+                    TestCleanupFailureBlocksAdmission(self);
     if (ok) {
         std::cout << "local_process_executor_test: PASS\n";
         return 0;

@@ -91,7 +91,8 @@ api::NodeCommand MakeCancelCommand() {
 class ScriptedControllerClient final : public ControllerClient {
   public:
     ControllerCallResult RegisterNode(const NodeDescriptor &, const std::string &,
-                                      std::uint64_t) override {
+                                      std::uint64_t,
+                                      const drex::agent::AgentAdmissionStatus &) override {
         return ControllerCallResult::Success();
     }
 
@@ -123,6 +124,11 @@ class ScriptedControllerClient final : public ControllerClient {
 
     ControllerCallResult ReportTaskState(const TaskStateReport &) override {
         return ControllerCallResult::Success();
+    }
+
+    drex::agent::LeaseRenewalResult RenewLease(
+        const drex::agent::LeaseRenewalRequest &) override {
+        return {ControllerCallResult::Success(), 1, 30s};
     }
 
     std::deque<NodeCommandPollResult> poll_results;
@@ -172,7 +178,8 @@ bool TestExecutionAndAcknowledgementRetries() {
     client.poll_results.push_back(
         {ControllerCallResult::Success(), {cancel}});
     client.ack_results.push_back(
-        ControllerCallResult::Failure(111, "ack transport unavailable"));
+        ControllerCallResult::Failure(api::ERROR_CODE_INTERNAL,
+                                      "Controller acknowledgement is uncertain"));
     client.ack_results.push_back(ControllerCallResult::Success());
     client.ack_results.push_back(ControllerCallResult::Failure(
         api::ERROR_CODE_FAILED_PRECONDITION, "cancellation remains pending"));

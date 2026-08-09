@@ -12,12 +12,16 @@ Controller、Agent 和 Client 三层架构，并独立实现资源发现、准�
 - `drex-agent` 在通告的节点端点提供版本化的
   `drex.agent.v1.AgentService` 状态接口；
 - Controller 支持节点注册与健康状态、任务生命周期、资源放置和租约回收；
+- 资源暂时不足时任务保留为 `PENDING`，节点上线或容量释放后自动继续调度；
 - Controller 提供按设备节点隔离的长轮询指令队列，支持 launch/cancel
   至少一次投递和幂等确认；
 - Agent 命令运行时通过独立线程拉取指令，在 Ack 失败时避免重复 launch，
   并通过可替换 Executor 边界隔离任务执行实现；
 - Agent 的 bRPC Controller 客户端支持带 allocation 代次的任务状态上报；
-- 任务终态先写入可重启恢复的 Agent 本地 outbox，Controller 确认后才删除；
+- Agent 为运行中的任务自动续租，并使用本地单调时钟执行 Controller 返回的
+  相对剩余租期，避免设备节点时钟偏差影响任务；
+- 任务终态先写入可重启恢复的 Agent 本地 outbox；永久拒绝会隔离保存并关闭
+  本地准入，避免阻塞后续结果；
 - 任务使用不经过 shell 的参数数组、环境变量和绝对工作目录描述本地进程；
 - 本地进程 Executor 在启动前复核 allocation 与租约，限制工作目录和可执行
   文件根目录，并负责进程组取消、子进程回收和租约到期终止；
@@ -106,8 +110,8 @@ Controller。下面两条命令应分别在两个设备节点上执行；地址�
 Agent 当前注册 Linux CPU/内存，并在 NVML 可用时注册 NVIDIA GPU。GPU Provider
 是可选的，因此同一程序也能运行在 CPU-only 设备节点。Agent 会重试临时的
 bRPC 失败；Controller 重启丢失内存状态后，Agent 会自动重新注册。通告端点
-必须能从资源池网络访问，`GetStatus` 会返回实时注册状态、心跳代次和最近错误。
-Controller 与 Agent 当前都没有认证，不应暴露到不可信网络。
+用于运维和监控系统查询 `GetStatus`；它不承担任务投递，Client 也不会连接该
+端点。Controller 与 Agent 当前都没有认证，不应暴露到不可信网络。
 
 如需在可信环境启用 CPU 任务闭环，必须同时配置本地策略目录和一个由服务管理器
 预先委派的空 cgroup v2 子树：
@@ -131,6 +135,8 @@ controller，并允许创建子 cgroup。Agent 启动时会实际创建、配置
 探测 cgroup；任一步失败都会拒绝开启执行，而不是降级成只记账。每个任务必须
 申请正数 CPU core 和内存，执行器使用 cpuset、`memory.max`、禁用 swap、
 `pids.max` 和 group OOM policy 强制约束，并在终态前清理整个 cgroup。
+运行中的任务由 Agent 自动向 Controller 续租；续租失败不会在本地推测性延长
+租期，并会暂时关闭新任务准入，直到控制面恢复。
 
 任务工作目录和可执行文件仍必须分别位于对应策略根目录内。当前组合没有配置
 加速器调度后端，也没有网络通道强制执行，因此只向 Controller 广告 CPU 和

@@ -30,6 +30,7 @@ enum ErrorCode {
     ERROR_CODE_NOT_FOUND = 10003;
     ERROR_CODE_FAILED_PRECONDITION = 10004;
     ERROR_CODE_RESOURCE_EXHAUSTED = 10005;
+    ERROR_CODE_RETRY_LATER = 10006;
     ERROR_CODE_INTERNAL = 10999;
 }
 
@@ -85,6 +86,16 @@ enum NodeCommandResult {
     NODE_COMMAND_RESULT_REJECTED = 2;
 }
 
+// Describes how the Controller reconciled an Agent task-state report. A
+// superseded report is durably acknowledged even though another terminal state
+// is already authoritative for the same allocation generation.
+enum TaskStateReportDisposition {
+    TASK_STATE_REPORT_DISPOSITION_UNSPECIFIED = 0;
+    TASK_STATE_REPORT_DISPOSITION_APPLIED = 1;
+    TASK_STATE_REPORT_DISPOSITION_DUPLICATE = 2;
+    TASK_STATE_REPORT_DISPOSITION_SUPERSEDED = 3;
+}
+
 message AgentEndpoint {
     string host = 1;
     uint32 port = 2;
@@ -129,12 +140,20 @@ message NodeDescriptor {
     repeated uint32 cpu_core_ids = 8;
 }
 
+// Dynamic execution health is separate from the node's resource inventory so
+// an Agent can drain new work without changing active allocations.
+message NodeRuntimeStatus {
+    bool accepts_tasks = 1;
+    string health_error = 2;
+}
+
 message NodeRecord {
     NodeDescriptor node = 1;
     NodeHealth health = 2;
     uint64 heartbeat_generation = 3;
     int64 last_heartbeat_unix_ms = 4;
     string agent_instance_id = 5;
+    string workload_health_error = 6;
 }
 
 message ComputeRequirement {
@@ -200,6 +219,9 @@ message Lease {
     string lease_id = 1;
     uint64 generation = 2;
     int64 expires_at_unix_ms = 3;
+    // Relative to the response or command containing this lease. Agents use
+    // this duration with a local monotonic clock and do not compare host clocks.
+    uint64 remaining_duration_ms = 4;
 }
 
 message Allocation {
@@ -224,6 +246,7 @@ message RegisterNodeRequest {
     NodeDescriptor node = 1;
     uint64 heartbeat_generation = 2;
     string agent_instance_id = 3;
+    NodeRuntimeStatus runtime_status = 4;
 }
 
 message RegisterNodeResponse {
@@ -234,6 +257,7 @@ message HeartbeatRequest {
     string node_id = 1;
     uint64 heartbeat_generation = 2;
     string agent_instance_id = 3;
+    NodeRuntimeStatus runtime_status = 4;
 }
 
 message HeartbeatResponse {
@@ -284,6 +308,7 @@ message ReportTaskStateRequest {
 
 message ReportTaskStateResponse {
     TaskRecord task = 1;
+    TaskStateReportDisposition disposition = 2;
 }
 
 message LaunchTaskCommand {

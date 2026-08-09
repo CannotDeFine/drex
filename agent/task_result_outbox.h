@@ -18,7 +18,9 @@ struct TaskResultOutboxOptions {
 
 struct TaskResultOutboxSnapshot {
     bool running{false};
+    bool healthy{true};
     std::size_t pending_results{0};
+    std::size_t rejected_results{0};
     int last_error_code{0};
     std::string last_error;
 };

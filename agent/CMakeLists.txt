@@ -83,6 +83,7 @@ add_library(drex_agent_control
     agent_runtime.cc
     controller_client.cc
     node_command_runtime.cc
+    task_lease_runtime.cc
 )
 target_include_directories(drex_agent_control
     PUBLIC
@@ -90,7 +91,7 @@ target_include_directories(drex_agent_control
 )
 target_link_libraries(drex_agent_control
     PUBLIC
-        drex::agent_inventory
+        drex::project_options
         drex_agent_v1_proto
         drex_control_v1_proto
     PRIVATE
@@ -133,6 +134,7 @@ target_link_libraries(drex_agent
     PRIVATE
         drex::project_options
         drex::project_warnings
+        drex::agent_inventory
         drex::agent_control
         drex::agent_execution
         ${BRPC_LIB}

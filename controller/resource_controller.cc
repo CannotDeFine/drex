@@ -1,5 +1,7 @@
 #include "controller/resource_controller.h"
 
+#include "controller/placement_policy.h"
+
 #include <algorithm>
 #include <utility>
 
@@ -104,9 +106,8 @@ bool NetworkDescriptorEqual(const NetworkChannelDescriptor &left, const NetworkC
            left.latency_us == right.latency_us && left.labels == right.labels;
 }
 
-bool NodeDescriptorEqual(const NodeDescriptor &left, const NodeDescriptor &right) {
+bool NodeInventoryEqual(const NodeDescriptor &left, const NodeDescriptor &right) {
     if (left.node_id != right.node_id || left.endpoint != right.endpoint ||
-        left.accepts_tasks != right.accepts_tasks ||
         left.cpu_core_count != right.cpu_core_count ||
         left.cpu_core_ids != right.cpu_core_ids ||
         left.memory_bytes != right.memory_bytes ||
@@ -136,6 +137,14 @@ bool NodeDescriptorEqual(const NodeDescriptor &left, const NodeDescriptor &right
 }
 
 } // namespace
+
+ResourceController::ResourceController(
+    std::size_t max_terminal_tasks,
+    std::shared_ptr<const PlacementPolicy> placement_policy)
+    : max_terminal_tasks_(std::max<std::size_t>(max_terminal_tasks, 1)),
+      placement_policy_(placement_policy == nullptr
+                            ? MakeFirstFitPlacementPolicy()
+                            : std::move(placement_policy)) {}
 
 Status::Status(StatusCode code, std::string message) : code_(code), message_(std::move(message)) {}
 
@@ -274,8 +283,10 @@ Status ResourceController::ValidateTask(const TaskSpec &task) {
         return Status::Error(StatusCode::kInvalidArgument,
                              "process specification exceeds 65536 bytes");
     }
-    if (task.cpu_core_count == 0 && task.memory_bytes == 0 && task.compute_resources.empty() && !task.network.has_value()) {
-        return Status::Error(StatusCode::kInvalidArgument, "task must request at least one resource");
+    if (task.cpu_core_count == 0 || task.memory_bytes == 0) {
+        return Status::Error(
+            StatusCode::kInvalidArgument,
+            "executable tasks require positive host CPU and memory resources");
     }
 
     for (const auto &resource : task.compute_resources) {
@@ -342,22 +353,30 @@ bool ResourceController::IsTerminal(TaskState state) {
     return state == TaskState::kSucceeded || state == TaskState::kFailed || state == TaskState::kCanceled || state == TaskState::kExpired;
 }
 
-bool ResourceController::CanReportTransition(TaskState from, TaskState to) {
-    if (from == TaskState::kAllocated) {
-        return to == TaskState::kRunning || to == TaskState::kSucceeded || to == TaskState::kFailed || to == TaskState::kCanceled;
+bool ResourceController::CanReportTransition(TaskStateTransition transition) {
+    if (transition.from == TaskState::kAllocated) {
+        return transition.to == TaskState::kRunning ||
+               transition.to == TaskState::kSucceeded ||
+               transition.to == TaskState::kFailed ||
+               transition.to == TaskState::kCanceled;
     }
-    if (from == TaskState::kRunning) {
-        return to == TaskState::kSucceeded || to == TaskState::kFailed || to == TaskState::kCanceled;
+    if (transition.from == TaskState::kRunning) {
+        return transition.to == TaskState::kSucceeded ||
+               transition.to == TaskState::kFailed ||
+               transition.to == TaskState::kCanceled;
     }
-    if (from == TaskState::kCanceling) {
-        return to == TaskState::kCanceled;
+    if (transition.from == TaskState::kCanceling) {
+        return transition.to == TaskState::kCanceled;
     }
     return false;
 }
 
-Status ResourceController::RegisterNode(const NodeDescriptor &node, const std::string &agent_instance_id,
-                                        std::uint64_t heartbeat_generation, TimePoint now) {
-    const Status validation = ValidateNode(node, agent_instance_id, heartbeat_generation);
+Status ResourceController::RegisterNode(
+    const NodeDescriptor &node, const std::string &agent_instance_id,
+    std::uint64_t heartbeat_generation, TimePoint now,
+    std::string workload_health_error) {
+    Status validation =
+        ValidateNode(node, agent_instance_id, heartbeat_generation);
     if (!validation.ok()) {
         return validation;
     }
@@ -374,12 +393,13 @@ Status ResourceController::RegisterNode(const NodeDescriptor &node, const std::s
             return Status::Error(StatusCode::kFailedPrecondition,
                                  "node is owned by another healthy agent instance");
         }
-        if (HasActiveAllocations(record) && (!same_instance || !NodeDescriptorEqual(record.descriptor, node))) {
+        const bool same_inventory = NodeInventoryEqual(record.descriptor, node);
+        if (HasActiveAllocations(record) && (!same_instance || !same_inventory)) {
             return Status::Error(StatusCode::kFailedPrecondition,
                                  "node inventory cannot change while allocations are active");
         }
 
-        if (!NodeDescriptorEqual(record.descriptor, node)) {
+        if (!same_inventory) {
             record.descriptor = node;
             record.compute_resources.clear();
             record.network_channels.clear();
@@ -390,10 +410,12 @@ Status ResourceController::RegisterNode(const NodeDescriptor &node, const std::s
                 record.network_channels.emplace(channel.channel_id, NetworkChannelRecord{channel, 0});
             }
         }
+        record.descriptor.accepts_tasks = node.accepts_tasks;
         record.agent_instance_id = agent_instance_id;
         record.heartbeat_generation = heartbeat_generation;
         record.last_heartbeat = now;
         record.health = NodeHealth::kHealthy;
+        record.workload_health_error = std::move(workload_health_error);
         return Status::Ok();
     }
 
@@ -402,6 +424,7 @@ Status ResourceController::RegisterNode(const NodeDescriptor &node, const std::s
     record.agent_instance_id = agent_instance_id;
     record.heartbeat_generation = heartbeat_generation;
     record.last_heartbeat = now;
+    record.workload_health_error = std::move(workload_health_error);
     for (const auto &resource : node.compute_resources) {
         record.compute_resources.emplace(resource.resource_id, ComputeResourceRecord{resource, {}});
     }
@@ -412,8 +435,10 @@ Status ResourceController::RegisterNode(const NodeDescriptor &node, const std::s
     return Status::Ok();
 }
 
-Status ResourceController::Heartbeat(const std::string &node_id, const std::string &agent_instance_id,
-                                     std::uint64_t heartbeat_generation, TimePoint now) {
+Status ResourceController::Heartbeat(
+    const std::string &node_id, const std::string &agent_instance_id,
+    std::uint64_t heartbeat_generation, TimePoint now,
+    std::optional<bool> accepts_tasks, std::string workload_health_error) {
     if (node_id.empty() || agent_instance_id.empty() || heartbeat_generation == 0) {
         return Status::Error(StatusCode::kInvalidArgument,
                              "node_id, agent_instance_id, and heartbeat generation are required");
@@ -435,6 +460,10 @@ Status ResourceController::Heartbeat(const std::string &node_id, const std::stri
     node->second.heartbeat_generation = heartbeat_generation;
     node->second.last_heartbeat = now;
     node->second.health = NodeHealth::kHealthy;
+    if (accepts_tasks.has_value()) {
+        node->second.descriptor.accepts_tasks = *accepts_tasks;
+        node->second.workload_health_error = std::move(workload_health_error);
+    }
     return Status::Ok();
 }
 
@@ -478,10 +507,16 @@ std::size_t ResourceController::MarkStaleNodes(TimePoint now, std::chrono::milli
     return stale_count;
 }
 
-Status ResourceController::SubmitTask(const TaskSpec &task) {
-    const Status validation = ValidateTask(task);
+Status ResourceController::SubmitTask(
+    const TaskSpec &task, std::chrono::milliseconds lease_duration) {
+    Status validation = ValidateTask(task);
     if (!validation.ok()) {
         return validation;
+    }
+
+    if (lease_duration <= std::chrono::milliseconds::zero()) {
+        return Status::Error(StatusCode::kInvalidArgument,
+                             "task lease duration must be positive");
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
@@ -490,6 +525,7 @@ Status ResourceController::SubmitTask(const TaskSpec &task) {
     }
     TaskRecord record;
     record.spec = task;
+    record.lease_duration = lease_duration;
     tasks_.emplace(task.task_id, std::move(record));
     return Status::Ok();
 }
@@ -599,37 +635,110 @@ AllocationResult ResourceController::Allocate(const std::string &task_id, std::c
         return {Status::Error(StatusCode::kInvalidArgument, "task_id and a positive lease duration are required"), std::nullopt};
     }
 
+    TaskSpec task_spec;
+    std::vector<PlacementCandidate> placement_candidates;
+    std::shared_ptr<const PlacementPolicy> placement_policy;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto task = tasks_.find(task_id);
+        if (task == tasks_.end()) {
+            return {Status::Error(StatusCode::kNotFound,
+                                  "task is not submitted"),
+                    std::nullopt};
+        }
+        if (task->second.state != TaskState::kPending) {
+            return {Status::Error(StatusCode::kFailedPrecondition,
+                                  "only a pending task can be allocated"),
+                    std::nullopt};
+        }
+        task_spec = task->second.spec;
+        placement_policy = placement_policy_;
+        for (const auto &[node_id, node] : nodes_) {
+            (void)node_id;
+            Allocation allocation;
+            if (!TryCreateAllocation(node, task_spec, &allocation)) {
+                continue;
+            }
+            NodeSnapshot snapshot;
+            snapshot.descriptor = node.descriptor;
+            snapshot.agent_instance_id = node.agent_instance_id;
+            snapshot.health = node.health;
+            snapshot.heartbeat_generation = node.heartbeat_generation;
+            snapshot.last_heartbeat = node.last_heartbeat;
+            snapshot.used_cpu_core_count =
+                static_cast<std::uint32_t>(node.allocated_cpu_cores.size());
+            snapshot.used_memory_bytes = node.used_memory_bytes;
+            snapshot.workload_health_error = node.workload_health_error;
+            for (const auto &[resource_id, resource] : node.compute_resources) {
+                (void)resource_id;
+                snapshot.compute_resources.push_back(
+                    ComputeResourceSnapshot{resource.descriptor, resource.used});
+            }
+            for (const auto &[channel_id, channel] : node.network_channels) {
+                (void)channel_id;
+                snapshot.network_channels.push_back(NetworkChannelSnapshot{
+                    channel.descriptor, channel.used_bandwidth_mbps});
+            }
+            placement_candidates.push_back(
+                PlacementCandidate{std::move(snapshot), std::move(allocation)});
+        }
+    }
+    if (placement_candidates.empty()) {
+        return {Status::Error(StatusCode::kResourceExhausted,
+                              "no healthy node satisfies the task requirements"),
+                std::nullopt};
+    }
+    std::optional<std::size_t> selected;
+    try {
+        selected = placement_policy->Select(task_spec, placement_candidates);
+    } catch (...) {
+        return {Status::Error(StatusCode::kFailedPrecondition,
+                              "placement policy threw while selecting a node"),
+                std::nullopt};
+    }
+    if (!selected.has_value() || *selected >= placement_candidates.size()) {
+        return {Status::Error(StatusCode::kFailedPrecondition,
+                              "placement policy did not select a feasible node"),
+                std::nullopt};
+    }
+
+    const std::string selected_node_id =
+        placement_candidates[*selected].node.descriptor.node_id;
     std::lock_guard<std::mutex> lock(mutex_);
     auto task = tasks_.find(task_id);
     if (task == tasks_.end()) {
-        return {Status::Error(StatusCode::kNotFound, "task is not submitted"), std::nullopt};
+        return {Status::Error(StatusCode::kNotFound,
+                              "task is not submitted"),
+                std::nullopt};
     }
     if (task->second.state != TaskState::kPending) {
-        return {Status::Error(StatusCode::kFailedPrecondition, "only a pending task can be allocated"), std::nullopt};
+        return {Status::Error(StatusCode::kFailedPrecondition,
+                              "only a pending task can be allocated"),
+                std::nullopt};
     }
-
-    for (auto &[node_id, node] : nodes_) {
-        (void)node_id;
-        Allocation allocation;
-        if (!TryCreateAllocation(node, task->second.spec, &allocation)) {
-            continue;
-        }
-
-        const std::uint64_t generation = next_allocation_generation_++;
-        allocation.allocation_id = "allocation-" + std::to_string(generation);
-        allocation.lease.lease_id = "lease-" + std::to_string(generation);
-        allocation.lease.generation = generation;
-        allocation.lease.expires_at = now + lease_duration;
-        ReserveAllocation(&node, allocation);
-
-        task->second.state = TaskState::kAllocated;
-        task->second.allocation = allocation;
-        task->second.last_allocation_generation = generation;
-        task->second.status_message.clear();
-        return {Status::Ok(), allocation};
+    auto selected_node = nodes_.find(selected_node_id);
+    Allocation allocation;
+    if (selected_node == nodes_.end() ||
+        !TryCreateAllocation(selected_node->second, task->second.spec,
+                             &allocation)) {
+        return {Status::Error(
+                    StatusCode::kResourceExhausted,
+                    "selected node changed before its allocation was reserved"),
+                std::nullopt};
     }
+    NodeRecord &node = selected_node->second;
+    const std::uint64_t generation = next_allocation_generation_++;
+    allocation.allocation_id = "allocation-" + std::to_string(generation);
+    allocation.lease.lease_id = "lease-" + std::to_string(generation);
+    allocation.lease.generation = generation;
+    allocation.lease.expires_at = now + lease_duration;
+    ReserveAllocation(&node, allocation);
 
-    return {Status::Error(StatusCode::kResourceExhausted, "no healthy node satisfies the task requirements"), std::nullopt};
+    task->second.state = TaskState::kAllocated;
+    task->second.allocation = allocation;
+    task->second.last_allocation_generation = generation;
+    task->second.status_message.clear();
+    return {Status::Ok(), std::move(allocation)};
 }
 
 void ResourceController::ReleaseAllocation(TaskRecord *task) {
@@ -677,7 +786,29 @@ Status ResourceController::FinishTask(TaskRecord *task, TaskState state, std::st
     ReleaseAllocation(task);
     task->state = state;
     task->status_message = std::move(message);
+    terminal_task_order_.push_back(task->spec.task_id);
     return Status::Ok();
+}
+
+void ResourceController::PruneTerminalTasks(
+    const std::set<std::string> &protected_task_ids) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    while (terminal_task_order_.size() > max_terminal_tasks_) {
+        const auto candidate = std::find_if(
+            terminal_task_order_.begin(), terminal_task_order_.end(),
+            [&protected_task_ids](const std::string &task_id) {
+                return protected_task_ids.find(task_id) ==
+                       protected_task_ids.end();
+            });
+        if (candidate == terminal_task_order_.end()) {
+            return;
+        }
+        const auto task = tasks_.find(*candidate);
+        if (task != tasks_.end() && IsTerminal(task->second.state)) {
+            tasks_.erase(task);
+        }
+        terminal_task_order_.erase(candidate);
+    }
 }
 
 LeaseResult ResourceController::RenewLease(const std::string &task_id, std::uint64_t generation,
@@ -702,7 +833,8 @@ LeaseResult ResourceController::RenewLease(const std::string &task_id, std::uint
         return {Status::Error(StatusCode::kFailedPrecondition, "allocation lease has expired"), std::nullopt};
     }
 
-    task->second.allocation->lease.expires_at = now + lease_duration;
+    task->second.allocation->lease.expires_at = std::max(
+        task->second.allocation->lease.expires_at, now + lease_duration);
     return {Status::Ok(), task->second.allocation->lease};
 }
 
@@ -746,13 +878,13 @@ Status ResourceController::ReportTaskState(const std::string &task_id, std::uint
         return Status::Error(StatusCode::kFailedPrecondition, "allocation lease has expired");
     }
     if (state == TaskState::kExpired) {
-        return Status::Error(StatusCode::kFailedPrecondition,
+        return Status::Error(StatusCode::kRetryLater,
                              "allocation lease has not expired");
     }
     if (task->second.state == state) {
         return Status::Ok();
     }
-    if (!CanReportTransition(task->second.state, state)) {
+    if (!CanReportTransition({task->second.state, state})) {
         return Status::Error(StatusCode::kFailedPrecondition, "invalid task state transition");
     }
 
@@ -764,13 +896,13 @@ Status ResourceController::ReportTaskState(const std::string &task_id, std::uint
     return Status::Ok();
 }
 
-Status ResourceController::CancelTask(const std::string &task_id, std::string message) {
-    if (task_id.empty()) {
+Status ResourceController::CancelTask(TaskCancellationRequest request) {
+    if (request.task_id.empty()) {
         return Status::Error(StatusCode::kInvalidArgument, "task_id must not be empty");
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
-    auto task = tasks_.find(task_id);
+    auto task = tasks_.find(request.task_id);
     if (task == tasks_.end()) {
         return Status::Error(StatusCode::kNotFound, "task is not submitted");
     }
@@ -785,10 +917,11 @@ Status ResourceController::CancelTask(const std::string &task_id, std::string me
     }
     if (task->second.allocation.has_value()) {
         task->second.state = TaskState::kCanceling;
-        task->second.status_message = std::move(message);
+        task->second.status_message = std::move(request.message);
         return Status::Ok();
     }
-    return FinishTask(&task->second, TaskState::kCanceled, std::move(message));
+    return FinishTask(&task->second, TaskState::kCanceled,
+                      std::move(request.message));
 }
 
 std::size_t ResourceController::ExpireLeases(TimePoint now) {
@@ -819,6 +952,7 @@ std::optional<NodeSnapshot> ResourceController::GetNode(const std::string &node_
     snapshot.last_heartbeat = node->second.last_heartbeat;
     snapshot.used_cpu_core_count = static_cast<std::uint32_t>(node->second.allocated_cpu_cores.size());
     snapshot.used_memory_bytes = node->second.used_memory_bytes;
+    snapshot.workload_health_error = node->second.workload_health_error;
     for (const auto &[resource_id, resource] : node->second.compute_resources) {
         (void)resource_id;
         snapshot.compute_resources.push_back(ComputeResourceSnapshot{resource.descriptor, resource.used});
@@ -840,6 +974,7 @@ std::optional<TaskSnapshot> ResourceController::GetTask(const std::string &task_
                         task->second.state,
                         task->second.allocation,
                         task->second.last_allocation_generation,
+                        task->second.lease_duration,
                         task->second.status_message};
 }
 

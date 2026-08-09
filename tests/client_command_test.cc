@@ -102,6 +102,7 @@ bool TestSubmitParsingAndExecution() {
 
     FakeControllerClient client;
     client.submit_result = TaskResult("task-submit", api::TASK_STATE_ALLOCATED);
+    client.submit_result.task.mutable_allocation()->set_node_id("node-a");
     std::ostringstream output;
     std::ostringstream error;
     const ClientExitCode exit =
@@ -114,8 +115,11 @@ bool TestSubmitParsingAndExecution() {
                          std::string::npos &&
                      output.str().find("TASK_STATE_ALLOCATED") !=
                          std::string::npos &&
+                     output.str().find("\"node_id\": \"node-a\"") !=
+                         std::string::npos &&
+                     output.str().find("\"nodeId\"") == std::string::npos &&
                      error.str().empty(),
-                 "submit should emit the complete task as protobuf JSON");
+                 "submit should emit stable snake-case protobuf JSON");
     return ok;
 }
 

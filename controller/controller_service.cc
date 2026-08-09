@@ -37,6 +37,8 @@ int ToRpcErrorCode(StatusCode code) {
         return api::ERROR_CODE_FAILED_PRECONDITION;
     case StatusCode::kResourceExhausted:
         return api::ERROR_CODE_RESOURCE_EXHAUSTED;
+    case StatusCode::kRetryLater:
+        return api::ERROR_CODE_RETRY_LATER;
     }
     return api::ERROR_CODE_INTERNAL;
 }
@@ -84,11 +86,9 @@ Status ParseComputeKind(api::ComputeKind input, ComputeKind *output) {
         *output = ComputeKind::kCustom;
         return Status::Ok();
     case api::COMPUTE_KIND_UNSPECIFIED:
-        break;
     default:
-        break;
+        return InvalidArgument("compute kind must be specified");
     }
-    return InvalidArgument("compute kind must be specified");
 }
 
 Status ParseComputeTier(api::ComputeTier input, ComputeTier *output) {
@@ -103,11 +103,9 @@ Status ParseComputeTier(api::ComputeTier input, ComputeTier *output) {
         *output = ComputeTier::kHigh;
         return Status::Ok();
     case api::COMPUTE_TIER_UNSPECIFIED:
-        break;
     default:
-        break;
+        return InvalidArgument("compute tier must be specified");
     }
-    return InvalidArgument("compute tier must be specified");
 }
 
 Status ParseNetworkKind(api::NetworkKind input, NetworkKind *output) {
@@ -131,11 +129,9 @@ Status ParseNetworkKind(api::NetworkKind input, NetworkKind *output) {
         *output = NetworkKind::kCustom;
         return Status::Ok();
     case api::NETWORK_KIND_UNSPECIFIED:
-        break;
     default:
-        break;
+        return InvalidArgument("network kind must be specified");
     }
-    return InvalidArgument("network kind must be specified");
 }
 
 Status ParseTaskState(api::TaskState input, TaskState *output) {
@@ -165,11 +161,9 @@ Status ParseTaskState(api::TaskState input, TaskState *output) {
         *output = TaskState::kExpired;
         return Status::Ok();
     case api::TASK_STATE_UNSPECIFIED:
-        break;
     default:
-        break;
+        return InvalidArgument("task state must be specified");
     }
-    return InvalidArgument("task state must be specified");
 }
 
 api::ComputeKind ToProto(ComputeKind input) {
@@ -495,6 +489,7 @@ bool NodeToProto(const NodeSnapshot &input, TimePoint monotonic_now, std::int64_
     output->set_heartbeat_generation(input.heartbeat_generation);
     output->set_last_heartbeat_unix_ms(ToUnixMillis(input.last_heartbeat, monotonic_now, unix_now_ms));
     output->set_agent_instance_id(input.agent_instance_id);
+    output->set_workload_health_error(input.workload_health_error);
     return true;
 }
 
@@ -541,6 +536,16 @@ void LeaseToProto(const Lease &input, TimePoint monotonic_now, std::int64_t unix
     output->set_lease_id(input.lease_id);
     output->set_generation(input.generation);
     output->set_expires_at_unix_ms(ToUnixMillis(input.expires_at, monotonic_now, unix_now_ms));
+    const auto remaining = input.expires_at - monotonic_now;
+    if (remaining > MonotonicClock::duration::zero()) {
+        auto remaining_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(remaining);
+        if (remaining_ms == std::chrono::milliseconds::zero()) {
+            remaining_ms = std::chrono::milliseconds(1);
+        }
+        output->set_remaining_duration_ms(
+            static_cast<std::uint64_t>(remaining_ms.count()));
+    }
 }
 
 void AllocationToProto(const Allocation &input, TimePoint monotonic_now, std::int64_t unix_now_ms, api::Allocation *output) {
@@ -618,7 +623,8 @@ ControllerServiceClock ControllerServiceClock::System() {
 }
 
 ControllerServiceImpl::ControllerServiceImpl(ResourceController &controller, ControllerServiceClock clock)
-    : controller_(controller), clock_(std::move(clock)) {
+    : controller_(controller), clock_(std::move(clock)),
+      coordinator_(controller_, command_queue_) {
     const ControllerServiceClock system_clock = ControllerServiceClock::System();
     if (!clock_.monotonic_now) {
         clock_.monotonic_now = system_clock.monotonic_now;
@@ -626,6 +632,13 @@ ControllerServiceImpl::ControllerServiceImpl(ResourceController &controller, Con
     if (!clock_.unix_now_ms) {
         clock_.unix_now_ms = system_clock.unix_now_ms;
     }
+}
+
+void ControllerServiceImpl::Maintain(
+    TimePoint now, std::chrono::milliseconds heartbeat_timeout) {
+    controller_.MarkStaleNodes(now, heartbeat_timeout);
+    controller_.ExpireLeases(now);
+    coordinator_.Reconcile(now);
 }
 
 ControllerServiceImpl::CurrentTime ControllerServiceImpl::Now() const {
@@ -647,12 +660,20 @@ void ControllerServiceImpl::RegisterNode(google::protobuf::RpcController *rpc_co
         FailRpc(rpc_controller, status);
         return;
     }
+    std::string workload_health_error;
+    if (request->has_runtime_status()) {
+        node.accepts_tasks = request->runtime_status().accepts_tasks();
+        workload_health_error = request->runtime_status().health_error();
+    }
     const CurrentTime now = Now();
-    status = controller_.RegisterNode(node, request->agent_instance_id(), request->heartbeat_generation(), now.monotonic);
+    status = controller_.RegisterNode(
+        node, request->agent_instance_id(), request->heartbeat_generation(),
+        now.monotonic, std::move(workload_health_error));
     if (!status.ok()) {
         FailRpc(rpc_controller, status);
         return;
     }
+    coordinator_.Reconcile(now.monotonic);
     const auto snapshot = controller_.GetNode(node.node_id);
     if (!snapshot.has_value() || !NodeToProto(*snapshot, now.monotonic, now.unix_ms, response->mutable_node())) {
         FailInternal(rpc_controller, "registered node could not be serialized");
@@ -669,12 +690,21 @@ void ControllerServiceImpl::Heartbeat(google::protobuf::RpcController *rpc_contr
         return;
     }
     const CurrentTime now = Now();
-    const Status status = controller_.Heartbeat(request->node_id(), request->agent_instance_id(),
-                                                request->heartbeat_generation(), now.monotonic);
+    std::optional<bool> accepts_tasks;
+    std::string workload_health_error;
+    if (request->has_runtime_status()) {
+        accepts_tasks = request->runtime_status().accepts_tasks();
+        workload_health_error = request->runtime_status().health_error();
+    }
+    const Status status = controller_.Heartbeat(
+        request->node_id(), request->agent_instance_id(),
+        request->heartbeat_generation(), now.monotonic, accepts_tasks,
+        std::move(workload_health_error));
     if (!status.ok()) {
         FailRpc(rpc_controller, status);
         return;
     }
+    coordinator_.Reconcile(now.monotonic);
     const auto snapshot = controller_.GetNode(request->node_id());
     if (!snapshot.has_value() || !NodeToProto(*snapshot, now.monotonic, now.unix_ms, response->mutable_node())) {
         FailInternal(rpc_controller, "heartbeat node could not be serialized");
@@ -703,7 +733,8 @@ void ControllerServiceImpl::SubmitTask(google::protobuf::RpcController *rpc_cont
         return;
     }
 
-    status = controller_.SubmitTask(task);
+    const CurrentTime now = Now();
+    status = coordinator_.SubmitTask(task, lease_duration, now.monotonic);
     if (!status.ok() && status.code() != StatusCode::kAlreadyExists) {
         FailRpc(rpc_controller, status);
         return;
@@ -719,31 +750,10 @@ void ControllerServiceImpl::SubmitTask(google::protobuf::RpcController *rpc_cont
         return;
     }
 
-    const CurrentTime now = Now();
-    if (snapshot->state == TaskState::kPending) {
-        const AllocationResult allocation = controller_.Allocate(task.task_id, lease_duration, now.monotonic);
-        if (!allocation.status.ok()) {
-            snapshot = controller_.GetTask(task.task_id);
-            if (allocation.status.code() != StatusCode::kFailedPrecondition || !snapshot.has_value() ||
-                snapshot->state == TaskState::kPending) {
-                FailRpc(rpc_controller, allocation.status);
-                return;
-            }
-        }
-        snapshot = controller_.GetTask(task.task_id);
-    }
+    snapshot = controller_.GetTask(task.task_id);
     if (!snapshot.has_value()) {
-        FailInternal(rpc_controller, "allocated task is missing from controller state");
+        FailInternal(rpc_controller, "submitted task is missing after scheduling");
         return;
-    }
-    if (snapshot->state == TaskState::kAllocated && snapshot->allocation.has_value()) {
-        const auto node = controller_.GetNode(snapshot->allocation->node_id);
-        if (!node.has_value()) {
-            FailInternal(rpc_controller, "allocated task belongs to a missing node");
-            return;
-        }
-        command_queue_.EnqueueLaunch(*snapshot->allocation, snapshot->spec.process,
-                                     node->agent_instance_id);
     }
     TaskToProto(*snapshot, now.monotonic, now.unix_ms, response->mutable_task());
 }
@@ -785,7 +795,8 @@ void ControllerServiceImpl::CancelTask(google::protobuf::RpcController *rpc_cont
             agent_instance_id = node->agent_instance_id;
         }
     }
-    const Status status = controller_.CancelTask(request->task_id(), "canceled by client");
+    const Status status = controller_.CancelTask(
+        {request->task_id(), "canceled by client"});
     if (!status.ok()) {
         FailRpc(rpc_controller, status);
         return;
@@ -793,13 +804,14 @@ void ControllerServiceImpl::CancelTask(google::protobuf::RpcController *rpc_cont
     if (allocation.has_value() && !agent_instance_id.empty()) {
         command_queue_.EnqueueCancel(*allocation, agent_instance_id);
     }
+    const CurrentTime now = Now();
     const auto snapshot = controller_.GetTask(request->task_id());
     if (!snapshot.has_value()) {
         FailInternal(rpc_controller, "canceled task is missing from controller state");
         return;
     }
-    const CurrentTime now = Now();
     TaskToProto(*snapshot, now.monotonic, now.unix_ms, response->mutable_task());
+    coordinator_.Reconcile(now.monotonic);
 }
 
 void ControllerServiceImpl::RenewLease(google::protobuf::RpcController *rpc_controller,
@@ -821,6 +833,7 @@ void ControllerServiceImpl::RenewLease(google::protobuf::RpcController *rpc_cont
     const LeaseResult renewal =
         controller_.RenewLease(request->task_id(), request->lease_generation(), lease_duration, now.monotonic);
     if (!renewal.status.ok()) {
+        coordinator_.Reconcile(now.monotonic);
         FailRpc(rpc_controller, renewal.status);
         return;
     }
@@ -847,8 +860,27 @@ void ControllerServiceImpl::ReportTaskState(google::protobuf::RpcController *rpc
         return;
     }
     const CurrentTime now = Now();
+    const auto previous = controller_.GetTask(request->task_id());
     status = controller_.ReportTaskState(request->task_id(), request->lease_generation(), state, now.monotonic, request->message());
     if (!status.ok()) {
+        const auto canonical = controller_.GetTask(request->task_id());
+        const bool canonical_terminal =
+            canonical.has_value() &&
+            canonical->last_allocation_generation ==
+                request->lease_generation() &&
+            (canonical->state == TaskState::kSucceeded ||
+             canonical->state == TaskState::kFailed ||
+             canonical->state == TaskState::kCanceled ||
+             canonical->state == TaskState::kExpired);
+        if (status.code() == StatusCode::kFailedPrecondition &&
+            canonical_terminal) {
+            response->set_disposition(
+                api::TASK_STATE_REPORT_DISPOSITION_SUPERSEDED);
+            TaskToProto(*canonical, now.monotonic, now.unix_ms,
+                        response->mutable_task());
+            coordinator_.Reconcile(now.monotonic);
+            return;
+        }
         FailRpc(rpc_controller, status);
         return;
     }
@@ -857,7 +889,14 @@ void ControllerServiceImpl::ReportTaskState(google::protobuf::RpcController *rpc
         FailInternal(rpc_controller, "reported task is missing from controller state");
         return;
     }
+    const bool duplicate =
+        previous.has_value() && previous->state == state &&
+        previous->last_allocation_generation == request->lease_generation();
+    response->set_disposition(
+        duplicate ? api::TASK_STATE_REPORT_DISPOSITION_DUPLICATE
+                  : api::TASK_STATE_REPORT_DISPOSITION_APPLIED);
     TaskToProto(*snapshot, now.monotonic, now.unix_ms, response->mutable_task());
+    coordinator_.Reconcile(now.monotonic);
 }
 
 void ControllerServiceImpl::PollNodeCommands(
@@ -882,6 +921,7 @@ void ControllerServiceImpl::PollNodeCommands(
 
     CurrentTime now = Now();
     controller_.ExpireLeases(now.monotonic);
+    coordinator_.Reconcile(now.monotonic);
     const NodeCommandTarget target{request->node_id(), request->agent_instance_id()};
     const auto commands = command_queue_.Poll(
         target, request->max_commands(),
@@ -894,6 +934,7 @@ void ControllerServiceImpl::PollNodeCommands(
     }
     now = Now();
     controller_.ExpireLeases(now.monotonic);
+    coordinator_.Reconcile(now.monotonic);
     for (const auto &command : commands) {
         NodeCommand delivery = command;
         if (command.kind == NodeCommandKind::kLaunchTask) {
@@ -1034,6 +1075,7 @@ void ControllerServiceImpl::AckNodeCommand(
     }
 
     command_queue_.CompleteAcknowledgement(command.command_id, outcome);
+    coordinator_.Reconcile(Now().monotonic);
     response->set_acknowledged_sequence(command.sequence);
     response->set_duplicate(false);
 }

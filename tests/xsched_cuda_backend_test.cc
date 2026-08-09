@@ -97,6 +97,8 @@ api::Allocation MakeAllocation(api::ComputeKind kind = api::COMPUTE_KIND_GPU,
     allocation.set_allocation_id("allocation-1");
     allocation.set_task_id("task-a");
     allocation.set_node_id("node-a");
+    allocation.add_cpu_core_ids(0);
+    allocation.set_memory_bytes(1'024);
     allocation.mutable_lease()->set_lease_id("lease-1");
     allocation.mutable_lease()->set_generation(1);
     allocation.mutable_lease()->set_expires_at_unix_ms(2'000);
@@ -177,6 +179,11 @@ bool TestAllocationValidationRejectsWrongOrExpiredLease() {
 
     ok &= Expect(!validator.Validate(MakeAllocation(), 2'000).ok(),
                  "allocation must be rejected at its exact lease deadline");
+
+    api::Allocation skew_tolerant = MakeAllocation();
+    skew_tolerant.mutable_lease()->set_remaining_duration_ms(1'000);
+    ok &= Expect(validator.Validate(skew_tolerant, 20'000).ok(),
+                 "relative lease duration should avoid comparing node clocks");
 
     api::Allocation missing_generation = MakeAllocation();
     missing_generation.mutable_lease()->set_generation(0);

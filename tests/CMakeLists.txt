@@ -65,6 +65,20 @@ drex_enable_static_analysis(node_command_runtime_test)
 add_test(NAME node_command_runtime_test COMMAND node_command_runtime_test)
 set_tests_properties(node_command_runtime_test PROPERTIES TIMEOUT 15)
 
+add_executable(task_lease_runtime_test
+    task_lease_runtime_test.cc
+)
+target_link_libraries(task_lease_runtime_test
+    PRIVATE
+        project_options
+        project_warnings
+        drex::agent_control
+)
+drex_enable_static_analysis(task_lease_runtime_test)
+
+add_test(NAME task_lease_runtime_test COMMAND task_lease_runtime_test)
+set_tests_properties(task_lease_runtime_test PROPERTIES TIMEOUT 15)
+
 add_executable(local_process_executor_test
     local_process_executor_test.cc
 )

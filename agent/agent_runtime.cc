@@ -13,14 +13,23 @@
 namespace drex::agent {
 
 AgentSession::AgentSession(resource::NodeDescriptor inventory, std::string agent_instance_id,
-                           ControllerClient &controller_client)
+                           ControllerClient &controller_client,
+                           AgentAdmissionSource admission_source)
     : inventory_(std::move(inventory)), agent_instance_id_(std::move(agent_instance_id)),
-      controller_client_(controller_client) {}
+      controller_client_(controller_client),
+      admission_source_(std::move(admission_source)) {
+    admission_.accepts_tasks = inventory_.accepts_tasks;
+}
 
 AgentStepResult AgentSession::Step() {
+    if (admission_source_) {
+        admission_ = admission_source_();
+        inventory_.accepts_tasks = admission_.accepts_tasks;
+    }
     if (!registered_) {
         ControllerCallResult call =
-            controller_client_.RegisterNode(inventory_, agent_instance_id_, heartbeat_generation_);
+            controller_client_.RegisterNode(inventory_, agent_instance_id_,
+                                            heartbeat_generation_, admission_);
         if (call.ok()) {
             registered_ = true;
             return {AgentStepKind::kRegistered, std::move(call)};
@@ -37,7 +46,7 @@ AgentStepResult AgentSession::Step() {
 
     const std::uint64_t next_generation = heartbeat_generation_ + 1;
     ControllerCallResult call = controller_client_.Heartbeat(
-        {inventory_.node_id, agent_instance_id_, next_generation});
+        {inventory_.node_id, agent_instance_id_, next_generation, admission_});
     if (call.ok()) {
         heartbeat_generation_ = next_generation;
         return {AgentStepKind::kHeartbeatSent, std::move(call)};

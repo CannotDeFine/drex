@@ -21,11 +21,17 @@ ABSL_FLAG(std::int64_t, maintenance_interval_ms, 1'000, "Controller lease and no
 
 namespace {
 
+struct MaintenanceLoopOptions {
+    std::chrono::milliseconds heartbeat_timeout;
+    std::chrono::milliseconds interval;
+};
+
 class MaintenanceLoop {
   public:
-    MaintenanceLoop(drex::controller::ResourceController &controller, std::chrono::milliseconds heartbeat_timeout,
-                    std::chrono::milliseconds interval)
-        : controller_(controller), heartbeat_timeout_(heartbeat_timeout), interval_(interval), thread_([this]() { Run(); }) {}
+    MaintenanceLoop(drex::controller::ControllerServiceImpl &service,
+                    MaintenanceLoopOptions options)
+        : service_(service), heartbeat_timeout_(options.heartbeat_timeout),
+          interval_(options.interval), thread_([this]() { Run(); }) {}
 
     ~MaintenanceLoop() { Stop(); }
 
@@ -52,13 +58,12 @@ class MaintenanceLoop {
         while (!wakeup_.wait_for(lock, interval_, [this]() { return stopped_; })) {
             lock.unlock();
             const auto now = drex::controller::MonotonicClock::now();
-            controller_.MarkStaleNodes(now, heartbeat_timeout_);
-            controller_.ExpireLeases(now);
+            service_.Maintain(now, heartbeat_timeout_);
             lock.lock();
         }
     }
 
-    drex::controller::ResourceController &controller_;
+    drex::controller::ControllerServiceImpl &service_;
     std::chrono::milliseconds heartbeat_timeout_;
     std::chrono::milliseconds interval_;
     std::mutex mutex_;
@@ -84,7 +89,8 @@ bool RunController(const std::string &listen_address, std::chrono::milliseconds 
         return false;
     }
 
-    MaintenanceLoop maintenance(controller, heartbeat_timeout, maintenance_interval);
+    MaintenanceLoop maintenance(
+        service, {heartbeat_timeout, maintenance_interval});
     std::cout << "drex-controller listening on " << listen_address << " using bRPC\n";
     server.RunUntilAskedToQuit();
     maintenance.Stop();

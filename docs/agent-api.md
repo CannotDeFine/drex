@@ -19,8 +19,10 @@ example:
 ```
 
 `listen_address` is the local bind address. `advertise_address` is stored in
-Controller inventory and must be reachable by future pool clients and
-Controller-to-Agent calls.
+Controller inventory and identifies the node-local status endpoint for
+operators and monitoring systems. It is not a task-delivery path: Clients never
+contact it, and launch and cancellation commands remain on the Agent's outbound
+Controller connection.
 
 ## Opt-in CPU execution
 
@@ -69,6 +71,32 @@ a pre-opened `cgroup.procs` file before `execve`, closing the launch-time race.
 On normal exit, cancellation, lease expiry, or Agent shutdown, the Agent kills
 remaining descendants and does not report a terminal result until the cgroup is
 empty and removed.
+If cgroup cleanup fails, the executor withholds its terminal report and blocks
+new task admission. The aggregated health state is published in the next
+heartbeat without changing inventory, so the Controller immediately drains the
+node while existing allocations remain accounted. Cleanup is retried;
+successful removal restores admission and publishes the original process
+result.
+
+The task lease runtime observes running allocations independently of command
+polling. It renews leases before their deadline through the Controller client
+and updates the executor with a relative duration applied to the Agent's local
+monotonic clock. Failed renewals are retried without extending the local
+deadline speculatively and temporarily drain new task admission.
+
+The lease loop and command executor expose these operational timing flags:
+
+| Flag | Default | Constraint |
+| --- | ---: | --- |
+| `--retry_interval_ms` | 1000 | Positive delay between failed Controller calls. |
+| `--command_poll_timeout_ms` | 1000 | From 0 through 30000 milliseconds. |
+| `--process_termination_grace_ms` | 1000 | Positive grace period before `SIGKILL`. |
+| `--lease_check_interval_ms` | 1000 | Positive interval between local lease checks. |
+| `--lease_renew_before_ms` | 10000 | Positive renewal threshold. |
+| `--lease_renewal_duration_ms` | 30000 | Must be greater than `lease_renew_before_ms`. |
+
+`--cpu_profile` and `--gpu_profile` label discovered inventory; they do not
+infer performance tiers or enable an execution backend.
 
 This is resource enforcement, not yet an untrusted multi-tenant sandbox. Tasks
 still share the Agent's operating-system credentials and host namespaces;
@@ -92,6 +120,11 @@ connection state:
 - `RETRYING`: the latest Controller call failed and will be retried;
 - `STOPPED`: the runtime has stopped.
 
+The response also reports `accepts_tasks`, `workload_health_error`, active task
+leases, and pending and rejected task-result counts. Outbox rejection, lease
+renewal failure, or unresolved isolation cleanup makes `accepts_tasks=false`
+locally and publishes the same state to the Controller heartbeat.
+
 When state is `RETRYING`, `last_error_code` and `last_error` describe the latest
 failure. A DReX Controller application error uses a stable
 `drex.control.v1.ErrorCode`; other values may be bRPC or operating-system
@@ -99,10 +132,13 @@ transport errors. Callers must not parse error text for control flow.
 
 ## Protocol compatibility and security
 
-`drex.agent.v1` is a new versioned protobuf package, so it changes no existing
-wire fields. Within v1, field numbers and enum values are never reused; an
-incompatible redesign requires a new package version. Generated protobuf files
-remain build artifacts and are not committed.
+`drex.agent.v1` is a versioned protobuf package. Within v1, field numbers and
+enum values are never reused; an incompatible redesign requires a new package
+version. `GetStatusResponse` fields 7 through 11 (`accepts_tasks`, workload
+health, pending and rejected result counts, and active task leases) are
+additive. Older readers ignore them, and older Agent responses leave their
+protobuf defaults. Generated protobuf files remain build artifacts and are not
+committed.
 
 The current service has no authentication or authorization. `GetStatus` also
 exposes operational error text, so the endpoint must remain on a trusted

@@ -1,10 +1,11 @@
 #pragma once
 
-#include "controller/node_command_queue.h"
+#include "controller/controller_coordinator.h"
 #include "controller/resource_controller.h"
 #include "drex/control/v1/controller.pb.h"
 
 #include <cstdint>
+#include <chrono>
 #include <functional>
 
 namespace drex::controller {
@@ -20,6 +21,8 @@ class ControllerServiceImpl final : public ::drex::control::v1::ControllerServic
   public:
     explicit ControllerServiceImpl(ResourceController &controller,
                                    ControllerServiceClock clock = ControllerServiceClock::System());
+
+    void Maintain(TimePoint now, std::chrono::milliseconds heartbeat_timeout);
 
     void RegisterNode(google::protobuf::RpcController *rpc_controller,
                       const ::drex::control::v1::RegisterNodeRequest *request,
@@ -69,6 +72,7 @@ class ControllerServiceImpl final : public ::drex::control::v1::ControllerServic
     ResourceController &controller_;
     ControllerServiceClock clock_;
     NodeCommandQueue command_queue_;
+    ControllerCoordinator coordinator_;
 };
 
 } // namespace drex::controller

@@ -33,11 +33,9 @@ bool ParseComputeKind(api::ComputeKind input, resource::ComputeKind *output) {
         *output = resource::ComputeKind::kCustom;
         return true;
     case api::COMPUTE_KIND_UNSPECIFIED:
-        break;
     default:
-        break;
+        return false;
     }
-    return false;
 }
 
 bool ParseComputeTier(api::ComputeTier input, resource::ComputeTier *output) {
@@ -52,11 +50,9 @@ bool ParseComputeTier(api::ComputeTier input, resource::ComputeTier *output) {
         *output = resource::ComputeTier::kHigh;
         return true;
     case api::COMPUTE_TIER_UNSPECIFIED:
-        break;
     default:
-        break;
+        return false;
     }
-    return false;
 }
 
 bool ParseNetworkKind(api::NetworkKind input, resource::NetworkKind *output) {
@@ -80,11 +76,9 @@ bool ParseNetworkKind(api::NetworkKind input, resource::NetworkKind *output) {
         *output = resource::NetworkKind::kCustom;
         return true;
     case api::NETWORK_KIND_UNSPECIFIED:
-        break;
     default:
-        break;
+        return false;
     }
-    return false;
 }
 
 } // namespace
@@ -121,8 +115,13 @@ AllocationValidationResult NodeAllocationValidator::Validate(const api::Allocati
         allocation.lease().generation() == 0) {
         return AllocationValidationResult::Failure("allocation must contain a valid lease identity");
     }
-    if (allocation.lease().expires_at_unix_ms() <= current_unix_ms) {
+    if (allocation.lease().remaining_duration_ms() == 0 &&
+        allocation.lease().expires_at_unix_ms() <= current_unix_ms) {
         return AllocationValidationResult::Failure("allocation lease has expired");
+    }
+    if (allocation.cpu_core_ids().empty() || allocation.memory_bytes() == 0) {
+        return AllocationValidationResult::Failure(
+            "executable allocation requires host CPU and memory resources");
     }
     if (allocation.memory_bytes() > inventory_.memory_bytes) {
         return AllocationValidationResult::Failure("allocated node memory exceeds local inventory");

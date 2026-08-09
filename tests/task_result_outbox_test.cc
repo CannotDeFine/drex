@@ -41,10 +41,15 @@ bool Expect(bool condition, const std::string &message) {
 class RecordingControllerClient final : public ControllerClient {
   public:
     explicit RecordingControllerClient(ControllerCallResult report_result)
-        : report_result_(std::move(report_result)) {}
+        : report_results_({std::move(report_result)}) {}
+
+    explicit RecordingControllerClient(
+        std::deque<ControllerCallResult> report_results)
+        : report_results_(std::move(report_results)) {}
 
     ControllerCallResult RegisterNode(const NodeDescriptor &, const std::string &,
-                                      std::uint64_t) override {
+                                      std::uint64_t,
+                                      const drex::agent::AgentAdmissionStatus &) override {
         return ControllerCallResult::Success();
     }
 
@@ -68,10 +73,20 @@ class RecordingControllerClient final : public ControllerClient {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             reports_.push_back(report);
-            result = report_result_;
+            result = report_results_.empty()
+                         ? ControllerCallResult::Success()
+                         : report_results_.front();
+            if (report_results_.size() > 1) {
+                report_results_.pop_front();
+            }
         }
         wakeup_.notify_all();
         return result;
+    }
+
+    drex::agent::LeaseRenewalResult RenewLease(
+        const drex::agent::LeaseRenewalRequest &) override {
+        return {ControllerCallResult::Success(), 1, 30s};
     }
 
     bool WaitForReports(std::size_t count) {
@@ -88,7 +103,7 @@ class RecordingControllerClient final : public ControllerClient {
   private:
     mutable std::mutex mutex_;
     std::condition_variable wakeup_;
-    ControllerCallResult report_result_;
+    std::deque<ControllerCallResult> report_results_;
     std::vector<TaskStateReport> reports_;
 };
 
@@ -122,6 +137,18 @@ std::size_t PendingFiles(const std::filesystem::path &directory) {
         const std::string name = entry.path().filename().string();
         if (name.size() >= 14 && name.compare(0, 6, "event-") == 0 &&
             name.compare(name.size() - 8, 8, ".pending") == 0) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+std::size_t RejectedFiles(const std::filesystem::path &directory) {
+    std::size_t count = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(directory)) {
+        const std::string name = entry.path().filename().string();
+        if (name.size() >= 15 && name.compare(0, 6, "event-") == 0 &&
+            name.compare(name.size() - 9, 9, ".rejected") == 0) {
             ++count;
         }
     }
@@ -200,10 +227,107 @@ bool TestDurableRetryAndRecovery() {
     return ok;
 }
 
+bool TestPermanentFailureDoesNotBlockLaterResults() {
+    char directory_template[] = "/tmp/drex-task-outbox-rejected.XXXXXX";
+    char *created_directory = mkdtemp(directory_template);
+    if (!Expect(created_directory != nullptr,
+                "rejected outbox test directory should be created")) {
+        return false;
+    }
+    const std::filesystem::path directory(created_directory);
+    TaskResultOutboxOptions options;
+    options.state_directory = directory;
+    options.retry_interval = 10ms;
+
+    bool ok = true;
+    RecordingControllerClient controller(
+        std::deque<ControllerCallResult>{
+            ControllerCallResult::Failure(api::ERROR_CODE_NOT_FOUND,
+                                          "task was lost after Controller restart"),
+            ControllerCallResult::Success()});
+    {
+        DurableTaskResultOutbox outbox(controller, options);
+        ok &= Expect(outbox.Start(), "permanent-error outbox should start");
+        ok &= Expect(outbox.Enqueue(MakeExit(
+                         "lost-task", "allocation-lost", 7,
+                         ProcessExitKind::kSucceeded)),
+                     "lost task result should be persisted");
+        ok &= Expect(outbox.Enqueue(MakeExit(
+                         "later-task", "allocation-later", 8,
+                         ProcessExitKind::kSucceeded)),
+                     "later task result should be persisted");
+        ok &= Expect(controller.WaitForReports(2) && WaitForPending(&outbox, 0),
+                     "permanent error must not block a later result");
+        const auto snapshot = outbox.Snapshot();
+        ok &= Expect(!snapshot.healthy && snapshot.rejected_results == 1 &&
+                         snapshot.pending_results == 0,
+                     "quarantined result should make outbox health observable");
+        outbox.Stop();
+    }
+    ok &= Expect(PendingFiles(directory) == 0 && RejectedFiles(directory) == 1,
+                 "permanent error should retain one durable rejected record");
+
+    RecordingControllerClient restarted(ControllerCallResult::Success());
+    {
+        DurableTaskResultOutbox outbox(restarted, options);
+        ok &= Expect(outbox.Start(), "outbox should restart with rejected history");
+        const auto snapshot = outbox.Snapshot();
+        ok &= Expect(!snapshot.healthy && snapshot.rejected_results == 1,
+                     "rejected health must survive Agent restart");
+        outbox.Stop();
+    }
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(directory, cleanup_error);
+    ok &= Expect(!cleanup_error,
+                 "rejected outbox test directory should be removable");
+    return ok;
+}
+
+bool TestRetryLaterRemainsPending() {
+    char directory_template[] = "/tmp/drex-task-outbox-retry.XXXXXX";
+    char *created_directory = mkdtemp(directory_template);
+    if (!Expect(created_directory != nullptr,
+                "retry-later outbox directory should be created")) {
+        return false;
+    }
+    const std::filesystem::path directory(created_directory);
+    TaskResultOutboxOptions options;
+    options.state_directory = directory;
+    options.retry_interval = 10ms;
+    RecordingControllerClient controller(
+        std::deque<ControllerCallResult>{
+            ControllerCallResult::Failure(api::ERROR_CODE_RETRY_LATER,
+                                          "Controller deadline is not reached"),
+            ControllerCallResult::Success()});
+
+    bool ok = true;
+    {
+        DurableTaskResultOutbox outbox(controller, options);
+        ok &= Expect(outbox.Start(), "retry-later outbox should start");
+        ok &= Expect(outbox.Enqueue(MakeExit(
+                         "skewed-expiry", "allocation-skewed", 9,
+                         ProcessExitKind::kLeaseExpired)),
+                     "early expiry result should be persisted");
+        ok &= Expect(controller.WaitForReports(2) && WaitForPending(&outbox, 0),
+                     "retry-later result should eventually be acknowledged");
+        const auto snapshot = outbox.Snapshot();
+        ok &= Expect(snapshot.healthy && snapshot.rejected_results == 0,
+                     "clock-skew retry must not quarantine the Agent result");
+        outbox.Stop();
+    }
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(directory, cleanup_error);
+    return ok && Expect(!cleanup_error,
+                        "retry-later outbox directory should be removable");
+}
+
 } // namespace
 
 int main() {
-    if (TestDurableRetryAndRecovery()) {
+    if (TestDurableRetryAndRecovery() &&
+        TestPermanentFailureDoesNotBlockLaterResults() &&
+        TestRetryLaterRemainsPending()) {
         std::cout << "task_result_outbox_test: PASS\n";
         return 0;
     }

@@ -46,6 +46,9 @@ execution backends are enabled.
 Task IDs make submission retries idempotent. Reusing an ID with an identical
 specification returns the existing task; changing the specification returns
 `ERROR_CODE_ALREADY_EXISTS`.
+When capacity is temporarily unavailable, `submit` succeeds with
+`TASK_STATE_PENDING`; the Controller schedules it automatically after a node or
+capacity becomes available.
 
 ## Query, cancel, and wait
 
@@ -65,13 +68,16 @@ complete merely because the request returned successfully.
 
 `wait` repeatedly calls `GetTask` and stops at succeeded, failed, canceled, or
 expired. A zero `--wait_timeout_ms` waits indefinitely. Waiting does not renew
-the allocation lease, so the submission lease must cover the intended runtime.
+the allocation lease. After launch, the selected Agent renews the lease before
+its deadline; the initial submission duration must still cover admission,
+command delivery, and the fail-closed renewal window.
 
 ## Output and exit status
 
 Every successful RPC writes the complete `TaskRecord` as protobuf JSON to
-standard output. Diagnostics go to standard error. The command exit statuses
-are stable for scripting:
+standard output using protobuf `snake_case` field names such as
+`allocation.node_id`. Diagnostics go to standard error. The command exit
+statuses are stable for scripting:
 
 | Status | Meaning |
 | --- | --- |

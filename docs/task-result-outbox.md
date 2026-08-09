@@ -30,20 +30,26 @@ lock prevents two Agent processes from owning one outbox concurrently.
 
 At startup, every pending record is validated and loaded before delivery
 begins. A corrupt record fails startup rather than being discarded. Transport
-or Controller errors retain the record and retry after the configured delay.
-Only a successful RPC removes a record, and the directory is synchronized
-after removal. A crash after the Controller applies a result but before local
-removal can repeat the report; Controller terminal-state idempotency makes that
-safe.
+and retryable Controller errors retain the record and retry after the
+configured delay. Only a successful RPC removes a pending record, and the
+directory is synchronized after removal. A crash after the Controller applies
+a result but before local removal can repeat the report; Controller
+terminal-state idempotency makes that safe.
 
-Records are delivered in local filename order. A rejected record remains at
-the front of the queue instead of being silently dropped. This fail-closed
-behavior preserves evidence but can block later reports until an operator
-corrects the Controller or record state.
+Records are delivered in local filename order. `ERROR_CODE_RETRY_LATER` retains
+the pending record, including an expiry report that arrived before the
+Controller's monotonic deadline. Terminal races for the same allocation
+generation return a successful `SUPERSEDED` disposition and are removed. Truly
+stable identity or validation failures such as `NOT_FOUND`, `INVALID_ARGUMENT`,
+or an unreconciled `FAILED_PRECONDITION` are renamed to `.rejected`, preserved
+for operator reconciliation, and make the outbox unhealthy without blocking
+later records. A rejected record and its unhealthy state survive Agent restart.
 
 ## Current boundary
 
 The opt-in CPU execution composition connects the outbox to process exits before
 command polling starts. Controller state is still memory-resident, so this
 outbox protects Agent-side results but does not provide complete control-plane
-recovery after a Controller restart.
+recovery after a Controller restart. While rejected records exist, the process
+executor rejects new launches. `AgentService.GetStatus` exposes pending and
+rejected result counts plus the workload health error.

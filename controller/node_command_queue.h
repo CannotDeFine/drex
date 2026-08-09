@@ -64,6 +64,8 @@ struct AcknowledgementClaim {
 
 class NodeCommandQueue {
   public:
+    explicit NodeCommandQueue(std::size_t max_completed_commands = 4'096);
+
     void EnqueueLaunch(const Allocation &allocation, const ProcessSpec &process,
                        const std::string &agent_instance_id);
     void EnqueueCancel(const Allocation &allocation, const std::string &agent_instance_id);
@@ -78,6 +80,15 @@ class NodeCommandQueue {
                                  NodeCommandOutcome outcome);
     void ReleaseAcknowledgement(const std::string &command_id);
     void Discard(const std::string &command_id);
+
+    struct Snapshot {
+        std::size_t pending_commands{0};
+        std::size_t completed_commands{0};
+        std::size_t known_command_ids{0};
+    };
+
+    [[nodiscard]] Snapshot GetSnapshot() const;
+    [[nodiscard]] std::set<std::string> ReferencedTaskIds() const;
 
   private:
     struct PendingCommand {
@@ -95,12 +106,14 @@ class NodeCommandQueue {
     [[nodiscard]] std::vector<NodeCommand> SelectCommands(
         const NodeCommandTarget &target, std::size_t max_commands) const;
 
-    bthread::Mutex mutex_;
+    mutable bthread::Mutex mutex_;
     bthread::ConditionVariable wakeup_;
     std::map<std::string, std::deque<PendingCommand>> pending_by_node_;
     std::map<std::string, CompletedCommand> completed_by_id_;
+    std::deque<std::string> completed_order_;
     std::map<std::string, std::uint64_t> next_sequence_by_node_;
     std::set<std::string> known_command_ids_;
+    std::size_t max_completed_commands_{4'096};
 };
 
 } // namespace drex::controller

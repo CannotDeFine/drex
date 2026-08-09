@@ -10,6 +10,7 @@
 #include <cstring>
 #include <deque>
 #include <fcntl.h>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -45,7 +46,7 @@ struct ChildProcess {
     std::string task_id;
     std::string allocation_id;
     std::uint64_t lease_generation{0};
-    std::int64_t lease_expiry_unix_ms{0};
+    std::chrono::steady_clock::time_point lease_expiry;
     std::string process_spec;
     bool running{true};
     bool finished{false};
@@ -66,6 +67,27 @@ std::int64_t SystemUnixNowMilliseconds() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::system_clock::now().time_since_epoch())
         .count();
+}
+
+std::chrono::steady_clock::time_point SystemMonotonicNow() {
+    return std::chrono::steady_clock::now();
+}
+
+std::optional<std::chrono::milliseconds> LeaseRemaining(
+    const api::Lease &lease, std::int64_t unix_now_ms) {
+    if (lease.remaining_duration_ms() != 0) {
+        if (lease.remaining_duration_ms() >
+            static_cast<std::uint64_t>(
+                std::numeric_limits<std::int64_t>::max())) {
+            return std::nullopt;
+        }
+        return std::chrono::milliseconds(static_cast<std::int64_t>(
+            lease.remaining_duration_ms()));
+    }
+    if (lease.expires_at_unix_ms() <= unix_now_ms) {
+        return std::nullopt;
+    }
+    return std::chrono::milliseconds(lease.expires_at_unix_ms() - unix_now_ms);
 }
 
 std::string ValidateProcessSpec(const api::ProcessSpec &process) {
@@ -362,7 +384,8 @@ class LocalProcessExecutor::Impl {
     Impl(resource::NodeDescriptor inventory, LocalProcessExecutorOptions options)
         : validator_(std::move(inventory)), options_(std::move(options)) {
         if (options_.termination_grace <= std::chrono::milliseconds::zero() ||
-            options_.reap_interval <= std::chrono::milliseconds::zero()) {
+            options_.reap_interval <= std::chrono::milliseconds::zero() ||
+            options_.max_retained_processes == 0) {
             throw std::invalid_argument("process executor intervals must be positive");
         }
         if (options_.task_isolator == nullptr) {
@@ -370,6 +393,9 @@ class LocalProcessExecutor::Impl {
         }
         if (!options_.unix_now_ms) {
             options_.unix_now_ms = SystemUnixNowMilliseconds;
+        }
+        if (!options_.monotonic_now) {
+            options_.monotonic_now = SystemMonotonicNow;
         }
         reaper_ = std::thread([this]() { ReapLoop(); });
     }
@@ -401,12 +427,31 @@ class LocalProcessExecutor::Impl {
             if (existing.has_value()) {
                 return *existing;
             }
+            if (isolation_cleanup_blocked_) {
+                return CommandExecutionResult::Rejected(
+                    "Agent admission is blocked by an unresolved task isolation cleanup failure");
+            }
+            if (options_.admission_error) {
+                const std::string error = options_.admission_error();
+                if (!error.empty()) {
+                    return CommandExecutionResult::Rejected(
+                        "Agent admission is blocked: " + error);
+                }
+            }
         }
         const auto validation =
             validator_.Validate(launch.allocation(), options_.unix_now_ms());
         if (!validation.ok()) {
             return CommandExecutionResult::Rejected(validation.error);
         }
+        const auto lease_remaining = LeaseRemaining(
+            launch.allocation().lease(), options_.unix_now_ms());
+        if (!lease_remaining.has_value()) {
+            return CommandExecutionResult::Rejected(
+                "allocation lease duration is invalid");
+        }
+        const auto local_lease_expiry =
+            options_.monotonic_now() + *lease_remaining;
         if (launch.allocation().has_network()) {
             return CommandExecutionResult::Rejected(
                 "network allocation enforcement is not configured");
@@ -475,8 +520,7 @@ class LocalProcessExecutor::Impl {
         process.task_id = launch.allocation().task_id();
         process.allocation_id = launch.allocation().allocation_id();
         process.lease_generation = launch.allocation().lease().generation();
-        process.lease_expiry_unix_ms =
-            launch.allocation().lease().expires_at_unix_ms();
+        process.lease_expiry = local_lease_expiry;
         process.process_spec = ProcessFingerprint(launch.process());
         process.isolation = std::move(isolation.isolation);
         processes_.emplace(process.allocation_id, std::move(process));
@@ -541,6 +585,61 @@ class LocalProcessExecutor::Impl {
                 process->second.isolation_error);
         }
         return CommandExecutionResult::Applied("workload process group stopped");
+    }
+
+    LocalProcessExecutorSnapshot Snapshot() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::size_t running = 0;
+        for (const auto &[allocation_id, process] : processes_) {
+            (void)allocation_id;
+            if (process.running) {
+                ++running;
+            }
+        }
+        return {running, processes_.size(), isolation_cleanup_blocked_};
+    }
+
+    std::vector<TrackedTaskLease> ActiveLeases() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto now = options_.monotonic_now();
+        std::vector<TrackedTaskLease> leases;
+        for (const auto &[allocation_id, process] : processes_) {
+            if (!process.running ||
+                process.termination_reason != TerminationReason::kNone) {
+                continue;
+            }
+            const auto remaining = process.lease_expiry > now
+                                       ? std::chrono::duration_cast<
+                                             std::chrono::milliseconds>(
+                                             process.lease_expiry - now)
+                                       : std::chrono::milliseconds::zero();
+            leases.push_back({process.task_id, allocation_id,
+                              process.lease_generation, remaining});
+        }
+        return leases;
+    }
+
+    bool ApplyLeaseRenewal(
+        const TrackedTaskLease &lease,
+        std::chrono::milliseconds remaining_duration) {
+        if (remaining_duration <= std::chrono::milliseconds::zero()) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto process = processes_.find(lease.allocation_id);
+        if (process == processes_.end() || !process->second.running) {
+            return true;
+        }
+        if (process->second.task_id != lease.task_id ||
+            process->second.lease_generation != lease.generation ||
+            process->second.termination_reason != TerminationReason::kNone) {
+            return false;
+        }
+        process->second.lease_expiry = std::max(
+            process->second.lease_expiry,
+            options_.monotonic_now() + remaining_duration);
+        wakeup_.notify_all();
+        return true;
     }
 
   private:
@@ -641,9 +740,15 @@ class LocalProcessExecutor::Impl {
                 "allocation ID is already bound to a different process");
         }
         if (existing->second.running) {
-            existing->second.lease_expiry_unix_ms =
-                std::max(existing->second.lease_expiry_unix_ms,
-                         launch.allocation().lease().expires_at_unix_ms());
+            const auto remaining = LeaseRemaining(
+                launch.allocation().lease(), options_.unix_now_ms());
+            if (!remaining.has_value()) {
+                return CommandExecutionResult::Rejected(
+                    "redelivered allocation lease duration is invalid");
+            }
+            existing->second.lease_expiry = std::max(
+                existing->second.lease_expiry,
+                options_.monotonic_now() + *remaining);
         }
         return CommandExecutionResult::Applied(
             "allocation process was already launched");
@@ -662,12 +767,12 @@ class LocalProcessExecutor::Impl {
     void ReapLoop() {
         std::unique_lock<std::mutex> lock(mutex_);
         while (!stop_requested_ || HasUnfinishedProcess()) {
-            const std::int64_t now = options_.unix_now_ms();
+            const auto now = options_.monotonic_now();
             std::vector<std::pair<std::string, pid_t>> running;
             for (auto &[allocation_id, process] : processes_) {
                 if (process.running &&
                     process.termination_reason == TerminationReason::kNone &&
-                    now >= process.lease_expiry_unix_ms) {
+                    now >= process.lease_expiry) {
                     process.termination_reason = TerminationReason::kLeaseExpired;
                     std::string isolation_error;
                     (void)process.isolation->Kill(&isolation_error);
@@ -712,23 +817,34 @@ class LocalProcessExecutor::Impl {
                 if (cleanup.state == TaskIsolationCleanupState::kRetry) {
                     continue;
                 }
-                ProcessExitEvent event =
-                    MakeExitEvent(process, process.wait_status);
                 if (cleanup.state == TaskIsolationCleanupState::kFailed) {
                     process.isolation_error = cleanup.error;
-                    if (process.termination_reason ==
-                        TerminationReason::kCancellation) {
-                        process.finished = true;
-                        newly_finished = true;
-                        continue;
-                    }
-                    event.kind = ProcessExitKind::kFailed;
-                    event.message = "task isolation cleanup failed: " +
-                                    process.isolation_error;
+                    isolation_cleanup_blocked_ = true;
+                    continue;
                 }
+                process.isolation_error.clear();
+                isolation_cleanup_blocked_ = std::any_of(
+                    processes_.begin(), processes_.end(),
+                    [](const auto &entry) {
+                        return !entry.second.finished &&
+                               !entry.second.isolation_error.empty();
+                    });
+                ProcessExitEvent event =
+                    MakeExitEvent(process, process.wait_status);
                 process.finished = true;
+                finished_order_.push_back(process.allocation_id);
                 pending_exit_events_.push_back(std::move(event));
                 newly_finished = true;
+            }
+            while (finished_order_.size() >
+                   options_.max_retained_processes) {
+                std::string allocation_id =
+                    std::move(finished_order_.front());
+                finished_order_.pop_front();
+                const auto process = processes_.find(allocation_id);
+                if (process != processes_.end() && process->second.finished) {
+                    processes_.erase(process);
+                }
             }
             if (newly_finished) {
                 exited_.notify_all();
@@ -765,7 +881,9 @@ class LocalProcessExecutor::Impl {
     std::condition_variable wakeup_;
     std::condition_variable exited_;
     std::map<std::string, ChildProcess> processes_;
+    std::deque<std::string> finished_order_;
     std::deque<ProcessExitEvent> pending_exit_events_;
+    bool isolation_cleanup_blocked_{false};
     bool stop_requested_{false};
     std::thread reaper_;
 };
@@ -784,6 +902,20 @@ CommandExecutionResult LocalProcessExecutor::Launch(
 CommandExecutionResult LocalProcessExecutor::Cancel(
     const api::CancelTaskCommand &cancellation) {
     return impl_->Cancel(cancellation);
+}
+
+LocalProcessExecutorSnapshot LocalProcessExecutor::Snapshot() const {
+    return impl_->Snapshot();
+}
+
+std::vector<TrackedTaskLease> LocalProcessExecutor::ActiveLeases() const {
+    return impl_->ActiveLeases();
+}
+
+bool LocalProcessExecutor::ApplyLeaseRenewal(
+    const TrackedTaskLease &lease,
+    std::chrono::milliseconds remaining_duration) {
+    return impl_->ApplyLeaseRenewal(lease, remaining_duration);
 }
 
 } // namespace drex::agent

@@ -41,11 +41,13 @@ struct AgentRuntimeSnapshot {
 };
 
 using AgentStepObserver = std::function<void(const AgentStepResult &)>;
+using AgentAdmissionSource = std::function<AgentAdmissionStatus()>;
 
 class AgentSession {
   public:
     AgentSession(resource::NodeDescriptor inventory, std::string agent_instance_id,
-                 ControllerClient &controller_client);
+                 ControllerClient &controller_client,
+                 AgentAdmissionSource admission_source = {});
 
     [[nodiscard]] AgentStepResult Step();
     [[nodiscard]] bool registered() const;
@@ -57,6 +59,8 @@ class AgentSession {
     resource::NodeDescriptor inventory_;
     std::string agent_instance_id_;
     ControllerClient &controller_client_;
+    AgentAdmissionSource admission_source_;
+    AgentAdmissionStatus admission_;
     std::uint64_t heartbeat_generation_{1};
     bool registered_{false};
 };

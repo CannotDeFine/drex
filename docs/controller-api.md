@@ -2,11 +2,13 @@
 
 ## Scope
 
-The first DReX controller runtime defines three layers:
+The first DReX controller runtime defines four layers:
 
 - `drex.control.v1.ControllerService` is the versioned protobuf contract;
 - `drex::controller::ResourceController` is the transport-independent,
   in-memory domain core;
+- `drex::controller::ControllerCoordinator` owns pending scheduling order and
+  couples successful allocations to Agent launch commands;
 - `drex::controller::ControllerServiceImpl` is the bRPC adapter used by the
   `drex-controller` process.
 
@@ -35,13 +37,16 @@ its deadline.
 `SubmitTask` uses `task_id` as its idempotency key. Retrying the same task
 returns its existing allocation or terminal record. Reusing the ID with a
 different resource specification fails with `ERROR_CODE_ALREADY_EXISTS`. When
-no node currently satisfies a task, the task remains pending and the call
-returns `ERROR_CODE_RESOURCE_EXHAUSTED`; an identical retry may allocate it
-after capacity becomes available.
+no node currently satisfies a task, the call succeeds with a
+`TASK_STATE_PENDING` record. Node registration, resource release, command
+acknowledgement, and lease maintenance automatically reconcile pending tasks;
+clients do not resubmit work to trigger scheduling. The lease duration from the
+first accepted submission is retained while the task waits.
 
 ## Process specification
 
-Every submitted task includes a `ProcessSpec`. `argv` is passed as an argument
+Every submitted task includes a `ProcessSpec` and positive host CPU and memory
+requirements. `argv` is passed as an argument
 vector and is never parsed by a shell; its first element must be an absolute
 executable path. `working_directory` must also be absolute. `environment` is an
 explicit key/value overlay, and keys must be non-empty and contain neither `=`
@@ -79,9 +84,10 @@ task and releases its allocation. Canceling an allocated or running task first
 moves it to `TASK_STATE_CANCELING` and retains the allocation. An applied Agent
 acknowledgement then moves it to `TASK_STATE_CANCELED` and releases resources;
 a rejected cancellation remains queued for retry. Polls and acknowledgements
-from an Agent instance other than the current node owner are fenced. When a
-stale Agent is replaced, its unacknowledged node commands are retained and
-retargeted to the newly registered instance.
+from an Agent instance other than the current node owner are fenced. Node
+takeover is rejected while the previous instance still owns active
+allocations, so unacknowledged commands cannot be silently transferred across
+Agent lifetimes.
 
 The queue currently lives in Controller memory. The Agent command runtime can
 poll and acknowledge it through a replaceable executor boundary; an Ack retry
@@ -120,10 +126,11 @@ An allocation has these guarantees:
    accounting is changed.
 5. Either the complete request is reserved or no resource is changed.
 
-The current placement policy is deterministic first-fit by node ID and then
-compute resource ID. Future pool-level placement policy may move behind its own
-Controller interface before adding scoring or topology awareness. This is
-separate from the Agent's node scheduling backend: XSched orders and preempts
+The default placement policy is deterministic first-fit by node ID and then
+compute resource ID. Pool-level selection is behind the DReX-owned
+`PlacementPolicy` interface, so least-loaded, topology-aware, and network-aware
+policies can replace it without changing resource accounting. This is separate
+from the Agent's node scheduling backend: XSched orders and preempts
 device work only after the Controller has selected a node and issued an
 allocation lease. Resource correctness remains in the Controller state layer
 and does not depend on XSched.
@@ -144,14 +151,14 @@ gang allocation are later layers rather than implied by the current model.
 ## Node health
 
 Registration establishes a node inventory, a non-empty `agent_instance_id`, and
-a positive heartbeat generation. `NodeDescriptor.accepts_tasks` is a fail-safe
-admission capability: a healthy node is eligible for placement only when this
-field is true. The instance ID identifies one Agent process lifetime; the
-generation is monotonic within that lifetime. Registration from the current
-instance is idempotent, so a lost registration response can be retried safely.
-Its inventory and admission capability may be reconciled while the node has no
-active allocation. Heartbeats with another instance ID or an older generation
-are rejected.
+a positive heartbeat generation. `NodeRuntimeStatus` carries the dynamic
+`accepts_tasks` capability and its health reason separately from inventory. An
+Agent can therefore drain new placement through an ordinary heartbeat while
+existing allocations remain accounted. The instance ID identifies one Agent
+process lifetime; the generation is monotonic within that lifetime.
+Registration from the current instance is idempotent, so a lost registration
+response can be retried safely. Heartbeats with another instance ID or an older
+generation are rejected.
 
 A timeout sweep marks silent nodes stale, and stale nodes receive no new
 allocations. A different Agent instance may take over the same stable `node_id`
@@ -183,25 +190,33 @@ allocated / running ---- lease timeout ----> expired
 
 Every allocation carries a monotonically increasing generation. Agent state
 reports and lease renewals must include that generation, preventing a delayed
-message from an older allocation from mutating current state. A lease renewed
-before its deadline receives a new deadline relative to the renewal time; a
-lease is expired at its exact deadline.
+message from an older allocation from mutating current state. Renewals only
+extend an existing deadline; they never shorten it. The Agent lease runtime
+renews running tasks before their deadline and applies the returned remaining
+duration to its local monotonic clock.
 
 Agent state reports also check the lease deadline while holding the controller
 state lock. A report at or after the deadline expires the task even when the
 periodic expiry sweep has not run yet, so correctness does not depend on sweep
 frequency.
 
-An Agent may explicitly report `TASK_STATE_EXPIRED`. The Controller rejects
-that state before its own monotonic lease deadline and acknowledges it at or
-after the exact deadline. This lets the local lease enforcer durably complete
-an expiry result without allowing a fast or skewed Agent clock to shorten the
-Controller lease.
+An Agent may explicitly report `TASK_STATE_EXPIRED`. Before the Controller's
+monotonic deadline it returns `ERROR_CODE_RETRY_LATER`, so the durable outbox
+retains and retries the report. At or after the exact deadline it acknowledges
+the result. A terminal result that loses a race with another authoritative
+terminal state is returned successfully with disposition `SUPERSEDED` instead
+of poisoning Agent health.
 
 Succeeded, failed, canceled, and expired states release the allocation in the
 same controller critical section as the state transition. Repeating the same
 terminal report is idempotent and does not release capacity twice. A task in a
 terminal state cannot move to a different state.
+
+In-memory terminal task and completed command tombstones are bounded. A pending
+node command protects its corresponding terminal task tombstone until the
+command is acknowledged or discarded. Active allocations, pending tasks,
+unacknowledged commands, and cancellation work are never evicted by these
+history limits. Persistence remains a separate backend.
 
 The Agent-side `BrpcControllerClient` exposes `ReportTaskState` through a
 strongly typed `TaskStateReport` and propagates the Controller's stable error
@@ -209,10 +224,10 @@ codes. `DurableTaskResultOutbox` places terminal results on local storage before
 calling it, retries failures, and removes each result only after
 acknowledgement.
 
-The protobuf API expresses external deadlines as Unix milliseconds. The domain
-core uses a monotonic clock so host wall-clock adjustments cannot corrupt
-lease expiry. The bRPC service layer owns the conversion at the transport
-boundary.
+The protobuf API retains its Unix-millisecond deadline for observation and adds
+`Lease.remaining_duration_ms` for enforcement. The Controller and Agent each
+apply that duration to their own monotonic clock, so host clock skew cannot
+prematurely expire work.
 
 ## Protocol compatibility
 
@@ -262,6 +277,12 @@ deploying updated Agents with non-contiguous CPU sets; an older Controller
 ignores field 8 and cannot allocate those IDs correctly. No existing field is
 renumbered or reused.
 
+`NodeRuntimeStatus`, `Lease.remaining_duration_ms`,
+`TaskStateReportDisposition`, and `ERROR_CODE_RETRY_LATER` are additive v1
+changes. Older peers ignore the new message fields. Updated Agents use the
+relative duration and dynamic heartbeat status; updated result producers treat
+`RETRY_LATER` as retryable and successful `SUPERSEDED` reports as reconciled.
+
 Application failures use stable values from `drex.control.v1.ErrorCode` in
 `brpc::Controller::ErrorCode()`. Clients must treat other values as bRPC or
 operating-system transport failures and must not parse error text for control
@@ -277,14 +298,15 @@ the protocol field names. Application errors retain their numeric
 
 The `wait` command polls `GetTask` until the task succeeds, fails, is canceled,
 or expires. Waiting is observational: it neither renews the allocation lease nor
-connects to the selected Agent. A caller must choose an initial lease long
-enough for the workload until Agent-owned renewal is implemented.
+connects to the selected Agent. The selected Agent owns renewal after launch.
 
 ## Current limitations
 
 The controller process is not production-ready yet. State is lost on restart,
-allocation IDs are local to one controller lifetime, and placement has no
-topology-path or fairness policy. Registration reconciles node inventory, but
+allocation IDs are local to one controller lifetime, and the default placement
+policy has no topology-path or fairness scoring. Placement policies receive
+complete feasible node and proposed-allocation snapshots. Registration
+reconciles node inventory, but
 running-task reconciliation and durable recovery are not implemented. Network
 reservations are controller accounting and are not yet enforced by traffic
 control or a fabric API. Authentication, high availability, persistence,

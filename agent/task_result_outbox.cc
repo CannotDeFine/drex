@@ -58,6 +58,13 @@ bool IsTerminalReportState(api::TaskState state) {
            state == api::TASK_STATE_EXPIRED;
 }
 
+bool IsPermanentApplicationError(int error_code) {
+    return error_code == api::ERROR_CODE_INVALID_ARGUMENT ||
+           error_code == api::ERROR_CODE_ALREADY_EXISTS ||
+           error_code == api::ERROR_CODE_NOT_FOUND ||
+           error_code == api::ERROR_CODE_FAILED_PRECONDITION;
+}
+
 std::string ExitMessage(const ProcessExitEvent &event) {
     std::string message = event.message;
     if (message.empty()) {
@@ -300,7 +307,8 @@ class DurableTaskResultOutbox::Impl {
 
     TaskResultOutboxSnapshot Snapshot() const {
         std::lock_guard<std::mutex> lock(mutex_);
-        return {running_, pending_.size(), last_error_code_, last_error_};
+        return {running_, rejected_results_ == 0, pending_.size(),
+                rejected_results_, last_error_code_, last_error_};
     }
 
   private:
@@ -355,6 +363,7 @@ class DurableTaskResultOutbox::Impl {
         }
 
         pending_.clear();
+        rejected_results_ = 0;
         std::vector<std::filesystem::path> paths;
         for (std::filesystem::directory_iterator iterator(state_directory_,
                                                           filesystem_error),
@@ -364,6 +373,9 @@ class DurableTaskResultOutbox::Impl {
             const std::string name = iterator->path().filename().string();
             if (StartsWith(name, "event-") && EndsWith(name, ".pending")) {
                 paths.push_back(iterator->path());
+            } else if (StartsWith(name, "event-") &&
+                       EndsWith(name, ".rejected")) {
+                ++rejected_results_;
             }
         }
         if (filesystem_error) {
@@ -385,6 +397,12 @@ class DurableTaskResultOutbox::Impl {
                 return false;
             }
             pending_.push_back(PendingResult{path, std::move(*report)});
+        }
+        if (rejected_results_ != 0) {
+            last_error_code_ = api::ERROR_CODE_FAILED_PRECONDITION;
+            last_error_ = "task result outbox contains " +
+                          std::to_string(rejected_results_) +
+                          " rejected result(s) requiring operator reconciliation";
         }
         return true;
     }
@@ -479,6 +497,24 @@ class DurableTaskResultOutbox::Impl {
         return true;
     }
 
+    bool Quarantine(const std::filesystem::path &path,
+                    std::string *error) const {
+        std::filesystem::path rejected = path;
+        rejected.replace_extension(".rejected");
+        if (rename(path.c_str(), rejected.c_str()) != 0 &&
+            !(errno == ENOENT && access(rejected.c_str(), F_OK) == 0)) {
+            *error = SystemErrorMessage(
+                "failed to quarantine rejected outbox record", errno);
+            return false;
+        }
+        if (fsync(directory_descriptor_) != 0) {
+            *error = SystemErrorMessage(
+                "failed to synchronize rejected outbox record", errno);
+            return false;
+        }
+        return true;
+    }
+
     void Run() {
         std::unique_lock<std::mutex> lock(mutex_);
         while (!stop_requested_) {
@@ -506,8 +542,10 @@ class DurableTaskResultOutbox::Impl {
                 std::string removal_error;
                 if (Remove(pending.path, &removal_error)) {
                     pending_.pop_front();
-                    last_error_code_ = 0;
-                    last_error_.clear();
+                    if (rejected_results_ == 0) {
+                        last_error_code_ = 0;
+                        last_error_.clear();
+                    }
                     continue;
                 }
                 last_error_code_ = errno == 0 ? -1 : errno;
@@ -515,6 +553,16 @@ class DurableTaskResultOutbox::Impl {
             } else {
                 last_error_code_ = result.error_code;
                 last_error_ = std::move(result.message);
+                if (IsPermanentApplicationError(result.error_code)) {
+                    std::string quarantine_error;
+                    if (Quarantine(pending.path, &quarantine_error)) {
+                        pending_.pop_front();
+                        ++rejected_results_;
+                        continue;
+                    }
+                    last_error_code_ = errno == 0 ? -1 : errno;
+                    last_error_ = std::move(quarantine_error);
+                }
             }
             wakeup_.wait_for(lock, options_.retry_interval,
                              [this]() { return stop_requested_; });
@@ -529,6 +577,7 @@ class DurableTaskResultOutbox::Impl {
     std::filesystem::path state_directory_;
     int directory_descriptor_{-1};
     int lock_descriptor_{-1};
+    std::size_t rejected_results_{0};
     int last_error_code_{0};
     std::string last_error_;
     bool running_{false};

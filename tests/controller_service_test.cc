@@ -161,8 +161,24 @@ bool TestControllerServiceLifecycle() {
                      submit_response.task().allocation().compute_resources(0).resource_id() == "gpu-0",
                  "allocation should expose the selected node and concrete GPU");
     ok &= Expect(submit_response.task().allocation().lease().generation() == 1 &&
-                     submit_response.task().allocation().lease().expires_at_unix_ms() == unix_now_ms + 30'000,
-                 "allocation should expose generation and converted lease deadline");
+                     submit_response.task().allocation().lease().expires_at_unix_ms() == unix_now_ms + 30'000 &&
+                     submit_response.task().allocation().lease().remaining_duration_ms() == 30'000,
+                 "allocation should expose generation and both lease deadline forms");
+
+    api::HeartbeatRequest draining_heartbeat = heartbeat_request;
+    draining_heartbeat.set_heartbeat_generation(3);
+    draining_heartbeat.mutable_runtime_status()->set_accepts_tasks(false);
+    draining_heartbeat.mutable_runtime_status()->set_health_error(
+        "task isolation cleanup is blocked");
+    api::HeartbeatResponse draining_response;
+    brpc::Controller draining_rpc;
+    service.Heartbeat(&draining_rpc, &draining_heartbeat,
+                      &draining_response, nullptr);
+    ok &= Expect(!draining_rpc.Failed() &&
+                     !draining_response.node().node().accepts_tasks() &&
+                     draining_response.node().workload_health_error() ==
+                         "task isolation cleanup is blocked",
+                 "heartbeat should drain new work while retaining an active allocation");
 
     api::SubmitTaskResponse retry_response;
     brpc::Controller retry_rpc;
@@ -189,8 +205,9 @@ bool TestControllerServiceLifecycle() {
     brpc::Controller renew_rpc;
     service.RenewLease(&renew_rpc, &renew_request, &renew_response, nullptr);
     ok &= Expect(!renew_rpc.Failed(), "active lease renewal should succeed: " + renew_rpc.ErrorText());
-    ok &= Expect(renew_response.lease().expires_at_unix_ms() == unix_now_ms + 40'000,
-                 "renewed lease deadline should use the current service clock");
+    ok &= Expect(renew_response.lease().expires_at_unix_ms() == unix_now_ms + 40'000 &&
+                     renew_response.lease().remaining_duration_ms() == 40'000,
+                 "renewed lease should expose absolute and monotonic-relative deadlines");
 
     api::ReportTaskStateRequest running_request;
     running_request.set_task_id("task-a");
@@ -209,14 +226,37 @@ bool TestControllerServiceLifecycle() {
     api::ReportTaskStateResponse succeeded_response;
     brpc::Controller succeeded_rpc;
     service.ReportTaskState(&succeeded_rpc, &succeeded_request, &succeeded_response, nullptr);
-    ok &= Expect(!succeeded_rpc.Failed() && succeeded_response.task().state() == api::TASK_STATE_SUCCEEDED,
+    ok &= Expect(!succeeded_rpc.Failed() && succeeded_response.task().state() == api::TASK_STATE_SUCCEEDED &&
+                     succeeded_response.disposition() ==
+                         api::TASK_STATE_REPORT_DISPOSITION_APPLIED,
                  "agent should report a successful terminal state");
     ok &= Expect(!succeeded_response.task().has_allocation() && succeeded_response.task().status_message() == "task completed",
                  "terminal response should release allocation and preserve status message");
+
+    api::ReportTaskStateResponse duplicate_response;
+    brpc::Controller duplicate_rpc;
+    service.ReportTaskState(&duplicate_rpc, &succeeded_request,
+                            &duplicate_response, nullptr);
+    ok &= Expect(!duplicate_rpc.Failed() &&
+                     duplicate_response.disposition() ==
+                         api::TASK_STATE_REPORT_DISPOSITION_DUPLICATE,
+                 "same terminal report should be acknowledged as a duplicate");
+
+    api::ReportTaskStateRequest stale_request = succeeded_request;
+    stale_request.set_state(api::TASK_STATE_FAILED);
+    api::ReportTaskStateResponse stale_response;
+    brpc::Controller stale_rpc;
+    service.ReportTaskState(&stale_rpc, &stale_request, &stale_response,
+                            nullptr);
+    ok &= Expect(!stale_rpc.Failed() &&
+                     stale_response.disposition() ==
+                         api::TASK_STATE_REPORT_DISPOSITION_SUPERSEDED &&
+                     stale_response.task().state() == api::TASK_STATE_SUCCEEDED,
+                 "a stale terminal race should acknowledge the canonical state");
     return ok;
 }
 
-bool TestErrorsAndPendingSubmissionRetry() {
+bool TestErrorsAndPendingAutomaticScheduling() {
     ResourceController controller;
     TimePoint monotonic_now{};
     std::int64_t unix_now_ms = 1'700'000'000'000;
@@ -252,15 +292,22 @@ bool TestErrorsAndPendingSubmissionRetry() {
     api::SubmitTaskResponse unavailable_response;
     brpc::Controller unavailable_rpc;
     service.SubmitTask(&unavailable_rpc, &submit_request, &unavailable_response, nullptr);
-    ok &= ExpectRpcError(unavailable_rpc, api::ERROR_CODE_RESOURCE_EXHAUSTED,
-                         "status-only Agent must not receive an allocation");
+    ok &= Expect(!unavailable_rpc.Failed() &&
+                     unavailable_response.task().state() ==
+                         api::TASK_STATE_PENDING,
+                 "resource exhaustion should retain a visible pending task");
 
     ok &= RegisterNode(&service);
+    const auto automatically_allocated = controller.GetTask("pending-task");
+    ok &= Expect(automatically_allocated.has_value() &&
+                     automatically_allocated->state ==
+                         drex::controller::TaskState::kAllocated,
+                 "node registration should automatically schedule pending work");
     api::SubmitTaskResponse retry_response;
     brpc::Controller retry_rpc;
     service.SubmitTask(&retry_rpc, &submit_request, &retry_response, nullptr);
     ok &= Expect(!retry_rpc.Failed() && retry_response.task().state() == api::TASK_STATE_ALLOCATED,
-                 "retrying the same pending task should allocate after capacity appears");
+                 "an idempotent retry should return the automatic allocation");
 
     api::SubmitTaskRequest changed_process = submit_request;
     changed_process.mutable_task()->mutable_process()->set_argv(0, "/bin/false");
@@ -470,8 +517,9 @@ bool TestNodeCommandPullLifecycle() {
     brpc::Controller held_submit_rpc;
     service.SubmitTask(&held_submit_rpc, &held_submit, &held_submit_response,
                        nullptr);
-    ok &= ExpectRpcError(held_submit_rpc, api::ERROR_CODE_RESOURCE_EXHAUSTED,
-                         "canceling task must retain capacity until Agent acknowledgement");
+    ok &= Expect(!held_submit_rpc.Failed() &&
+                     held_submit_response.task().state() == api::TASK_STATE_PENDING,
+                 "canceling task must retain capacity while later work remains pending");
 
     cancel_ack.set_result(api::NODE_COMMAND_RESULT_APPLIED);
     api::AckNodeCommandResponse applied_cancel_response;
@@ -483,6 +531,45 @@ bool TestNodeCommandPullLifecycle() {
                      canceled_task->state == drex::controller::TaskState::kCanceled &&
                      !canceled_task->allocation.has_value(),
                  "applied cancellation should release allocation and remove the command");
+
+    const auto automatically_scheduled =
+        controller.GetTask("pull-task-rejected");
+    ok &= Expect(automatically_scheduled.has_value() &&
+                     automatically_scheduled->state ==
+                         drex::controller::TaskState::kAllocated &&
+                     automatically_scheduled->allocation.has_value() &&
+                     automatically_scheduled->allocation->node_id == "node-a",
+                 "capacity release should automatically schedule pending work");
+
+    api::PollNodeCommandsResponse rejected_launch_commands;
+    brpc::Controller rejected_launch_poll_rpc;
+    poll({}, 0, &rejected_launch_commands, &rejected_launch_poll_rpc);
+    ok &= Expect(!rejected_launch_poll_rpc.Failed() &&
+                     rejected_launch_commands.commands_size() == 1 &&
+                     rejected_launch_commands.commands(0).has_launch_task(),
+                 "automatic allocation should produce a launch command");
+    if (rejected_launch_commands.commands_size() == 1) {
+        api::AckNodeCommandRequest rejected_launch_ack;
+        rejected_launch_ack.set_node_id("node-a");
+        rejected_launch_ack.set_agent_instance_id("agent-instance-a");
+        rejected_launch_ack.set_command_id(
+            rejected_launch_commands.commands(0).command_id());
+        rejected_launch_ack.set_sequence(
+            rejected_launch_commands.commands(0).sequence());
+        rejected_launch_ack.set_result(api::NODE_COMMAND_RESULT_REJECTED);
+        rejected_launch_ack.set_message("fake executor rejected launch");
+        api::AckNodeCommandResponse rejected_launch_ack_response;
+        brpc::Controller rejected_launch_ack_rpc;
+        service.AckNodeCommand(&rejected_launch_ack_rpc, &rejected_launch_ack,
+                               &rejected_launch_ack_response, nullptr);
+        const auto rejected_task = controller.GetTask("pull-task-rejected");
+        ok &= Expect(!rejected_launch_ack_rpc.Failed() &&
+                         rejected_task.has_value() &&
+                         rejected_task->state ==
+                             drex::controller::TaskState::kFailed &&
+                         !rejected_task->allocation.has_value(),
+                     "rejected launch should fail the task and release its allocation");
+    }
 
     const auto heartbeat_b =
         controller.Heartbeat("node-b", "agent-instance-b", 2, monotonic_now);
@@ -504,41 +591,6 @@ bool TestNodeCommandPullLifecycle() {
     ok &= ExpectRpcError(replaced_instance_rpc,
                          api::ERROR_CODE_FAILED_PRECONDITION,
                          "replaced Agent instance must be fenced from later commands");
-
-    api::SubmitTaskResponse rejected_submit_response;
-    brpc::Controller rejected_submit_rpc;
-    service.SubmitTask(&rejected_submit_rpc, &held_submit,
-                       &rejected_submit_response, nullptr);
-    ok &= Expect(!rejected_submit_rpc.Failed(),
-                 "released node capacity should accept another queued task");
-
-    api::PollNodeCommandsResponse rejected_launch_commands;
-    brpc::Controller rejected_launch_poll_rpc;
-    poll({"node-a", "agent-instance-a2", 8063, "gpu-0"}, 0,
-         &rejected_launch_commands, &rejected_launch_poll_rpc);
-    ok &= Expect(!rejected_launch_poll_rpc.Failed() &&
-                     rejected_launch_commands.commands_size() == 1 &&
-                     rejected_launch_commands.commands(0).has_launch_task(),
-                 "newly allocated task should produce another launch command");
-    if (rejected_launch_commands.commands_size() == 1) {
-        api::AckNodeCommandRequest rejected_launch_ack;
-        rejected_launch_ack.set_node_id("node-a");
-        rejected_launch_ack.set_agent_instance_id("agent-instance-a2");
-        rejected_launch_ack.set_command_id(
-            rejected_launch_commands.commands(0).command_id());
-        rejected_launch_ack.set_sequence(rejected_launch_commands.commands(0).sequence());
-        rejected_launch_ack.set_result(api::NODE_COMMAND_RESULT_REJECTED);
-        rejected_launch_ack.set_message("fake executor rejected launch");
-        api::AckNodeCommandResponse rejected_launch_ack_response;
-        brpc::Controller rejected_launch_ack_rpc;
-        service.AckNodeCommand(&rejected_launch_ack_rpc, &rejected_launch_ack,
-                               &rejected_launch_ack_response, nullptr);
-        const auto rejected_task = controller.GetTask("pull-task-rejected");
-        ok &= Expect(!rejected_launch_ack_rpc.Failed() && rejected_task.has_value() &&
-                         rejected_task->state == drex::controller::TaskState::kFailed &&
-                         !rejected_task->allocation.has_value(),
-                     "rejected launch should fail the task and release its allocation");
-    }
 
     monotonic_now += 40s;
     unix_now_ms += 40'000;
@@ -627,6 +679,84 @@ bool TestTerminalReportBeforeLaunchAcknowledgement() {
     return ok;
 }
 
+bool TestCommandHistoryRetentionBound() {
+    drex::controller::NodeCommandQueue queue(1);
+    const drex::controller::NodeCommandTarget target{"node-a", "agent-a"};
+    bool ok = true;
+
+    for (std::uint64_t generation = 1; generation <= 2; ++generation) {
+        drex::controller::Allocation allocation;
+        allocation.allocation_id =
+            "bounded-allocation-" + std::to_string(generation);
+        allocation.task_id = "bounded-task-" + std::to_string(generation);
+        allocation.node_id = target.node_id;
+        allocation.lease.generation = generation;
+        drex::controller::ProcessSpec process;
+        process.argv = {"/bin/true"};
+        process.working_directory = "/tmp";
+        queue.EnqueueLaunch(allocation, process, target.agent_instance_id);
+
+        const auto commands = queue.Poll(target, 1, 0ms);
+        ok &= Expect(commands.size() == 1,
+                     "bounded command should be available for acknowledgement");
+        if (commands.size() != 1) {
+            return false;
+        }
+        const auto claim = queue.ClaimAcknowledgement(
+            {target, commands.front().command_id, commands.front().sequence,
+             drex::controller::NodeCommandOutcome::kApplied});
+        ok &= Expect(claim.state ==
+                         drex::controller::AcknowledgementClaimState::kClaimed,
+                     "bounded command acknowledgement should be claimed");
+        queue.CompleteAcknowledgement(
+            commands.front().command_id,
+            drex::controller::NodeCommandOutcome::kApplied);
+    }
+
+    const auto snapshot = queue.GetSnapshot();
+    ok &= Expect(snapshot.pending_commands == 0 &&
+                     snapshot.completed_commands == 1 &&
+                     snapshot.known_command_ids == 1,
+                 "completed command tombstones should respect their retention bound");
+    return ok;
+}
+
+bool TestHeartbeatReconcilesPendingTask() {
+    ResourceController controller;
+    TimePoint monotonic_now{};
+    std::int64_t unix_now_ms = 1'700'000'000'000;
+    ControllerServiceImpl service(
+        controller, MakeClock(&monotonic_now, &unix_now_ms));
+    bool ok = RegisterNode(&service);
+
+    monotonic_now += 2s;
+    unix_now_ms += 2'000;
+    ok &= Expect(controller.MarkStaleNodes(monotonic_now, 1s) == 1,
+                 "heartbeat reconciliation node should become stale");
+
+    const api::SubmitTaskRequest request =
+        MakeSubmitTaskRequest("heartbeat-pending-task");
+    api::SubmitTaskResponse submit_response;
+    brpc::Controller submit_rpc;
+    service.SubmitTask(&submit_rpc, &request, &submit_response, nullptr);
+    ok &= Expect(!submit_rpc.Failed() &&
+                     submit_response.task().state() == api::TASK_STATE_PENDING,
+                 "stale node should leave submitted work pending");
+
+    api::HeartbeatRequest heartbeat;
+    heartbeat.set_node_id("node-a");
+    heartbeat.set_agent_instance_id("agent-instance-a");
+    heartbeat.set_heartbeat_generation(2);
+    api::HeartbeatResponse heartbeat_response;
+    brpc::Controller heartbeat_rpc;
+    service.Heartbeat(&heartbeat_rpc, &heartbeat, &heartbeat_response, nullptr);
+    const auto task = controller.GetTask("heartbeat-pending-task");
+    ok &= Expect(!heartbeat_rpc.Failed() && task.has_value() &&
+                     task->state == drex::controller::TaskState::kAllocated,
+                 "healthy heartbeat should immediately schedule pending work");
+    return ok;
+}
+
 bool TestBrpcRoundTrip() {
     ResourceController controller;
     TimePoint monotonic_now{};
@@ -699,9 +829,12 @@ bool TestBrpcRoundTrip() {
 } // namespace
 
 int main() {
-    const bool ok = TestControllerServiceLifecycle() && TestErrorsAndPendingSubmissionRetry() &&
+    const bool ok = TestControllerServiceLifecycle() &&
+                    TestErrorsAndPendingAutomaticScheduling() &&
                     TestNodeCommandPullLifecycle() &&
                     TestTerminalReportBeforeLaunchAcknowledgement() &&
+                    TestCommandHistoryRetentionBound() &&
+                    TestHeartbeatReconcilesPendingTask() &&
                     TestBrpcRoundTrip();
     if (ok) {
         std::cout << "controller_service_test: PASS\n";

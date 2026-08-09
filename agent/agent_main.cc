@@ -9,6 +9,7 @@
 #include "agent/providers/linux_cpu_provider.h"
 #include "agent/providers/nvidia_gpu_provider.h"
 #include "agent/task_result_outbox.h"
+#include "agent/task_lease_runtime.h"
 
 #include <absl/flags/flag.h>
 #include <absl/flags/parse.h>
@@ -26,6 +27,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -54,6 +56,12 @@ ABSL_FLAG(std::int64_t, command_poll_timeout_ms, 1'000,
           "Maximum duration of each Controller command long poll.");
 ABSL_FLAG(std::int64_t, process_termination_grace_ms, 1'000,
           "Grace period before canceled processes receive SIGKILL.");
+ABSL_FLAG(std::int64_t, lease_check_interval_ms, 1'000,
+          "Interval between running-task lease checks.");
+ABSL_FLAG(std::int64_t, lease_renew_before_ms, 10'000,
+          "Renew a running task lease when this duration remains.");
+ABSL_FLAG(std::int64_t, lease_renewal_duration_ms, 30'000,
+          "Lease duration requested by the Agent renewer.");
 
 namespace {
 
@@ -63,6 +71,16 @@ bool BlockTerminationSignals(sigset_t *signals) {
         return false;
     }
     return pthread_sigmask(SIG_BLOCK, signals, nullptr) == 0;
+}
+
+void AppendHealthError(std::string_view error, std::string *combined) {
+    if (error.empty()) {
+        return;
+    }
+    if (!combined->empty()) {
+        combined->append("; ");
+    }
+    combined->append(error);
 }
 
 bool RunAgent(const sigset_t &signals) {
@@ -130,8 +148,55 @@ bool RunAgent(const sigset_t &signals) {
         std::cerr << "delegated cgroup CPU set contains no discovered online CPU\n";
         return false;
     }
+    std::unique_ptr<drex::agent::DurableTaskResultOutbox> result_outbox;
+    std::unique_ptr<drex::agent::LocalProcessExecutor> process_executor;
+    std::unique_ptr<drex::agent::NodeCommandProcessor> command_processor;
+    std::unique_ptr<drex::agent::NodeCommandRuntime> command_runtime;
+    std::unique_ptr<drex::agent::TaskLeaseRuntime> lease_runtime;
+    const bool configured_accepts_tasks = node_inventory.accepts_tasks;
+    drex::agent::AgentWorkloadStatusSource workload_status =
+        [configured_accepts_tasks, &result_outbox, &process_executor,
+         &lease_runtime]() {
+            drex::agent::AgentWorkloadStatus status;
+            status.accepts_tasks = configured_accepts_tasks;
+            if (result_outbox) {
+                const auto outbox = result_outbox->Snapshot();
+                status.accepts_tasks = status.accepts_tasks && outbox.healthy;
+                if (!outbox.healthy) {
+                    AppendHealthError(outbox.last_error, &status.health_error);
+                }
+                status.pending_task_results = outbox.pending_results;
+                status.rejected_task_results = outbox.rejected_results;
+            }
+            if (process_executor) {
+                const auto executor = process_executor->Snapshot();
+                status.active_task_leases = executor.running_processes;
+                if (executor.isolation_cleanup_blocked) {
+                    status.accepts_tasks = false;
+                    AppendHealthError(
+                        "task isolation cleanup is blocked",
+                        &status.health_error);
+                }
+            }
+            if (lease_runtime) {
+                const auto leases = lease_runtime->Snapshot();
+                status.active_task_leases = leases.active_leases;
+                if (!leases.healthy) {
+                    status.accepts_tasks = false;
+                    AppendHealthError(leases.last_error,
+                                      &status.health_error);
+                }
+            }
+            return status;
+        };
     const std::string instance_id = drex::agent::GenerateAgentInstanceId();
-    drex::agent::AgentSession session(node_inventory, instance_id, client);
+    drex::agent::AgentSession session(
+        node_inventory, instance_id, client,
+        [&workload_status]() {
+            const auto status = workload_status();
+            return drex::agent::AgentAdmissionStatus{status.accepts_tasks,
+                                                     status.health_error};
+        });
     drex::agent::AgentRuntimeOptions runtime_options;
     runtime_options.heartbeat_interval = std::chrono::milliseconds(absl::GetFlag(FLAGS_heartbeat_interval_ms));
     runtime_options.retry_interval = std::chrono::milliseconds(absl::GetFlag(FLAGS_retry_interval_ms));
@@ -153,12 +218,7 @@ bool RunAgent(const sigset_t &signals) {
             }
         };
     drex::agent::AgentRuntime runtime(session, runtime_options, std::move(observer));
-    drex::agent::AgentServiceImpl service(runtime);
 
-    std::unique_ptr<drex::agent::DurableTaskResultOutbox> result_outbox;
-    std::unique_ptr<drex::agent::LocalProcessExecutor> process_executor;
-    std::unique_ptr<drex::agent::NodeCommandProcessor> command_processor;
-    std::unique_ptr<drex::agent::NodeCommandRuntime> command_runtime;
     if (absl::GetFlag(FLAGS_enable_task_execution)) {
         drex::agent::TaskResultOutboxOptions outbox_options;
         outbox_options.state_directory =
@@ -183,6 +243,20 @@ bool RunAgent(const sigset_t &signals) {
         executor_options.termination_grace = std::chrono::milliseconds(
             absl::GetFlag(FLAGS_process_termination_grace_ms));
         executor_options.task_isolator = task_isolator.get();
+        executor_options.admission_error =
+            [outbox = result_outbox.get(), &lease_runtime]() {
+                const auto snapshot = outbox->Snapshot();
+                if (!snapshot.healthy) {
+                    return snapshot.last_error;
+                }
+                if (lease_runtime) {
+                    const auto leases = lease_runtime->Snapshot();
+                    if (!leases.healthy) {
+                        return leases.last_error;
+                    }
+                }
+                return std::string{};
+            };
         executor_options.exit_observer =
             [outbox = result_outbox.get(), last_error = std::string{}](
                 const drex::agent::ProcessExitEvent &event) mutable {
@@ -199,6 +273,16 @@ bool RunAgent(const sigset_t &signals) {
             };
         process_executor = std::make_unique<drex::agent::LocalProcessExecutor>(
             node_inventory, std::move(executor_options));
+
+        drex::agent::TaskLeaseRuntimeOptions lease_options;
+        lease_options.check_interval = std::chrono::milliseconds(
+            absl::GetFlag(FLAGS_lease_check_interval_ms));
+        lease_options.renew_before = std::chrono::milliseconds(
+            absl::GetFlag(FLAGS_lease_renew_before_ms));
+        lease_options.lease_duration = std::chrono::milliseconds(
+            absl::GetFlag(FLAGS_lease_renewal_duration_ms));
+        lease_runtime = std::make_unique<drex::agent::TaskLeaseRuntime>(
+            client, *process_executor, lease_options);
 
         drex::agent::NodeCommandProcessorOptions processor_options;
         processor_options.node_id = node_id;
@@ -226,6 +310,8 @@ bool RunAgent(const sigset_t &signals) {
                 }
             });
     }
+
+    drex::agent::AgentServiceImpl service(runtime, workload_status);
 
     brpc::Server server;
     if (server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE) != 0) {
@@ -261,8 +347,18 @@ bool RunAgent(const sigset_t &signals) {
         }
         return false;
     }
+    if (lease_runtime && !lease_runtime->Start()) {
+        std::cerr << "failed to start task lease runtime\n";
+        runtime.Stop();
+        server.Stop(0);
+        server.Join();
+        process_executor.reset();
+        result_outbox->Stop();
+        return false;
+    }
     if (command_runtime && !command_runtime->Start()) {
         std::cerr << "failed to start task command runtime\n";
+        lease_runtime->Stop();
         runtime.Stop();
         server.Stop(0);
         server.Join();
@@ -277,25 +373,31 @@ bool RunAgent(const sigset_t &signals) {
         if (command_runtime) {
             command_runtime->Stop();
         }
-        process_executor.reset();
-        if (result_outbox) {
-            result_outbox->Stop();
+        if (lease_runtime) {
+            lease_runtime->Stop();
         }
         runtime.Stop();
         server.Stop(0);
         server.Join();
+        process_executor.reset();
+        if (result_outbox) {
+            result_outbox->Stop();
+        }
         return false;
     }
     if (command_runtime) {
         command_runtime->Stop();
     }
-    process_executor.reset();
-    if (result_outbox) {
-        result_outbox->Stop();
+    if (lease_runtime) {
+        lease_runtime->Stop();
     }
     runtime.Stop();
     server.Stop(0);
     server.Join();
+    process_executor.reset();
+    if (result_outbox) {
+        result_outbox->Stop();
+    }
     return true;
 }
 
@@ -324,6 +426,10 @@ int main(int argc, char **argv) {
     if (absl::GetFlag(FLAGS_heartbeat_interval_ms) <= 0 || absl::GetFlag(FLAGS_retry_interval_ms) <= 0 ||
         absl::GetFlag(FLAGS_rpc_timeout_ms) <= 0 ||
         absl::GetFlag(FLAGS_process_termination_grace_ms) <= 0 ||
+        absl::GetFlag(FLAGS_lease_check_interval_ms) <= 0 ||
+        absl::GetFlag(FLAGS_lease_renew_before_ms) <= 0 ||
+        absl::GetFlag(FLAGS_lease_renewal_duration_ms) <=
+            absl::GetFlag(FLAGS_lease_renew_before_ms) ||
         absl::GetFlag(FLAGS_command_poll_timeout_ms) < 0 ||
         absl::GetFlag(FLAGS_command_poll_timeout_ms) > 30'000) {
         std::cerr << "runtime intervals must be positive and command poll timeout "

@@ -2,6 +2,8 @@
 
 #include <brpc/closure_guard.h>
 
+#include <utility>
+
 namespace drex::agent {
 namespace {
 
@@ -23,7 +25,9 @@ api::ConnectionState ToProto(AgentConnectionState state) {
 
 } // namespace
 
-AgentServiceImpl::AgentServiceImpl(const AgentRuntime &runtime) : runtime_(runtime) {}
+AgentServiceImpl::AgentServiceImpl(
+    const AgentRuntime &runtime, AgentWorkloadStatusSource workload_status)
+    : runtime_(runtime), workload_status_(std::move(workload_status)) {}
 
 void AgentServiceImpl::GetStatus(google::protobuf::RpcController *rpc_controller,
                                  const api::GetStatusRequest *request,
@@ -42,6 +46,14 @@ void AgentServiceImpl::GetStatus(google::protobuf::RpcController *rpc_controller
     response->set_heartbeat_generation(snapshot.heartbeat_generation);
     response->set_last_error_code(snapshot.last_error_code);
     response->set_last_error(snapshot.last_error);
+    if (workload_status_) {
+        const AgentWorkloadStatus workload = workload_status_();
+        response->set_accepts_tasks(workload.accepts_tasks);
+        response->set_workload_health_error(workload.health_error);
+        response->set_pending_task_results(workload.pending_task_results);
+        response->set_rejected_task_results(workload.rejected_task_results);
+        response->set_active_task_leases(workload.active_task_leases);
+    }
 }
 
 } // namespace drex::agent

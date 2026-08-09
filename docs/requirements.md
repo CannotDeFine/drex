@@ -23,12 +23,13 @@ without changing the controller.
 
 ## Meaning of support
 
-The project reports support at three separate levels:
+The project reports support at four separate levels:
 
 | Level | Evidence | Meaning |
 | --- | --- | --- |
 | Control plane | Deterministic simulated inventory and unit tests | The type can be registered, matched, capacity-checked, allocated, leased, and released. |
-| Provider integration | Agent provider plus integration tests | DReX can discover the real device and translate an allocation into provider-specific actions. |
+| Provider discovery | Agent provider plus integration tests | DReX can discover the real device and publish stable inventory and capacity. |
+| Execution integration | Agent backend and isolation tests | DReX can translate an allocation into provider-specific scheduling, binding, and cleanup actions. |
 | Hardware validation | Tests on the named device and driver | Discovery, isolation, execution, failure handling, and accounting are verified on physical hardware. |
 
 Passing a simulated control-plane test is not hardware validation. Each
@@ -79,16 +80,19 @@ accelerator kinds or three physical models for three kinds. Therefore:
 
 - six-kind scheduling and the nine representative tier profiles are validated
   with simulated inventory;
-- Linux CPU provider integration discovers online CPUs, host identity, and
+- Linux CPU provider discovery reads online CPUs, host identity, and
   node memory through normal Linux facilities;
-- NVIDIA GPU provider integration discovers stable GPU identity and capacity
+- NVIDIA GPU provider discovery publishes stable GPU identity and capacity
   through optional NVML and CUDA Driver APIs;
-- NVIDIA hardware validation passes only when the dedicated smoke test can
-  access a real driver and device; an explicit skip is not a validation claim;
+- the production CPU executor enforces CPU, memory, descendant, and PID
+  allocations, while GPU execution integration remains pending;
+- the NVIDIA discovery smoke test passes only when it can access a real driver
+  and device; it is not full GPU execution hardware validation, and an explicit
+  skip is not a validation claim;
 - NPU, FPGA, DPU, and ASIC hardware-validation claims remain pending until
   suitable devices or remote test agents are available;
 - non-Ethernet channel enforcement remains pending until a corresponding
-  fabric or a controlled emulator is available.
+  fabric or a controlled emulator is available;
 - cgroup v2 file operations and failure paths are validated with an
   unprivileged adapter test; each execution-enabled deployment performs a real
   create/configure/attach/remove kernel probe at Agent startup.
@@ -112,7 +116,8 @@ results.
 7. Shell-free workload specification, path-confined local process execution,
    process-group cancellation, local lease enforcement, and scheduling-backend
    application.
-8. Restart-safe Agent exit-event outbox and exact lease-expiry reporting.
+8. Restart-safe Agent exit-event outbox, reconciled terminal reporting,
+   monotonic local lease enforcement, and automatic Agent renewal.
 9. Explicit CPU execution composition and end-to-end task lifecycle closure.
 10. User Client for remote submission, lookup, cancellation, and waiting.
 11. cgroup v2 CPU, memory, descendant, and PID resource enforcement.

@@ -89,9 +89,12 @@ NodeDescriptor MakeCpuNode(std::string node_id, std::string endpoint) {
 
 class ScriptedControllerClient final : public ControllerClient {
   public:
-    ControllerCallResult RegisterNode(const NodeDescriptor &, const std::string &,
-                                      std::uint64_t heartbeat_generation) override {
+    ControllerCallResult RegisterNode(const NodeDescriptor &node, const std::string &,
+                                      std::uint64_t heartbeat_generation,
+                                      const drex::agent::AgentAdmissionStatus &admission) override {
         registration_generations.push_back(heartbeat_generation);
+        registration_admission.push_back(admission.accepts_tasks);
+        (void)node;
         return Next(&registration_results);
     }
 
@@ -113,9 +116,15 @@ class ScriptedControllerClient final : public ControllerClient {
         return ControllerCallResult::Success();
     }
 
+    drex::agent::LeaseRenewalResult RenewLease(
+        const drex::agent::LeaseRenewalRequest &) override {
+        return {ControllerCallResult::Success(), 1, 30s};
+    }
+
     std::deque<ControllerCallResult> registration_results;
     std::deque<ControllerCallResult> heartbeat_results;
     std::vector<std::uint64_t> registration_generations;
+    std::vector<bool> registration_admission;
     std::vector<std::uint64_t> heartbeat_generations;
 
   private:
@@ -156,6 +165,27 @@ bool TestSessionRetriesAndControllerRestart() {
                  "failed heartbeat generation should be retried rather than skipped");
     ok &= Expect(client.registration_generations == std::vector<std::uint64_t>({1, 2}),
                  "re-registration should continue from the last acknowledged heartbeat generation");
+    return ok;
+}
+
+bool TestSessionReconcilesAdmissionChanges() {
+    ScriptedControllerClient client;
+    bool accepts_tasks = true;
+    AgentSession session(
+        MakeCpuNode("admission-node", "127.0.0.1:8063"),
+        "admission-instance", client,
+        [&accepts_tasks]() {
+            return drex::agent::AgentAdmissionStatus{accepts_tasks, {}};
+        });
+
+    bool ok = Expect(session.Step().kind == AgentStepKind::kRegistered,
+                     "admission session should register initially");
+    accepts_tasks = false;
+    ok &= Expect(session.Step().kind == AgentStepKind::kHeartbeatSent,
+                 "admission change should be published by heartbeat");
+    ok &= Expect(client.registration_admission == std::vector<bool>({true}) &&
+                     client.heartbeat_generations == std::vector<std::uint64_t>({2}),
+                 "dynamic admission must not mutate inventory registration");
     return ok;
 }
 
@@ -201,7 +231,10 @@ bool TestRuntimeStatusAndReachableAgentService() {
                      "runtime should publish successful re-registration");
     }
 
-    AgentServiceImpl service(runtime);
+    AgentServiceImpl service(runtime, []() {
+        return drex::agent::AgentWorkloadStatus{
+            false, "one task result requires reconciliation", 2, 1};
+    });
     brpc::Server server;
     ok &= Expect(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE) == 0,
                  "Agent status service should register with bRPC");
@@ -225,8 +258,13 @@ bool TestRuntimeStatusAndReachableAgentService() {
             ok &= Expect(!rpc.Failed() && response.node_id() == "status-node" &&
                              response.agent_instance_id() == "status-instance" &&
                              response.connection_state() == ::drex::agent::v1::CONNECTION_STATE_REGISTERED &&
-                             response.last_error().empty(),
-                         "advertised Agent endpoint should return its live Controller connection state");
+                             response.last_error().empty() &&
+                             !response.accepts_tasks() &&
+                             response.pending_task_results() == 2 &&
+                             response.rejected_task_results() == 1 &&
+                             response.workload_health_error() ==
+                                 "one task result requires reconciliation",
+                         "advertised Agent endpoint should return connection and workload health");
         }
     }
 
@@ -353,6 +391,12 @@ bool TestTaskStateReportingOverBrpc() {
 
         const std::uint64_t generation =
             allocation.allocation->lease.generation;
+        const auto renewal = client.RenewLease(
+            {task.task_id, generation, 40s});
+        ok &= Expect(renewal.call.ok() &&
+                         renewal.lease_generation == generation &&
+                         renewal.remaining_duration == 40s,
+                     "Agent client should renew and receive a relative lease deadline");
         const auto stale = client.ReportTaskState(
             {task.task_id, generation + 1, api::TASK_STATE_RUNNING,
              "stale generation"});
@@ -399,6 +443,7 @@ bool TestTaskStateReportingOverBrpc() {
 int main() {
     const bool ok =
         TestSessionRetriesAndControllerRestart() &&
+        TestSessionReconcilesAdmissionChanges() &&
         TestRuntimeStatusAndReachableAgentService() &&
         TestTwoDeviceAgentsUseOneController() && TestTaskStateReportingOverBrpc();
     if (ok) {

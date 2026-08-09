@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -180,7 +181,8 @@ const std::string &BrpcControllerClient::initialization_error() const { return i
 
 ControllerCallResult BrpcControllerClient::RegisterNode(const resource::NodeDescriptor &node,
                                                         const std::string &agent_instance_id,
-                                                        std::uint64_t heartbeat_generation) {
+                                                        std::uint64_t heartbeat_generation,
+                                                        const AgentAdmissionStatus &admission) {
     if (!ready()) {
         return ControllerCallResult::Failure(-1, initialization_error_);
     }
@@ -192,6 +194,9 @@ ControllerCallResult BrpcControllerClient::RegisterNode(const resource::NodeDesc
     }
     request.set_agent_instance_id(agent_instance_id);
     request.set_heartbeat_generation(heartbeat_generation);
+    request.mutable_runtime_status()->set_accepts_tasks(
+        admission.accepts_tasks);
+    request.mutable_runtime_status()->set_health_error(admission.health_error);
 
     api::RegisterNodeResponse response;
     brpc::Controller rpc;
@@ -210,6 +215,10 @@ ControllerCallResult BrpcControllerClient::Heartbeat(
     request.set_node_id(heartbeat.node_id);
     request.set_agent_instance_id(heartbeat.agent_instance_id);
     request.set_heartbeat_generation(heartbeat.generation);
+    request.mutable_runtime_status()->set_accepts_tasks(
+        heartbeat.admission.accepts_tasks);
+    request.mutable_runtime_status()->set_health_error(
+        heartbeat.admission.health_error);
 
     api::HeartbeatResponse response;
     brpc::Controller rpc;
@@ -295,6 +304,48 @@ ControllerCallResult BrpcControllerClient::ReportTaskState(
     api::ControllerService_Stub stub(&channel_);
     stub.ReportTaskState(&rpc, &request, &response, nullptr);
     return RpcResult(rpc);
+}
+
+LeaseRenewalResult BrpcControllerClient::RenewLease(
+    const LeaseRenewalRequest &input) {
+    if (!ready()) {
+        return {ControllerCallResult::Failure(-1, initialization_error_), 0,
+                std::chrono::milliseconds::zero()};
+    }
+    if (input.task_id.empty() || input.lease_generation == 0 ||
+        input.lease_duration <= std::chrono::milliseconds::zero()) {
+        return {ControllerCallResult::Failure(
+                    api::ERROR_CODE_INVALID_ARGUMENT,
+                    "lease renewal requires task identity, generation, and duration"),
+                0, std::chrono::milliseconds::zero()};
+    }
+
+    api::RenewLeaseRequest request;
+    request.set_task_id(input.task_id);
+    request.set_lease_generation(input.lease_generation);
+    request.set_lease_duration_ms(
+        static_cast<std::uint64_t>(input.lease_duration.count()));
+    api::RenewLeaseResponse response;
+    brpc::Controller rpc;
+    api::ControllerService_Stub stub(&channel_);
+    stub.RenewLease(&rpc, &request, &response, nullptr);
+    ControllerCallResult call = RpcResult(rpc);
+    if (!call.ok()) {
+        return {std::move(call), 0, std::chrono::milliseconds::zero()};
+    }
+    if (!response.has_lease() || response.lease().generation() == 0 ||
+        response.lease().remaining_duration_ms() == 0 ||
+        response.lease().remaining_duration_ms() >
+            static_cast<std::uint64_t>(
+                std::numeric_limits<std::int64_t>::max())) {
+        return {ControllerCallResult::Failure(
+                    api::ERROR_CODE_INTERNAL,
+                    "Controller returned an invalid renewed lease"),
+                0, std::chrono::milliseconds::zero()};
+    }
+    return {ControllerCallResult::Success(), response.lease().generation(),
+            std::chrono::milliseconds(static_cast<std::int64_t>(
+                response.lease().remaining_duration_ms()))};
 }
 
 } // namespace drex::agent

@@ -22,23 +22,27 @@ into node-local scheduling configuration.
 Agent's local inventory and is the only component that can construct its
 preparation request. It checks the complete Controller allocation for the local
 node ID, required task/allocation/lease identities, a positive lease generation,
-a deadline strictly after the current time, valid CPU cores and node memory,
-compute-resource identity/specification/capacity, and network-channel identity
-and capacity. This keeps an expired, cross-node, unknown-resource, or
-structurally incomplete request from reaching a node scheduler.
+a positive Controller-provided remaining lease duration, valid CPU cores and
+node memory, compute-resource identity/specification/capacity, and
+network-channel identity and capacity. For compatibility with an older
+Controller that omits the relative duration, it falls back to the Unix deadline.
+The production executor applies the relative duration to its local monotonic
+clock, so normal validation does not compare Controller and Agent wall clocks.
+This keeps an expired, cross-node, unknown-resource, or structurally incomplete
+request from reaching a node scheduler.
 
 This is structural validation, not source authentication: any in-process
 caller can construct a protobuf `Allocation` and ask the validator to inspect
-it. The future Agent execution RPC must accept allocation data only from an
-authenticated Controller channel and must validate it again immediately before
-launch. Authentication is not implemented by the current status-only Agent
-service, so neither Controller nor Agent should be exposed to an untrusted
+it. Production commands already arrive through the Agent's outbound
+Controller command-pull channel, and `LocalProcessExecutor` validates them again
+immediately before launch. That channel does not yet authenticate the
+Controller, so neither Controller nor Agent should be exposed to an untrusted
 network.
 
 The result is a structured process-launch configuration:
 
 - environment variable assignments;
-- library directories that the future executor must prepend safely.
+- library directories that `LocalProcessExecutor` prepends safely.
 
 It is not a shell command and does not mutate the Agent process environment.
 `LocalProcessExecutor` merges the configuration into a child environment
@@ -96,8 +100,11 @@ fails closed when no readiness probe exists or the probe reports an unavailable
 ## Current limit
 
 The command channel carries a shell-free task specification, and the local
-process executor applies validated scheduling preparation. The production Agent
-does not enable this path until terminal-state reporting and authentication are
-available. A production `xserver` readiness probe will be added with that
-wiring. Additional XSched platform adapters should implement the same DReX
-interface without changing the Controller.
+process executor applies validated scheduling preparation. The adapter,
+validator, readiness-probe interface, and executor integration are implemented
+and tested, but the production `drex-agent` composition is currently CPU-only:
+it does not construct an `XschedCudaBackend`, advertise GPU execution capacity,
+or provide a concrete `xserver` probe. Terminal-state reporting is available;
+remaining production wiring also requires GPU device isolation and Controller
+authentication. Additional XSched platform adapters should implement the same
+DReX interface without changing the Controller.
