@@ -43,6 +43,14 @@ struct NodeCommandAcknowledgement {
     std::string message;
 };
 
+struct TaskStateReport {
+    std::string task_id;
+    std::uint64_t lease_generation{0};
+    ::drex::control::v1::TaskState state{
+        ::drex::control::v1::TASK_STATE_UNSPECIFIED};
+    std::string message;
+};
+
 struct AgentHeartbeat {
     std::string node_id;
     std::string agent_instance_id;
@@ -62,6 +70,8 @@ class ControllerClient {
         const NodeCommandPollRequest &request) = 0;
     [[nodiscard]] virtual ControllerCallResult AckNodeCommand(
         const NodeCommandAcknowledgement &acknowledgement) = 0;
+    [[nodiscard]] virtual ControllerCallResult ReportTaskState(
+        const TaskStateReport &report) = 0;
 };
 
 struct BrpcControllerClientOptions {
@@ -86,6 +96,8 @@ class BrpcControllerClient final : public ControllerClient {
         const NodeCommandPollRequest &request) override;
     [[nodiscard]] ControllerCallResult AckNodeCommand(
         const NodeCommandAcknowledgement &acknowledgement) override;
+    [[nodiscard]] ControllerCallResult ReportTaskState(
+        const TaskStateReport &report) override;
 
   private:
     brpc::Channel channel_;

@@ -274,4 +274,23 @@ ControllerCallResult BrpcControllerClient::AckNodeCommand(
     return RpcResult(rpc);
 }
 
+ControllerCallResult BrpcControllerClient::ReportTaskState(
+    const TaskStateReport &input) {
+    if (!ready()) {
+        return ControllerCallResult::Failure(-1, initialization_error_);
+    }
+
+    api::ReportTaskStateRequest request;
+    request.set_task_id(input.task_id);
+    request.set_lease_generation(input.lease_generation);
+    request.set_state(input.state);
+    request.set_message(input.message);
+
+    api::ReportTaskStateResponse response;
+    brpc::Controller rpc;
+    api::ControllerService_Stub stub(&channel_);
+    stub.ReportTaskState(&rpc, &request, &response, nullptr);
+    return RpcResult(rpc);
+}
+
 } // namespace drex::agent

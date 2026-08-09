@@ -15,6 +15,7 @@ Controller、Agent 和 Client 三层架构，并独立实现资源发现、准�
   至少一次投递和幂等确认；
 - Agent 命令运行时通过独立线程拉取指令，在 Ack 失败时避免重复 launch，
   并通过可替换 Executor 边界隔离任务执行实现；
+- Agent 的 bRPC Controller 客户端支持带 allocation 代次的任务状态上报；
 - 任务使用不经过 shell 的参数数组、环境变量和绝对工作目录描述本地进程；
 - 本地进程 Executor 在启动前复核 allocation 与租约，限制工作目录和可执行
   文件根目录，并负责进程组取消、子进程回收和租约到期终止；

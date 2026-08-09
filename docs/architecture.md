@@ -57,9 +57,10 @@ It records desired allocation and delegates enforcement to the agent.
 One agent runs on each device node. The current implementation provides the
 resource-provider and atomic-inventory foundation, the `drex-agent`
 registration and heartbeat process, a command-pull runtime, and a local process
-executor. Its advertised bRPC endpoint exposes live runtime status. Reliable
-terminal-state reporting and stronger cgroup/device enforcement remain the next
-runtime slice. The agent owns node-local behavior:
+executor. Its Controller client can submit task-state reports, and its
+advertised bRPC endpoint exposes live runtime status. A durable exit-event
+outbox and stronger cgroup/device enforcement remain the next runtime slice.
+The agent owns node-local behavior:
 
 - compute-provider and network-channel discovery with periodic heartbeats;
 - allocation-token validation;
@@ -170,6 +171,10 @@ canonical executable and working-directory paths to Agent policy roots, merges
 optional scheduling-backend launch configuration, and calls `execve` without a
 shell. It owns one process group per allocation, escalates cancellation from
 `SIGTERM` to `SIGKILL`, reaps children, and kills work at local lease expiry.
+The bRPC Controller client can report those task states and preserves stable
+Controller error codes. The production Agent does not connect process-exit
+events directly to that synchronous call: results first need a durable,
+restart-safe retry queue.
 
 The first Agent runtime is implemented in `agent/`. A provider interface and
 atomic collector merge node-local capacity without depending on the Controller

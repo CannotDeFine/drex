@@ -37,6 +37,7 @@ using drex::agent::ControllerClient;
 using drex::agent::NodeCommandAcknowledgement;
 using drex::agent::NodeCommandPollRequest;
 using drex::agent::NodeCommandPollResult;
+using drex::agent::TaskStateReport;
 using drex::controller::ControllerServiceClock;
 using drex::controller::ControllerServiceImpl;
 using drex::controller::NodeHealth;
@@ -75,6 +76,15 @@ NodeDescriptor MakeNode(std::string node_id, std::string endpoint, std::string r
     return node;
 }
 
+NodeDescriptor MakeCpuNode(std::string node_id, std::string endpoint) {
+    NodeDescriptor node;
+    node.node_id = std::move(node_id);
+    node.endpoint = std::move(endpoint);
+    node.cpu_core_count = 4;
+    node.memory_bytes = 64ULL * 1'024ULL;
+    return node;
+}
+
 class ScriptedControllerClient final : public ControllerClient {
   public:
     ControllerCallResult RegisterNode(const NodeDescriptor &, const std::string &,
@@ -94,6 +104,10 @@ class ScriptedControllerClient final : public ControllerClient {
 
     ControllerCallResult AckNodeCommand(
         const NodeCommandAcknowledgement &) override {
+        return ControllerCallResult::Success();
+    }
+
+    ControllerCallResult ReportTaskState(const TaskStateReport &) override {
         return ControllerCallResult::Success();
     }
 
@@ -287,11 +301,104 @@ bool TestTwoDeviceAgentsUseOneController() {
     return ok;
 }
 
+bool TestTaskStateReportingOverBrpc() {
+    ResourceController controller;
+    TimePoint monotonic_now{};
+    std::int64_t unix_now_ms = 1'700'000'000'000;
+    ControllerServiceImpl service(
+        controller, MakeClock(&monotonic_now, &unix_now_ms));
+
+    bool ok = true;
+    const NodeDescriptor node =
+        MakeCpuNode("report-node", "127.0.0.1:8063");
+    ok &= Expect(controller
+                     .RegisterNode(node, "report-agent", 1, monotonic_now)
+                     .ok(),
+                 "CPU-only report node should register");
+
+    drex::controller::TaskSpec task;
+    task.task_id = "reported-task";
+    task.process.argv = {"/bin/true"};
+    task.process.working_directory = "/tmp";
+    task.cpu_core_count = 1;
+    task.memory_bytes = 1'024;
+    ok &= Expect(controller.SubmitTask(task).ok(),
+                 "CPU-only report task should be submitted");
+    const auto allocation =
+        controller.Allocate(task.task_id, 30s, monotonic_now);
+    ok &= Expect(allocation.status.ok() && allocation.allocation.has_value(),
+                 "CPU-only report task should be allocated");
+    if (!ok) {
+        return false;
+    }
+
+    brpc::Server server;
+    ok &= Expect(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE) ==
+                     0,
+                 "task-state Controller service should register with bRPC");
+    brpc::ServerOptions server_options;
+    ok &= Expect(server.Start("127.0.0.1", brpc::PortRange(50'001, 55'000),
+                              &server_options) == 0,
+                 "task-state Controller should listen on loopback");
+    if (ok) {
+        BrpcControllerClientOptions options;
+        options.controller_address =
+            "127.0.0.1:" + std::to_string(server.listen_address().port);
+        options.timeout_ms = 5'000;
+        BrpcControllerClient client(options);
+        ok &= Expect(client.ready(),
+                     "task-state Agent client should initialize");
+
+        const std::uint64_t generation =
+            allocation.allocation->lease.generation;
+        const auto stale = client.ReportTaskState(
+            {task.task_id, generation + 1, api::TASK_STATE_RUNNING,
+             "stale generation"});
+        ok &= Expect(!stale.ok() &&
+                         stale.error_code ==
+                             api::ERROR_CODE_FAILED_PRECONDITION,
+                     "task-state client should preserve Controller errors");
+
+        TaskStateReport running{task.task_id, generation,
+                                api::TASK_STATE_RUNNING,
+                                "CPU process started"};
+        ok &= Expect(client.ReportTaskState(running).ok(),
+                     "Agent should report a running CPU task");
+        const auto running_task = controller.GetTask(task.task_id);
+        ok &= Expect(running_task.has_value() &&
+                         running_task->state ==
+                             drex::controller::TaskState::kRunning,
+                     "Controller should apply the running report");
+
+        TaskStateReport succeeded = running;
+        succeeded.state = api::TASK_STATE_SUCCEEDED;
+        succeeded.message = "CPU process exited successfully";
+        ok &= Expect(client.ReportTaskState(succeeded).ok() &&
+                         client.ReportTaskState(succeeded).ok(),
+                     "terminal task-state reports should be idempotent");
+        const auto completed_task = controller.GetTask(task.task_id);
+        const auto released_node = controller.GetNode(node.node_id);
+        ok &= Expect(completed_task.has_value() &&
+                         completed_task->state ==
+                             drex::controller::TaskState::kSucceeded &&
+                         !completed_task->allocation.has_value() &&
+                         released_node.has_value() &&
+                         released_node->used_cpu_core_count == 0,
+                     "successful report should release CPU allocation once");
+    }
+
+    server.Stop(0);
+    server.Join();
+    return ok;
+}
+
 } // namespace
 
 int main() {
-    const bool ok = TestSessionRetriesAndControllerRestart() && TestRuntimeStatusAndReachableAgentService() &&
-                    TestTwoDeviceAgentsUseOneController();
+    const bool ok =
+        TestSessionRetriesAndControllerRestart() &&
+        TestRuntimeStatusAndReachableAgentService() &&
+        TestTwoDeviceAgentsUseOneController() && TestTaskStateReportingOverBrpc();
     if (ok) {
         std::cout << "agent_runtime_test: PASS\n";
         return 0;

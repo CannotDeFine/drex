@@ -189,6 +189,12 @@ same controller critical section as the state transition. Repeating the same
 terminal report is idempotent and does not release capacity twice. A task in a
 terminal state cannot move to a different state.
 
+The Agent-side `BrpcControllerClient` exposes `ReportTaskState` through a
+strongly typed `TaskStateReport` and propagates the Controller's stable error
+codes. This call is synchronous. Production process-exit handling must place a
+result in a durable local outbox before calling it, retry transient failures,
+and remove the result only after acknowledgement.
+
 The protobuf API expresses external deadlines as Unix milliseconds. The domain
 core uses a monotonic clock so host wall-clock adjustments cannot corrupt
 lease expiry. The bRPC service layer owns the conversion at the transport

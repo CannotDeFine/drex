@@ -41,6 +41,7 @@ using drex::agent::NodeCommandRuntime;
 using drex::agent::NodeCommandRuntimeOptions;
 using drex::agent::NodeCommandRuntimeState;
 using drex::agent::NodeCommandStepKind;
+using drex::agent::TaskStateReport;
 using drex::controller::ControllerServiceClock;
 using drex::controller::ControllerServiceImpl;
 using drex::controller::ResourceController;
@@ -118,6 +119,10 @@ class ScriptedControllerClient final : public ControllerClient {
         ControllerCallResult result = std::move(ack_results.front());
         ack_results.pop_front();
         return result;
+    }
+
+    ControllerCallResult ReportTaskState(const TaskStateReport &) override {
+        return ControllerCallResult::Success();
     }
 
     std::deque<NodeCommandPollResult> poll_results;
