@@ -1,6 +1,7 @@
 #include "agent/local_process_executor.h"
 
 #include "agent/scheduling/allocation_validator.h"
+#include "common/control_limits.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -101,21 +102,16 @@ std::optional<std::chrono::milliseconds> LeaseRemaining(
 }
 
 std::string ValidateProcessSpec(const api::ProcessSpec &process) {
-    constexpr std::size_t kMaximumArguments = 256;
-    constexpr std::size_t kMaximumEnvironmentEntries = 256;
-    constexpr std::size_t kMaximumArgumentBytes = 4'096;
-    constexpr std::size_t kMaximumEnvironmentKeyBytes = 255;
-    constexpr std::size_t kMaximumEnvironmentValueBytes = 8'192;
-    constexpr std::size_t kMaximumProcessBytes = 65'536;
     if (process.argv().empty() ||
-        static_cast<std::size_t>(process.argv_size()) > kMaximumArguments ||
+        static_cast<std::size_t>(process.argv_size()) >
+            control_limits::kMaximumArguments ||
         static_cast<std::size_t>(process.environment_size()) >
-            kMaximumEnvironmentEntries) {
+            control_limits::kMaximumEnvironmentEntries) {
         return "process argv and environment exceed their allowed counts";
     }
     std::size_t process_bytes = process.working_directory().size();
     for (const auto &argument : process.argv()) {
-        if (argument.size() > kMaximumArgumentBytes ||
+        if (argument.size() > control_limits::kMaximumArgumentBytes ||
             argument.find('\0') != std::string::npos) {
             return "process arguments must be bounded and contain no NUL bytes";
         }
@@ -126,21 +122,23 @@ std::string ValidateProcessSpec(const api::ProcessSpec &process) {
     }
     if (process.working_directory().empty() ||
         process.working_directory().front() != '/' ||
-        process.working_directory().size() > kMaximumArgumentBytes ||
+        process.working_directory().size() >
+            control_limits::kMaximumArgumentBytes ||
         process.working_directory().find('\0') != std::string::npos) {
         return "process working directory must be a bounded absolute path";
     }
     for (const auto &[key, value] : process.environment()) {
-        if (key.empty() || key.size() > kMaximumEnvironmentKeyBytes ||
+        if (key.empty() ||
+            key.size() > control_limits::kMaximumEnvironmentKeyBytes ||
             key.find('=') != std::string::npos ||
             key.find('\0') != std::string::npos ||
-            value.size() > kMaximumEnvironmentValueBytes ||
+            value.size() > control_limits::kMaximumEnvironmentValueBytes ||
             value.find('\0') != std::string::npos) {
             return "process environment contains an invalid key or value";
         }
         process_bytes += key.size() + value.size();
     }
-    if (process_bytes > kMaximumProcessBytes) {
+    if (process_bytes > control_limits::kMaximumProcessBytes) {
         return "process specification exceeds 65536 bytes";
     }
     return {};

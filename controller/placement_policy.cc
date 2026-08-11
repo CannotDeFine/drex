@@ -4,14 +4,13 @@
 
 namespace drex::controller {
 
-std::optional<std::size_t> FirstFitPlacementPolicy::Select(
-    const TaskSpec &task,
-    const std::vector<PlacementCandidate> &candidates) const {
+PlacementDecision FirstFitPlacementPolicy::Consider(
+    const TaskSpec &task, const PlacementCandidate &candidate,
+    const PlacementCandidate *current) const {
     (void)task;
-    if (candidates.empty()) {
-        return std::nullopt;
-    }
-    return 0;
+    (void)candidate;
+    return current == nullptr ? PlacementDecision::kSelectCandidateAndStop
+                              : PlacementDecision::kKeepCurrent;
 }
 
 std::shared_ptr<const PlacementPolicy> MakeFirstFitPlacementPolicy() {

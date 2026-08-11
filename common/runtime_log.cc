@@ -1,5 +1,7 @@
 #include "common/runtime_log.h"
 
+#include "common/diagnostic_text.h"
+
 #include <absl/base/log_severity.h>
 #include <absl/log/globals.h>
 #include <absl/log/log_entry.h>
@@ -73,15 +75,18 @@ RuntimeLogSink::RuntimeLogSink(std::string component, std::ostream &output,
       rich_output_(rich_output) {}
 
 void RuntimeLogSink::Send(const absl::LogEntry &entry) {
+    constexpr std::size_t kMaximumMessageBytes = 2'048;
     const std::string timestamp = absl::FormatTime(
         "%H:%M:%E3S", entry.timestamp(), absl::LocalTimeZone());
     const std::string_view severity = SeverityName(entry.log_severity());
-    const std::string_view message = entry.text_message();
-    const std::size_t separator = message.find(' ');
-    const std::string_view event = message.substr(0, separator);
+    const std::string message = diagnostics::FormatValue(
+        entry.text_message(), kMaximumMessageBytes, "... [truncated]");
+    const std::string_view message_view = message;
+    const std::size_t separator = message_view.find(' ');
+    const std::string_view event = message_view.substr(0, separator);
     const std::string_view fields =
         separator == std::string_view::npos ? std::string_view{}
-                                            : message.substr(separator + 1);
+                                            : message_view.substr(separator + 1);
     const std::string level = "[" + std::string(severity) + "]";
     std::lock_guard<std::mutex> lock(mutex_);
     if (rich_output_) {

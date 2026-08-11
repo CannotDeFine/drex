@@ -4,6 +4,7 @@
 #include <absl/log/initialize.h>
 #include <absl/time/time.h>
 
+#include <algorithm>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -85,6 +86,22 @@ int main() {
                          event_only_line.size() - event_only_suffix.size(),
                          event_only_suffix.size(), event_only_suffix) == 0,
                  "event-only runtime logs should not contain trailing spaces");
+
+    std::ostringstream unsafe_output;
+    drex::logging::RuntimeLogSink unsafe_sink("agent", unsafe_output);
+    ABSL_LOG(ERROR).ToSinkOnly(&unsafe_sink)
+        << "task.finished status=阶段一\n\t\x1b[31m\u2028\u2029\u202E"
+        << std::string(4'096, 'x');
+    const std::string unsafe_line = unsafe_output.str();
+    ok &= Expect(unsafe_line.find(
+                     "阶段一\\n\\t\\x1B[31m\\u2028\\u2029\\u202E") !=
+                         std::string::npos &&
+                     unsafe_line.find('\x1b') == std::string::npos &&
+                     unsafe_line.find("[truncated]") != std::string::npos &&
+                     std::count(unsafe_line.begin(), unsafe_line.end(), '\n') ==
+                         1 &&
+                     unsafe_line.size() < 2'200,
+                 "runtime logs should escape and bound untrusted diagnostics");
     if (ok) {
         std::cout << "runtime_log_test: PASS\n";
         return 0;

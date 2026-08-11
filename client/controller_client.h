@@ -40,9 +40,11 @@ class ControllerClient {
 
     [[nodiscard]] virtual TaskCallResult SubmitTask(
         const ::drex::control::v1::SubmitTaskRequest &request) = 0;
-    [[nodiscard]] virtual NodeListCallResult ListNodes() = 0;
+    [[nodiscard]] virtual NodeListCallResult ListNodes(
+        const ::drex::control::v1::ListNodesRequest &request) = 0;
     [[nodiscard]] virtual TaskCallResult GetTask(const std::string &task_id) = 0;
-    [[nodiscard]] virtual TaskListCallResult ListTasks() = 0;
+    [[nodiscard]] virtual TaskListCallResult ListTasks(
+        const ::drex::control::v1::ListTasksRequest &request) = 0;
     [[nodiscard]] virtual TaskCallResult CancelTask(const std::string &task_id) = 0;
 };
 
@@ -61,9 +63,11 @@ class BrpcControllerClient final : public ControllerClient {
 
     [[nodiscard]] TaskCallResult SubmitTask(
         const ::drex::control::v1::SubmitTaskRequest &request) override;
-    [[nodiscard]] NodeListCallResult ListNodes() override;
+    [[nodiscard]] NodeListCallResult ListNodes(
+        const ::drex::control::v1::ListNodesRequest &request) override;
     [[nodiscard]] TaskCallResult GetTask(const std::string &task_id) override;
-    [[nodiscard]] TaskListCallResult ListTasks() override;
+    [[nodiscard]] TaskListCallResult ListTasks(
+        const ::drex::control::v1::ListTasksRequest &request) override;
     [[nodiscard]] TaskCallResult CancelTask(const std::string &task_id) override;
 
   private:

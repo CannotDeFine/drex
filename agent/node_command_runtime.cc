@@ -1,5 +1,7 @@
 #include "agent/node_command_runtime.h"
 
+#include "common/control_limits.h"
+
 #include <exception>
 #include <system_error>
 #include <utility>
@@ -88,7 +90,8 @@ ControllerCallResult NodeCommandProcessor::Acknowledge(
     const std::string &command_id, const CachedExecution &execution) {
     const NodeCommandAcknowledgement acknowledgement{
         options_.node_id, options_.agent_instance_id, command_id,
-        execution.sequence, ToProtoResult(execution.result), execution.result.message};
+        execution.sequence, ToProtoResult(execution.result),
+        control_limits::BoundDiagnostic(execution.result.message)};
     return controller_client_.AckNodeCommand(acknowledgement);
 }
 

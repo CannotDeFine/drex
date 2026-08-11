@@ -115,12 +115,12 @@ TaskCallResult BrpcControllerClient::GetTask(const std::string &task_id) {
     return {std::move(call), std::move(*response.mutable_task())};
 }
 
-NodeListCallResult BrpcControllerClient::ListNodes() {
+NodeListCallResult BrpcControllerClient::ListNodes(
+    const api::ListNodesRequest &request) {
     if (!ready()) {
         return UnavailableNodeList(initialization_error_);
     }
 
-    api::ListNodesRequest request;
     api::ListNodesResponse response;
     brpc::Controller rpc;
     api::ControllerService_Stub stub(&channel_);
@@ -132,12 +132,12 @@ NodeListCallResult BrpcControllerClient::ListNodes() {
     return {std::move(call), std::move(response)};
 }
 
-TaskListCallResult BrpcControllerClient::ListTasks() {
+TaskListCallResult BrpcControllerClient::ListTasks(
+    const api::ListTasksRequest &request) {
     if (!ready()) {
         return UnavailableTaskList(initialization_error_);
     }
 
-    api::ListTasksRequest request;
     api::ListTasksResponse response;
     brpc::Controller rpc;
     api::ControllerService_Stub stub(&channel_);

@@ -12,6 +12,7 @@
 #include "agent/scheduling/scheduling_backend_health.h"
 #include "agent/task_result_outbox.h"
 #include "agent/task_lease_runtime.h"
+#include "common/control_limits.h"
 #include "common/runtime_log.h"
 
 #include <absl/flags/flag.h>
@@ -107,6 +108,7 @@ void AppendHealthError(std::string_view error, std::string *combined) {
         combined->append("; ");
     }
     combined->append(error);
+    *combined = drex::control_limits::BoundDiagnostic(*combined);
 }
 
 bool RunAgent(const sigset_t &signals) {
@@ -514,12 +516,14 @@ int main(int argc, char **argv) {
                                 ? logging::BLOG_INFO
                                 : logging::BLOG_WARNING);
 
-    if (absl::GetFlag(FLAGS_node_id).empty()) {
-        std::cerr << "--node_id must not be empty\n";
+    if (!drex::control_limits::IsStableIdentifier(
+            absl::GetFlag(FLAGS_node_id))) {
+        std::cerr << "--node_id must contain 1 to 255 bytes\n";
         return 1;
     }
-    if (absl::GetFlag(FLAGS_advertise_address).empty()) {
-        std::cerr << "--advertise_address must not be empty\n";
+    if (!drex::control_limits::IsEndpoint(
+            absl::GetFlag(FLAGS_advertise_address))) {
+        std::cerr << "--advertise_address must contain 1 to 1024 bytes\n";
         return 1;
     }
     if (absl::GetFlag(FLAGS_listen_address).empty()) {
@@ -528,6 +532,14 @@ int main(int argc, char **argv) {
     }
     if (absl::GetFlag(FLAGS_controller_address).empty()) {
         std::cerr << "--controller_address must not be empty\n";
+        return 1;
+    }
+    if (!drex::control_limits::IsStableIdentifier(
+            absl::GetFlag(FLAGS_cpu_profile)) ||
+        !drex::control_limits::IsStableIdentifier(
+            absl::GetFlag(FLAGS_gpu_profile))) {
+        std::cerr << "--cpu_profile and --gpu_profile must contain 1 to 255 "
+                     "bytes\n";
         return 1;
     }
     if (absl::GetFlag(FLAGS_heartbeat_interval_ms) <= 0 || absl::GetFlag(FLAGS_retry_interval_ms) <= 0 ||

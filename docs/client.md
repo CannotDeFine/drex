@@ -43,7 +43,9 @@ control protocol and opt-in XSched Agent composition already represent GPU
 requirements; a future CLI change will expose those and other compute or
 network requests.
 
-Task IDs make submission retries idempotent. Reusing an ID with an identical
+Task IDs contain at most 255 encoded bytes and make submission retries
+idempotent. The CLI rejects an oversized ID and an oversized process
+description before opening an RPC. Reusing an ID with an identical
 specification returns the existing task; changing the specification returns
 `ERROR_CODE_ALREADY_EXISTS`.
 When capacity is temporarily unavailable, `submit` succeeds with
@@ -52,11 +54,13 @@ capacity becomes available.
 
 ## Pool status
 
-Inspect every node and retained task known to the Controller:
+Inspect a bounded page of nodes or retained tasks known to the Controller:
 
 ```bash
-drex-client nodes --controller_address=10.0.0.10:8070 --output=table
-drex-client tasks --controller_address=10.0.0.10:8070 --output=table
+drex-client nodes --controller_address=10.0.0.10:8070 \
+  --page_size=32 --output=table
+drex-client tasks --controller_address=10.0.0.10:8070 \
+  --page_size=32 --output=json
 ```
 
 `nodes` returns a `ListNodesResponse`. Each record includes the stable node ID,
@@ -67,9 +71,21 @@ with `accepts_tasks=false` is visible but excluded from new placement; inspect
 
 `tasks` returns a `ListTasksResponse` containing active tasks and the bounded
 terminal-task history retained by the in-memory Controller. Records are ordered
-by stable ID. These initial list operations are unfiltered and unpaginated;
-they are intended for the current private resource-pool deployment rather than
-an unbounded durable history.
+by stable ID. Both list commands accept `--page_size` from 1 through 64; the
+default is 32. When JSON contains a non-empty `next_page_token`, pass it back to
+the same command with `--page_token` to fetch the next page:
+
+```bash
+drex-client tasks --controller_address=10.0.0.10:8070 \
+  --page_size=32 --page_token='<token>' --output=json
+```
+
+Treat the token as opaque. A table response reports when another page exists,
+but JSON is the machine-readable source for the exact token. Multiple pages do
+not form a transactional snapshot when pool membership changes concurrently.
+The Controller can return fewer records than requested to keep a serialized
+response within 8 MiB, so clients must follow the token rather than infer the
+last page from its record count.
 
 ## Query, cancel, and wait
 
@@ -105,12 +121,21 @@ automation should force `--output=json` so its contract does not depend on the
 terminal. Set `NO_COLOR` or use a non-interactive terminal to disable ANSI
 colors; the table layout remains readable.
 
-JSON uses protobuf `snake_case` field names such as `allocation.node_id` and
-`workload_health_error`. Task operations write a `TaskRecord`; `nodes` and
-`tasks` write their complete list response objects. The table view summarizes
-node health, admission, capacity, heartbeat and diagnostics, or task state,
-placement, resources, lease and status. Long cells are bounded for terminal
-readability; use JSON whenever every field or complete text is required.
+JSON uses protobuf `snake_case` field names such as `allocation.node_id`,
+`placement.node_id`, and `workload_health_error`. Active tasks expose their
+lease-bearing `allocation`; placed tasks also expose a lease-free `placement`
+that remains after completion with the assigned node and concrete resources.
+Task operations write a `TaskRecord`; `nodes` and `tasks` write their complete
+list response objects. The table view summarizes node health, admission,
+capacity, heartbeat and diagnostics, or task state, placement, assigned
+resources, active lease and status. Long primary cells are bounded and detail
+messages wrap within the table. Each detail is limited to three printable lines
+and ASCII or Unicode control characters are escaped so remote diagnostics
+cannot alter the terminal. Column padding and truncation account for wide and
+combining Unicode characters using pinned Unicode 14.0 properties. Common
+emoji modifier, regional-indicator flag, and keycap clusters are kept intact;
+the truncation marker directs operators to JSON whenever the complete value is
+required.
 In the node panel, `CAPACITY` is the Agent's host CPU-core and memory capacity;
 `DEVICES` counts its published heterogeneous compute-resource descriptors, such
 as `CPU x1, GPU x1`. Device models, profiles, tiers, capacities, and resource

@@ -1,5 +1,7 @@
 #include "agent/task_result_outbox.h"
 
+#include "common/control_limits.h"
+
 #include "drex/control/v1/controller.pb.h"
 
 #include <algorithm>
@@ -48,7 +50,7 @@ bool EndsWith(std::string_view value, std::string_view suffix) {
 std::string SystemErrorMessage(std::string message, int error) {
     message.append(": ");
     message.append(std::error_code(error, std::generic_category()).message());
-    return message;
+    return control_limits::BoundDiagnostic(message);
 }
 
 bool IsTerminalReportState(api::TaskState state) {
@@ -70,25 +72,32 @@ std::string ExitMessage(const ProcessExitEvent &event) {
     if (message.empty()) {
         message = "workload process reached a terminal state";
     }
-    message.append(" [allocation=");
-    message.append(event.allocation_id);
+    std::string suffix = " [allocation=";
+    suffix.append(event.allocation_id);
     if (event.exit_code >= 0) {
-        message.append(", exit_code=");
-        message.append(std::to_string(event.exit_code));
+        suffix.append(", exit_code=");
+        suffix.append(std::to_string(event.exit_code));
     }
     if (event.signal > 0) {
-        message.append(", signal=");
-        message.append(std::to_string(event.signal));
+        suffix.append(", signal=");
+        suffix.append(std::to_string(event.signal));
     }
-    message.push_back(']');
-    return message;
+    suffix.push_back(']');
+
+    const std::size_t message_budget =
+        control_limits::kMaximumDiagnosticBytes - suffix.size();
+    std::string bounded =
+        control_limits::BoundUtf8Bytes(message, message_budget);
+    bounded.append(suffix);
+    return bounded;
 }
 
 std::optional<TaskStateReport> ToTaskStateReport(
     const ProcessExitEvent &event, std::string *error) {
-    if (event.task_id.empty() || event.allocation_id.empty() ||
+    if (!control_limits::IsStableIdentifier(event.task_id) ||
+        !control_limits::IsStableIdentifier(event.allocation_id) ||
         event.lease_generation == 0) {
-        *error = "process exit identity is incomplete";
+        *error = "process exit identity is incomplete or exceeds its bound";
         return std::nullopt;
     }
 
@@ -113,9 +122,11 @@ std::optional<TaskStateReport> ToTaskStateReport(
 }
 
 bool ValidateReport(const TaskStateReport &report, std::string *error) {
-    if (report.task_id.empty() || report.lease_generation == 0 ||
-        !IsTerminalReportState(report.state)) {
-        *error = "outbox record must contain a terminal task state and allocation generation";
+    if (!control_limits::IsStableIdentifier(report.task_id) ||
+        report.lease_generation == 0 ||
+        !IsTerminalReportState(report.state) ||
+        !control_limits::IsDiagnostic(report.message)) {
+        *error = "outbox record must contain bounded task identity and diagnostic, a terminal state, and an allocation generation";
         return false;
     }
     return true;
@@ -277,6 +288,10 @@ class DurableTaskResultOutbox::Impl {
         const std::optional<TaskStateReport> report =
             ToTaskStateReport(event, &error);
         if (!report.has_value()) {
+            AssignError(output_error, error);
+            return false;
+        }
+        if (!ValidateReport(*report, &error)) {
             AssignError(output_error, error);
             return false;
         }

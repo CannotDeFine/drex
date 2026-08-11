@@ -98,13 +98,17 @@ bool TestBrpcTaskClient() {
                      fetched.task.state() == api::TASK_STATE_ALLOCATED,
                  "Client should fetch the current task state");
 
-    const auto nodes = client.ListNodes();
+    api::ListNodesRequest list_nodes;
+    list_nodes.set_page_size(8);
+    const auto nodes = client.ListNodes(list_nodes);
     ok &= Expect(nodes.call.ok() && nodes.response.nodes_size() == 1 &&
                      nodes.response.nodes(0).node().node_id() ==
                          "client-test-node",
                  "Client should list the Controller node inventory");
 
-    const auto tasks = client.ListTasks();
+    api::ListTasksRequest list_tasks;
+    list_tasks.set_page_size(8);
+    const auto tasks = client.ListTasks(list_tasks);
     ok &= Expect(tasks.call.ok() && tasks.response.tasks_size() == 1 &&
                      tasks.response.tasks(0).spec().task_id() == "client-task",
                  "Client should list the Controller task inventory");

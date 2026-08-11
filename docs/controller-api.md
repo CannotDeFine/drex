@@ -45,28 +45,50 @@ first accepted submission is retained while the task waits.
 
 ## Pool observation
 
-`ListNodes` and `ListTasks` provide read-only snapshots for operators and the
+`ListNodes` and `ListTasks` provide read-only, paged views for operators and the
 first-party Client. Node records include static inventory together with current
 heartbeat health, `accepts_tasks`, the owning Agent instance, and
 `workload_health_error`. Task records expose the current lifecycle state,
-allocation, lease, and status message. Both responses are ordered by stable ID
-so repeated queries and automation receive deterministic output.
+active allocation, retained placement, and status message. `allocation` exists
+only while capacity and a lease are active. `placement` records the most recent
+assigned node and concrete CPU, memory, compute, and network resources without
+granting lease or execution authority. Both responses are ordered by stable ID
+so pagination and automation receive deterministic output.
 
-The list RPCs take an empty request and currently return the complete in-memory
-snapshot. `ListTasks` includes active tasks plus the bounded terminal history;
-it is not a durable audit log. Pagination and filtering belong with a future
-persistent state backend rather than being implied by this initial API.
+`TaskRecord.placement` is field 5 in the versioned `drex.control.v1` package.
+It is an additive wire-compatible change: older clients ignore it, and updated
+clients fall back to an active `allocation` when connected to an older
+Controller. Existing field numbers and active-allocation semantics are
+unchanged.
+
+Each list request accepts `page_size` and the opaque `page_token` returned by
+the preceding response from the same RPC. A zero page size selects 32 records;
+the maximum is 64. An empty `next_page_token` marks the last page. Tokens are
+limited to 255 bytes and callers must not construct or interpret them. The
+Controller also caps a serialized list response at 8 MiB, so a page can contain
+fewer records than `page_size`; a non-empty continuation token remains the only
+signal that more records are available. Each candidate page is copied under one
+Controller state lock, so an individual response is consistent. A sequence of
+pages is not a transaction: concurrent additions or removals may appear
+according to their stable-ID ordering. `ListTasks` includes active tasks plus
+the bounded terminal history; it is not a durable audit log.
 
 The Controller logs node registration, admission-health changes, task
 submission and state changes, command acknowledgements, stale-node detection,
 lease expiry, startup, and graceful shutdown. Periodic successful heartbeats
 are deliberately not logged, keeping state-change diagnostics visible. Runtime
+task-state events include the node, allocation ID, assigned CPU-core count,
+memory bytes, compute-resource count, and status message. Runtime
 processes use one DReX presentation with compact local time, a bracketed
 severity, component, stable event name, and searchable key/value fields. A `›`
 separates the component from the event and a `·` separates the event from its
 fields. Each section uses one space rather than fixed-width padding. The console
 intentionally omits the date, timezone, and source file so the operational
 event remains prominent:
+
+Remote control bytes and invalid UTF-8 are escaped before presentation. Each
+rendered message is capped at 2 KiB and carries an explicit marker when
+truncated.
 
 ```text
 20:06:31.491 [INFO] controller › task.submitted · task=job-42 state=allocated placement=cpu-node-a
@@ -91,7 +113,21 @@ vector and is never parsed by a shell; its first element must be an absolute
 executable path. `working_directory` must also be absolute. `environment` is an
 explicit key/value overlay, and keys must be non-empty and contain neither `=`
 nor NUL. Arguments, paths, keys, values, entry counts, and the combined process
-description are bounded before a task enters Controller state.
+description are bounded before a task enters Controller state. Stable task,
+node, Agent-instance, compute-resource, profile, fabric, and network-channel
+identifiers are limited to 255 encoded bytes. Advertised node endpoints are
+limited to 1024 bytes. A node may publish at most 65,536 CPU cores and explicit
+CPU IDs,
+4,096 compute resources, and 4,096 network channels. A task may contain at most
+64 compute requirements. Each resource or requirement may carry at most 64
+labels; label keys are limited to 255 bytes and values to 1,024 bytes. Vendor
+and model strings are limited to 255 and 1,024 bytes respectively. In addition
+to these field and count limits, node inventory metadata has a 1-MiB cumulative
+budget and task resource metadata has a 256-KiB cumulative budget.
+At the RPC boundary, the Controller checks protobuf element counts and rejects
+a node envelope above 4 MiB, a process envelope above 96 KiB, or a task-resource
+envelope above 512 KiB before converting repeated fields and strings into domain
+objects. The stricter domain budgets still apply after conversion.
 
 The exact process description is part of task idempotency. Reusing a `task_id`
 with different arguments, environment, working directory, or resource
@@ -169,8 +205,10 @@ An allocation has these guarantees:
 The default placement policy is deterministic first-fit by node ID and then
 compute resource ID. Pool-level selection is behind the DReX-owned
 `PlacementPolicy` interface, so least-loaded, topology-aware, and network-aware
-policies can replace it without changing resource accounting. This is separate
-from the Agent's node scheduling backend: XSched orders and preempts
+policies can replace it without changing resource accounting. Feasible nodes
+are offered sequentially as complete node and proposed-allocation snapshots;
+the policy retains at most one selection and may stop the scan early. This is
+separate from the Agent's node scheduling backend: XSched orders and preempts
 device work only after the Controller has selected a node and issued an
 allocation lease. Resource correctness remains in the Controller state layer
 and does not depend on XSched.
@@ -198,7 +236,10 @@ existing allocations remain accounted. The instance ID identifies one Agent
 process lifetime; the generation is monotonic within that lifetime.
 Registration from the current instance is idempotent, so a lost registration
 response can be retried safely. Heartbeats with another instance ID or an older
-generation are rejected.
+generation are rejected. Registration and heartbeat workload diagnostics are
+limited to 16 KiB before they enter Controller state. First-party Agents bound
+locally produced health diagnostics before registration or heartbeat so an
+internal error cannot make an otherwise valid status update fail validation.
 
 A timeout sweep marks silent nodes stale, and stale nodes receive no new
 allocations. A different Agent instance may take over the same stable `node_id`
@@ -238,7 +279,8 @@ duration to its local monotonic clock.
 Agent state reports also check the lease deadline while holding the controller
 state lock. A report at or after the deadline expires the task even when the
 periodic expiry sweep has not run yet, so correctness does not depend on sweep
-frequency.
+frequency. Task-state and cancellation diagnostics are limited to 16 KiB, and
+an oversized report is rejected before it can mutate task state.
 
 An Agent may explicitly report `TASK_STATE_EXPIRED`. Before the Controller's
 monotonic deadline it returns `ERROR_CODE_RETRY_LATER`, so the durable outbox
@@ -248,9 +290,11 @@ terminal state is returned successfully with disposition `SUPERSEDED` instead
 of poisoning Agent health.
 
 Succeeded, failed, canceled, and expired states release the allocation in the
-same controller critical section as the state transition. Repeating the same
-terminal report is idempotent and does not release capacity twice. A task in a
-terminal state cannot move to a different state.
+same controller critical section as the state transition. The released
+allocation is retained as the read-only task placement so later queries still
+expose the execution node and assigned resources. Repeating the same terminal
+report is idempotent and does not release capacity twice. A task in a terminal
+state cannot move to a different state.
 
 In-memory terminal task and completed command tombstones are bounded. A pending
 node command protects its corresponding terminal task tombstone until the
@@ -281,6 +325,14 @@ Within v1:
 - request validation failures use stable DReX error codes at the bRPC boundary.
 
 Generated protobuf sources remain in the build directory and are not committed.
+
+The identifier, diagnostic, resource-count, label, and cumulative metadata
+limits tighten previously unspecified validation without changing protobuf
+wire encoding or field numbers. Existing normal-sized v1 messages remain
+compatible; a peer that exceeded these limits must be updated because the
+Controller now returns `ERROR_CODE_INVALID_ARGUMENT` before storing or acting
+on the message. Serialized envelope checks are applied before protobuf data is
+copied into Controller domain state.
 
 The Agent runtime adds `agent_instance_id` as field 3 of `RegisterNodeRequest`
 and `HeartbeatRequest`, and field 5 of `NodeRecord`. These are new field numbers
@@ -323,11 +375,18 @@ changes. Older peers ignore the new message fields. Updated Agents use the
 relative duration and dynamic heartbeat status; updated result producers treat
 `RETRY_LATER` as retryable and successful `SUPERSEDED` reports as reconciled.
 
-`ListNodes`, `ListTasks`, and their empty request and repeated-record response
-messages are additive v1 RPCs. They reuse no field number and do not change the
-semantics of registration, task submission, or single-task lookup. Older peers
-continue using the existing RPCs; clients must feature-detect or upgrade before
-calling the new methods on an older Controller.
+`ListNodes`, `ListTasks`, and their request and repeated-record response
+messages are additive v1 RPCs. Pagination adds request fields `page_size = 1`
+and `page_token = 2`, plus response field `next_page_token = 2`; no existing
+field is renumbered or reused. The fields are wire-compatible. A client built
+against the earlier empty request sends a zero page size and therefore receives
+the first 32 records, but it ignores the continuation token. Such a client must
+be upgraded to enumerate pools larger than one default page. Clients must also
+feature-detect or upgrade before calling these methods on a Controller that
+predates the list RPCs.
+The 8-MiB serialized response budget can shorten a page independently of its
+record-count limit. This does not change the wire schema; clients that already
+follow `next_page_token` continue correctly.
 
 Application failures use stable values from `drex.control.v1.ErrorCode` in
 `brpc::Controller::ErrorCode()`. Clients must treat other values as bRPC or
@@ -351,8 +410,8 @@ connects to the selected Agent. The selected Agent owns renewal after launch.
 
 The controller process is not production-ready yet. State is lost on restart,
 allocation IDs are local to one controller lifetime, and the default placement
-policy has no topology-path or fairness scoring. Placement policies receive
-complete feasible node and proposed-allocation snapshots. Registration
+policy has no topology-path or fairness scoring. Placement policies receive one
+complete feasible node and proposed-allocation snapshot at a time. Registration
 reconciles node inventory, but
 running-task reconciliation and durable recovery are not implemented. Network
 reservations are controller accounting and are not yet enforced by traffic

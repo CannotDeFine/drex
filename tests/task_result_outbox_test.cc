@@ -1,5 +1,7 @@
 #include "agent/task_result_outbox.h"
 
+#include "common/control_limits.h"
+
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -8,6 +10,7 @@
 #include <iostream>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -36,6 +39,11 @@ bool Expect(bool condition, const std::string &message) {
         std::cerr << "FAIL: " << message << '\n';
     }
     return condition;
+}
+
+bool EndsWith(std::string_view value, std::string_view suffix) {
+    return value.size() >= suffix.size() &&
+           value.substr(value.size() - suffix.size()) == suffix;
 }
 
 class RecordingControllerClient final : public ControllerClient {
@@ -322,12 +330,70 @@ bool TestRetryLaterRemainsPending() {
                         "retry-later outbox directory should be removable");
 }
 
+bool TestProcessDiagnosticIsBoundedBeforePersistence() {
+    char directory_template[] = "/tmp/drex-task-outbox-diagnostic.XXXXXX";
+    char *created_directory = mkdtemp(directory_template);
+    if (!Expect(created_directory != nullptr,
+                "diagnostic outbox directory should be created")) {
+        return false;
+    }
+    const std::filesystem::path directory(created_directory);
+    TaskResultOutboxOptions options;
+    options.state_directory = directory;
+    options.retry_interval = 10ms;
+    RecordingControllerClient controller(ControllerCallResult::Success());
+
+    bool ok = true;
+    {
+        DurableTaskResultOutbox outbox(controller, options);
+        ok &= Expect(outbox.Start(), "diagnostic outbox should start");
+        ProcessExitEvent event = MakeExit(
+            "bounded-task", "bounded-allocation", 10,
+            ProcessExitKind::kFailed);
+        ProcessExitEvent invalid_event = event;
+        invalid_event.task_id.assign(
+            drex::control_limits::kMaximumStableIdentifierBytes + 1, 't');
+        std::string invalid_error;
+        ok &= Expect(!outbox.Enqueue(invalid_event, &invalid_error) &&
+                         !invalid_error.empty() &&
+                         outbox.Snapshot().pending_results == 0,
+                     "invalid process identity should be rejected before persistence");
+        event.message.assign(
+            drex::control_limits::kMaximumDiagnosticBytes + 1'024, 'x');
+        ok &= Expect(outbox.Enqueue(event),
+                     "oversized process diagnostic should be bounded and persisted");
+        ok &= Expect(controller.WaitForReports(1) && WaitForPending(&outbox, 0),
+                     "bounded process diagnostic should be delivered");
+        outbox.Stop();
+    }
+
+    const auto reports = controller.Reports();
+    constexpr std::string_view marker = "... [truncated]";
+    constexpr std::string_view suffix =
+        " [allocation=bounded-allocation, signal=9]";
+    ok &= Expect(
+        reports.size() == 1 &&
+            reports.front().message.size() ==
+                drex::control_limits::kMaximumDiagnosticBytes &&
+            reports.front().message.find(marker) != std::string::npos &&
+            EndsWith(reports.front().message, suffix),
+        "delivered process diagnostic should retain its truncation marker and identity suffix");
+    ok &= Expect(RejectedFiles(directory) == 0,
+                 "locally generated diagnostics must not quarantine results");
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(directory, cleanup_error);
+    return ok && Expect(!cleanup_error,
+                        "diagnostic outbox directory should be removable");
+}
+
 } // namespace
 
 int main() {
     if (TestDurableRetryAndRecovery() &&
         TestPermanentFailureDoesNotBlockLaterResults() &&
-        TestRetryLaterRemainsPending()) {
+        TestRetryLaterRemainsPending() &&
+        TestProcessDiagnosticIsBoundedBeforePersistence()) {
         std::cout << "task_result_outbox_test: PASS\n";
         return 0;
     }

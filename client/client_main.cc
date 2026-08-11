@@ -42,6 +42,10 @@ ABSL_FLAG(std::int64_t, poll_interval_ms, 500,
           "Task polling interval used by wait.");
 ABSL_FLAG(std::int64_t, wait_timeout_ms, 60'000,
           "Overall wait timeout; zero waits indefinitely.");
+ABSL_FLAG(std::int64_t, page_size, 32,
+          "Number of records returned by nodes or tasks (1..64).");
+ABSL_FLAG(std::string, page_token, "",
+          "Opaque next-page token returned by nodes or tasks JSON output.");
 
 namespace {
 
@@ -104,6 +108,8 @@ drex::client::ClientCommandInput MakeCommandInput(
     input.lease_duration_ms = absl::GetFlag(FLAGS_lease_duration_ms);
     input.poll_interval_ms = absl::GetFlag(FLAGS_poll_interval_ms);
     input.wait_timeout_ms = absl::GetFlag(FLAGS_wait_timeout_ms);
+    input.page_size = absl::GetFlag(FLAGS_page_size);
+    input.page_token = absl::GetFlag(FLAGS_page_token);
     *ok = ParseEnvironment(absl::GetFlag(FLAGS_environment),
                            &input.environment, error);
     return input;

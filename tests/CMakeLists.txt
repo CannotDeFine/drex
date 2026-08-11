@@ -42,6 +42,20 @@ drex_enable_static_analysis(runtime_log_test)
 add_test(NAME runtime_log_test COMMAND runtime_log_test)
 set_tests_properties(runtime_log_test PROPERTIES TIMEOUT 5)
 
+add_executable(diagnostic_text_test
+    diagnostic_text_test.cc
+)
+target_link_libraries(diagnostic_text_test
+    PRIVATE
+        project_options
+        project_warnings
+        drex::diagnostic_text
+)
+drex_enable_static_analysis(diagnostic_text_test)
+
+add_test(NAME diagnostic_text_test COMMAND diagnostic_text_test)
+set_tests_properties(diagnostic_text_test PROPERTIES TIMEOUT 5)
+
 add_executable(resource_controller_test
     resource_controller_test.cc
 )

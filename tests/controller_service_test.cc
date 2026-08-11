@@ -1,5 +1,7 @@
 #include "controller/controller_service.h"
 
+#include "common/control_limits.h"
+
 #include <brpc/channel.h>
 #include <brpc/controller.h>
 #include <brpc/server.h>
@@ -105,6 +107,95 @@ bool RegisterNode(ControllerServiceImpl *service, api::RegisterNodeResponse *res
     return Expect(!rpc.Failed(), "valid node registration should succeed: " + rpc.ErrorText());
 }
 
+bool TestListPagination() {
+    ResourceController controller;
+    TimePoint monotonic_now{};
+    std::int64_t unix_now_ms = 1'700'000'000'000;
+    ControllerServiceImpl service(
+        controller, MakeClock(&monotonic_now, &unix_now_ms));
+    bool ok = true;
+
+    for (const TestNodeIdentity &identity : {
+             TestNodeIdentity{"node-a", "agent-a", 8063, "gpu-a"},
+             TestNodeIdentity{"node-b", "agent-b", 8064, "gpu-b"}}) {
+        const api::RegisterNodeRequest request =
+            MakeRegisterNodeRequest(identity);
+        api::RegisterNodeResponse response;
+        brpc::Controller rpc;
+        service.RegisterNode(&rpc, &request, &response, nullptr);
+        ok &= Expect(!rpc.Failed(),
+                     "pagination fixture node should register: " +
+                         rpc.ErrorText());
+    }
+    for (const char *task_id : {"task-a", "task-b"}) {
+        const api::SubmitTaskRequest request =
+            MakeSubmitTaskRequest(task_id);
+        api::SubmitTaskResponse response;
+        brpc::Controller rpc;
+        service.SubmitTask(&rpc, &request, &response, nullptr);
+        ok &= Expect(!rpc.Failed(),
+                     "pagination fixture task should submit: " +
+                         rpc.ErrorText());
+    }
+
+    api::ListNodesRequest first_nodes_request;
+    first_nodes_request.set_page_size(1);
+    api::ListNodesResponse first_nodes_response;
+    brpc::Controller first_nodes_rpc;
+    service.ListNodes(&first_nodes_rpc, &first_nodes_request,
+                      &first_nodes_response, nullptr);
+    ok &= Expect(!first_nodes_rpc.Failed() &&
+                     first_nodes_response.nodes_size() == 1 &&
+                     first_nodes_response.nodes(0).node().node_id() ==
+                         "node-a" &&
+                     first_nodes_response.next_page_token() == "node-a",
+                 "first node page should expose a continuation token");
+
+    api::ListNodesRequest second_nodes_request;
+    second_nodes_request.set_page_size(1);
+    second_nodes_request.set_page_token(
+        first_nodes_response.next_page_token());
+    api::ListNodesResponse second_nodes_response;
+    brpc::Controller second_nodes_rpc;
+    service.ListNodes(&second_nodes_rpc, &second_nodes_request,
+                      &second_nodes_response, nullptr);
+    ok &= Expect(!second_nodes_rpc.Failed() &&
+                     second_nodes_response.nodes_size() == 1 &&
+                     second_nodes_response.nodes(0).node().node_id() ==
+                         "node-b" &&
+                     second_nodes_response.next_page_token().empty(),
+                 "last node page should terminate pagination");
+
+    api::ListTasksRequest first_tasks_request;
+    first_tasks_request.set_page_size(1);
+    api::ListTasksResponse first_tasks_response;
+    brpc::Controller first_tasks_rpc;
+    service.ListTasks(&first_tasks_rpc, &first_tasks_request,
+                      &first_tasks_response, nullptr);
+    ok &= Expect(!first_tasks_rpc.Failed() &&
+                     first_tasks_response.tasks_size() == 1 &&
+                     first_tasks_response.tasks(0).spec().task_id() ==
+                         "task-a" &&
+                     first_tasks_response.next_page_token() == "task-a",
+                 "first task page should expose a continuation token");
+
+    api::ListTasksRequest second_tasks_request;
+    second_tasks_request.set_page_size(1);
+    second_tasks_request.set_page_token(
+        first_tasks_response.next_page_token());
+    api::ListTasksResponse second_tasks_response;
+    brpc::Controller second_tasks_rpc;
+    service.ListTasks(&second_tasks_rpc, &second_tasks_request,
+                      &second_tasks_response, nullptr);
+    return ok &&
+           Expect(!second_tasks_rpc.Failed() &&
+                      second_tasks_response.tasks_size() == 1 &&
+                      second_tasks_response.tasks(0).spec().task_id() ==
+                          "task-b" &&
+                      second_tasks_response.next_page_token().empty(),
+                  "last task page should terminate pagination");
+}
+
 bool TestControllerServiceLifecycle() {
     ResourceController controller;
     TimePoint monotonic_now{};
@@ -160,6 +251,12 @@ bool TestControllerServiceLifecycle() {
                      submit_response.task().allocation().compute_resources_size() == 1 &&
                      submit_response.task().allocation().compute_resources(0).resource_id() == "gpu-0",
                  "allocation should expose the selected node and concrete GPU");
+    ok &= Expect(submit_response.task().placement().node_id() == "node-a" &&
+                     submit_response.task().placement().cpu_core_ids_size() == 2 &&
+                     submit_response.task().placement().memory_bytes() ==
+                         submit_request.task().resources().memory_bytes() &&
+                     submit_response.task().placement().compute_resources_size() == 1,
+                 "task placement should expose assigned resources without lease authority");
     ok &= Expect(submit_response.task().allocation().lease().generation() == 1 &&
                      submit_response.task().allocation().lease().expires_at_unix_ms() == unix_now_ms + 30'000 &&
                      submit_response.task().allocation().lease().remaining_duration_ms() == 30'000,
@@ -205,6 +302,26 @@ bool TestControllerServiceLifecycle() {
                          api::TASK_STATE_ALLOCATED,
                  "task listing should expose current lifecycle state");
 
+    api::ListTasksRequest oversized_page_request;
+    oversized_page_request.set_page_size(65);
+    api::ListTasksResponse oversized_page_response;
+    brpc::Controller oversized_page_rpc;
+    service.ListTasks(&oversized_page_rpc, &oversized_page_request,
+                      &oversized_page_response, nullptr);
+    ok &= ExpectRpcError(oversized_page_rpc,
+                         api::ERROR_CODE_INVALID_ARGUMENT,
+                         "oversized list pages should be rejected");
+
+    api::GetTaskRequest oversized_lookup_request;
+    oversized_lookup_request.set_task_id(std::string(256, 't'));
+    api::GetTaskResponse oversized_lookup_response;
+    brpc::Controller oversized_lookup_rpc;
+    service.GetTask(&oversized_lookup_rpc, &oversized_lookup_request,
+                    &oversized_lookup_response, nullptr);
+    ok &= ExpectRpcError(oversized_lookup_rpc,
+                         api::ERROR_CODE_INVALID_ARGUMENT,
+                         "oversized lookup task IDs should be rejected");
+
     api::SubmitTaskResponse retry_response;
     brpc::Controller retry_rpc;
     service.SubmitTask(&retry_rpc, &submit_request, &retry_response, nullptr);
@@ -239,6 +356,22 @@ bool TestControllerServiceLifecycle() {
     running_request.set_lease_generation(1);
     running_request.set_state(api::TASK_STATE_RUNNING);
     running_request.set_message("agent started task");
+    api::ReportTaskStateRequest oversized_running_request = running_request;
+    oversized_running_request.set_message(std::string(16'385, 'd'));
+    api::ReportTaskStateResponse oversized_running_response;
+    brpc::Controller oversized_running_rpc;
+    service.ReportTaskState(&oversized_running_rpc,
+                            &oversized_running_request,
+                            &oversized_running_response, nullptr);
+    const auto still_allocated = controller.GetTask("task-a");
+    ok &= ExpectRpcError(
+        oversized_running_rpc, api::ERROR_CODE_INVALID_ARGUMENT,
+        "oversized task diagnostics should fail at the bRPC boundary");
+    ok &= Expect(still_allocated.has_value() &&
+                     still_allocated->state ==
+                         drex::controller::TaskState::kAllocated &&
+                     still_allocated->status_message.empty(),
+                 "an oversized bRPC diagnostic must not mutate task state");
     api::ReportTaskStateResponse running_response;
     brpc::Controller running_rpc;
     service.ReportTaskState(&running_rpc, &running_request, &running_response, nullptr);
@@ -255,8 +388,12 @@ bool TestControllerServiceLifecycle() {
                      succeeded_response.disposition() ==
                          api::TASK_STATE_REPORT_DISPOSITION_APPLIED,
                  "agent should report a successful terminal state");
-    ok &= Expect(!succeeded_response.task().has_allocation() && succeeded_response.task().status_message() == "task completed",
-                 "terminal response should release allocation and preserve status message");
+    ok &= Expect(!succeeded_response.task().has_allocation() &&
+                     succeeded_response.task().has_placement() &&
+                     succeeded_response.task().placement().node_id() == "node-a" &&
+                     succeeded_response.task().placement().cpu_core_ids_size() == 2 &&
+                     succeeded_response.task().status_message() == "task completed",
+                 "terminal response should release capacity and preserve placement and status");
 
     api::ReportTaskStateResponse duplicate_response;
     brpc::Controller duplicate_rpc;
@@ -278,6 +415,107 @@ bool TestControllerServiceLifecycle() {
                          api::TASK_STATE_REPORT_DISPOSITION_SUPERSEDED &&
                      stale_response.task().state() == api::TASK_STATE_SUCCEEDED,
                  "a stale terminal race should acknowledge the canonical state");
+    return ok;
+}
+
+bool TestRpcEnvelopeAndResponseBounds() {
+    ResourceController controller;
+    TimePoint monotonic_now{};
+    std::int64_t unix_now_ms = 1'700'000'000'000;
+    ControllerServiceImpl service(
+        controller, MakeClock(&monotonic_now, &unix_now_ms));
+    bool ok = true;
+
+    api::RegisterNodeRequest oversized_node = MakeRegisterNodeRequest();
+    while (static_cast<std::size_t>(
+               oversized_node.node().compute_resources_size()) <=
+           drex::control_limits::kMaximumComputeResourcesPerNode) {
+        oversized_node.mutable_node()->add_compute_resources();
+    }
+    api::RegisterNodeResponse oversized_node_response;
+    brpc::Controller oversized_node_rpc;
+    service.RegisterNode(&oversized_node_rpc, &oversized_node,
+                         &oversized_node_response, nullptr);
+    ok &= ExpectRpcError(
+        oversized_node_rpc, api::ERROR_CODE_INVALID_ARGUMENT,
+        "oversized node envelopes should be rejected before conversion");
+
+    api::SubmitTaskRequest oversized_task =
+        MakeSubmitTaskRequest("oversized-task-envelope");
+    while (static_cast<std::size_t>(
+               oversized_task.task().process().argv_size()) <=
+           drex::control_limits::kMaximumArguments) {
+        oversized_task.mutable_task()->mutable_process()->add_argv("arg");
+    }
+    api::SubmitTaskResponse oversized_task_response;
+    brpc::Controller oversized_task_rpc;
+    service.SubmitTask(&oversized_task_rpc, &oversized_task,
+                       &oversized_task_response, nullptr);
+    ok &= ExpectRpcError(
+        oversized_task_rpc, api::ERROR_CODE_INVALID_ARGUMENT,
+        "oversized task envelopes should be rejected before conversion");
+
+    constexpr int kNodeCount = 9;
+    const std::string label_value(925, 'v');
+    for (int node_index = 0; node_index < kNodeCount; ++node_index) {
+        api::RegisterNodeRequest request = MakeRegisterNodeRequest(
+            {"large-node-" + std::to_string(node_index),
+             "large-agent-" + std::to_string(node_index),
+             static_cast<std::uint32_t>(8'100 + node_index),
+             "unused"});
+        request.mutable_node()->clear_compute_resources();
+        for (int resource_index = 0; resource_index < 16;
+             ++resource_index) {
+            auto *resource =
+                request.mutable_node()->add_compute_resources();
+            resource->set_resource_id(
+                "gpu-" + std::to_string(resource_index));
+            resource->set_kind(api::COMPUTE_KIND_GPU);
+            resource->set_vendor("NVIDIA");
+            resource->set_model("pagination-fixture");
+            resource->set_profile("gpu-medium");
+            resource->set_tier(api::COMPUTE_TIER_MEDIUM);
+            for (int label_index = 0; label_index < 64; ++label_index) {
+                (*resource->mutable_labels())
+                    ["label-" + std::to_string(label_index)] = label_value;
+            }
+            resource->mutable_capacity()->set_memory_bytes(16ULL * 1024ULL);
+            resource->mutable_capacity()->set_compute_units(80);
+            resource->mutable_capacity()->set_utilization_percent(100);
+        }
+        api::RegisterNodeResponse response;
+        brpc::Controller rpc;
+        service.RegisterNode(&rpc, &request, &response, nullptr);
+        ok &= Expect(!rpc.Failed(),
+                     "large pagination fixture should register: " +
+                         rpc.ErrorText());
+    }
+
+    api::ListNodesRequest first_request;
+    first_request.set_page_size(64);
+    api::ListNodesResponse first_response;
+    brpc::Controller first_rpc;
+    service.ListNodes(&first_rpc, &first_request, &first_response, nullptr);
+    ok &= Expect(
+        !first_rpc.Failed() && first_response.nodes_size() > 0 &&
+            first_response.nodes_size() < kNodeCount &&
+            !first_response.next_page_token().empty() &&
+            first_response.ByteSizeLong() <=
+                drex::control_limits::kMaximumListResponseBytes,
+        "node pages should stop at the serialized response budget");
+
+    api::ListNodesRequest second_request;
+    second_request.set_page_size(64);
+    second_request.set_page_token(first_response.next_page_token());
+    api::ListNodesResponse second_response;
+    brpc::Controller second_rpc;
+    service.ListNodes(&second_rpc, &second_request, &second_response, nullptr);
+    ok &= Expect(
+        !second_rpc.Failed() &&
+            first_response.nodes_size() + second_response.nodes_size() ==
+                kNodeCount &&
+            second_response.next_page_token().empty(),
+        "byte-bounded node pages should resume without gaps or duplicates");
     return ok;
 }
 
@@ -854,7 +1092,9 @@ bool TestBrpcRoundTrip() {
 } // namespace
 
 int main() {
-    const bool ok = TestControllerServiceLifecycle() &&
+    const bool ok = TestListPagination() &&
+                    TestRpcEnvelopeAndResponseBounds() &&
+                    TestControllerServiceLifecycle() &&
                     TestErrorsAndPendingAutomaticScheduling() &&
                     TestNodeCommandPullLifecycle() &&
                     TestTerminalReportBeforeLaunchAcknowledgement() &&

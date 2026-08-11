@@ -5,6 +5,8 @@
 #include "agent/scheduling/scheduling_backend_health.h"
 #include "controller/controller_service.h"
 
+#include "common/control_limits.h"
+
 #include "drex/control/v1/controller.pb.h"
 #include "drex/agent/v1/agent.pb.h"
 
@@ -19,6 +21,7 @@
 #include <iostream>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -59,6 +62,11 @@ bool Expect(bool condition, const std::string &message) {
         std::cerr << "FAIL: " << message << '\n';
     }
     return condition;
+}
+
+bool EndsWith(std::string_view value, std::string_view suffix) {
+    return value.size() >= suffix.size() &&
+           value.substr(value.size() - suffix.size()) == suffix;
 }
 
 NodeDescriptor MakeNode(std::string node_id, std::string endpoint, std::string resource_id) {
@@ -240,6 +248,29 @@ bool TestSessionReconcilesAdmissionChanges() {
                      client.heartbeat_generations == std::vector<std::uint64_t>({2}),
                  "dynamic admission must not mutate inventory registration");
     return ok;
+}
+
+bool TestSessionBoundsAdmissionDiagnostic() {
+    ScriptedControllerClient client;
+    AgentSession session(
+        MakeCpuNode("bounded-admission-node", "127.0.0.1:8063"),
+        "bounded-admission-instance", client, []() {
+            return drex::agent::AgentAdmissionStatus{
+                false,
+                std::string(
+                    drex::control_limits::kMaximumDiagnosticBytes + 1'024,
+                    'x')};
+        });
+
+    const auto registration = session.Step();
+    constexpr std::string_view marker = "... [truncated]";
+    return Expect(
+        registration.kind == AgentStepKind::kRegistered &&
+            client.registration_health_errors.size() == 1 &&
+            client.registration_health_errors.front().size() ==
+                drex::control_limits::kMaximumDiagnosticBytes &&
+            EndsWith(client.registration_health_errors.front(), marker),
+        "Agent registration should bound locally produced health diagnostics");
 }
 
 bool TestSchedulingHealthControlsAgentAdmission() {
@@ -608,6 +639,7 @@ int main() {
     const bool ok =
         TestSessionRetriesAndControllerRestart() &&
         TestSessionReconcilesAdmissionChanges() &&
+        TestSessionBoundsAdmissionDiagnostic() &&
         TestSchedulingHealthControlsAgentAdmission() &&
         TestRuntimePreservesMutableObserverState() &&
         TestRuntimeStatusAndReachableAgentService() &&

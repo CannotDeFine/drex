@@ -1,5 +1,7 @@
 #include "agent/inventory_collector.h"
 
+#include "common/control_limits.h"
+
 #include <iostream>
 #include <memory>
 #include <string>
@@ -133,11 +135,27 @@ bool TestRejectsInvalidCpuIds() {
                   "duplicate CPU IDs should reject provider inventory");
 }
 
+bool TestRejectsUnusableIdentityBeforeRegistration() {
+    InventoryCollector invalid_node(
+        std::string(drex::control_limits::kMaximumStableIdentifierBytes + 1,
+                    'n'),
+        "127.0.0.1:8063");
+    InventoryCollector invalid_endpoint(
+        "node-a",
+        std::string(drex::control_limits::kMaximumEndpointBytes + 1, 'e'));
+    const auto node_result = invalid_node.Collect();
+    const auto endpoint_result = invalid_endpoint.Collect();
+    return Expect(!node_result.ok() && !endpoint_result.ok(),
+                  "Agent identity limits should fail before registration");
+}
+
 } // namespace
 
 int main() {
     const bool ok = TestMergesProviderInventory() && TestProviderFailurePolicies() &&
-                    TestRejectsDuplicateResourceIds() && TestRejectsInvalidCpuIds();
+                    TestRejectsDuplicateResourceIds() &&
+                    TestRejectsInvalidCpuIds() &&
+                    TestRejectsUnusableIdentityBeforeRegistration();
     if (ok) {
         std::cout << "inventory_collector_test: PASS\n";
         return 0;

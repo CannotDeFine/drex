@@ -1,5 +1,6 @@
 #include "agent/agent_runtime.h"
 
+#include "common/control_limits.h"
 #include "drex/control/v1/controller.pb.h"
 
 #include <array>
@@ -24,6 +25,8 @@ AgentSession::AgentSession(resource::NodeDescriptor inventory, std::string agent
 AgentStepResult AgentSession::Step() {
     if (admission_source_) {
         admission_ = admission_source_();
+        admission_.health_error =
+            control_limits::BoundDiagnostic(admission_.health_error);
         inventory_.accepts_tasks = admission_.accepts_tasks;
     }
     if (!registered_) {

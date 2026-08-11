@@ -1,5 +1,8 @@
 #include "client/client_command.h"
 
+#include "common/control_limits.h"
+#include "common/diagnostic_text.h"
+
 #include <cstddef>
 #include <deque>
 #include <iostream>
@@ -56,13 +59,17 @@ class FakeControllerClient final : public ControllerClient {
         return fallback_get_result;
     }
 
-    NodeListCallResult ListNodes() override {
+    NodeListCallResult ListNodes(
+        const api::ListNodesRequest &request) override {
         ++list_nodes_calls;
+        last_nodes_request = request;
         return node_list_result;
     }
 
-    TaskListCallResult ListTasks() override {
+    TaskListCallResult ListTasks(
+        const api::ListTasksRequest &request) override {
         ++list_tasks_calls;
+        last_tasks_request = request;
         return task_list_result;
     }
 
@@ -79,6 +86,8 @@ class FakeControllerClient final : public ControllerClient {
     std::size_t cancel_calls{0};
     std::string last_task_id;
     api::SubmitTaskRequest submitted;
+    api::ListNodesRequest last_nodes_request;
+    api::ListTasksRequest last_tasks_request;
     TaskCallResult submit_result;
     TaskCallResult cancel_result;
     TaskCallResult fallback_get_result;
@@ -150,6 +159,12 @@ bool TestParsingFailures() {
     ok &= Expect(!ParseClientCommand(input).ok(),
                  "unknown command should be rejected");
 
+    input.positional_arguments = {"get"};
+    input.task_id.assign(
+        drex::control_limits::kMaximumStableIdentifierBytes + 1, 't');
+    ok &= Expect(!ParseClientCommand(input).ok(),
+                 "oversized task identifiers should be rejected locally");
+
     input.positional_arguments = {"submit", "relative-program"};
     input.task_id = "task";
     input.working_directory = "/workspace";
@@ -180,6 +195,16 @@ bool TestParsingFailures() {
     input.output_format = "yaml";
     ok &= Expect(!ParseClientCommand(input).ok(),
                  "unknown output formats should be rejected locally");
+
+    input.output_format = "json";
+    input.page_size = 65;
+    ok &= Expect(!ParseClientCommand(input).ok(),
+                 "oversized list pages should be rejected locally");
+    input.page_size = 32;
+    input.page_token.assign(
+        drex::control_limits::kMaximumStableIdentifierBytes + 1, 'p');
+    ok &= Expect(!ParseClientCommand(input).ok(),
+                 "oversized page tokens should be rejected locally");
     return ok;
 }
 
@@ -188,9 +213,13 @@ bool TestPoolStatusCommands() {
     nodes_input.positional_arguments = {"nodes"};
     nodes_input.output_format = "table";
     nodes_input.rich_output = true;
+    nodes_input.page_size = 7;
+    nodes_input.page_token = "node-page";
     const auto nodes = ParseClientCommand(nodes_input);
     ClientCommandInput tasks_input;
     tasks_input.positional_arguments = {"tasks"};
+    tasks_input.page_size = 9;
+    tasks_input.page_token = "task-page";
     const auto tasks = ParseClientCommand(tasks_input);
     bool ok = Expect(nodes.ok() && tasks.ok() &&
                          nodes.command->kind == ClientCommandKind::kNodes &&
@@ -223,16 +252,44 @@ bool TestPoolStatusCommands() {
         4ULL * 1'024 * 1'024 * 1'024);
     task->set_state(api::TASK_STATE_PENDING);
     task->set_status_message("waiting for compatible capacity");
+    auto *terminal_task = client.task_list_result.response.add_tasks();
+    terminal_task->mutable_spec()->set_task_id("task-terminal");
+    terminal_task->mutable_spec()->mutable_resources()->set_cpu_core_count(1);
+    terminal_task->mutable_spec()->mutable_resources()->set_memory_bytes(
+        64ULL * 1'024 * 1'024);
+    terminal_task->set_state(api::TASK_STATE_SUCCEEDED);
+    terminal_task->mutable_placement()->set_allocation_id("allocation-7");
+    terminal_task->mutable_placement()->set_node_id("node-a");
+    terminal_task->mutable_placement()->add_cpu_core_ids(3);
+    terminal_task->mutable_placement()->set_memory_bytes(64ULL * 1'024 * 1'024);
+    terminal_task->set_status_message(
+        "workload process exited successfully with complete placement diagnostics");
+    auto *legacy_active_task = client.task_list_result.response.add_tasks();
+    legacy_active_task->mutable_spec()->set_task_id("task-legacy-active");
+    legacy_active_task->mutable_spec()
+        ->mutable_resources()
+        ->set_cpu_core_count(3);
+    legacy_active_task->mutable_spec()->mutable_resources()->set_memory_bytes(
+        96ULL * 1'024 * 1'024);
+    legacy_active_task->set_state(api::TASK_STATE_RUNNING);
+    legacy_active_task->mutable_allocation()->set_node_id("legacy-node");
+    legacy_active_task->mutable_allocation()->add_cpu_core_ids(0);
+    legacy_active_task->mutable_allocation()->add_cpu_core_ids(1);
+    legacy_active_task->mutable_allocation()->add_cpu_core_ids(2);
+    legacy_active_task->mutable_allocation()->set_memory_bytes(
+        96ULL * 1'024 * 1'024);
 
     std::ostringstream output;
     std::ostringstream error;
     ok &= Expect(RunClientCommand(client, *nodes.command, output, error) ==
                          ClientExitCode::kSuccess &&
                      client.list_nodes_calls == 1 &&
+                     client.last_nodes_request.page_size() == 7 &&
+                     client.last_nodes_request.page_token() == "node-page" &&
                      output.str().find("DReX // RESOURCE POOL / NODES") !=
                          std::string::npos &&
                      output.str().find("\033[1;36m") != std::string::npos &&
-                     output.str().find("1 total  |  1 healthy") !=
+                     output.str().find("1 shown  |  1 healthy") !=
                          std::string::npos &&
                      output.str().find("draining") != std::string::npos &&
                      output.str().find("CAPACITY") != std::string::npos &&
@@ -246,7 +303,13 @@ bool TestPoolStatusCommands() {
     ok &= Expect(RunClientCommand(client, *tasks.command, output, error) ==
                          ClientExitCode::kSuccess &&
                      client.list_tasks_calls == 1 &&
+                     client.last_tasks_request.page_size() == 9 &&
+                     client.last_tasks_request.page_token() == "task-page" &&
                      output.str().find("\"task_id\": \"task-a\"") !=
+                         std::string::npos &&
+                     output.str().find("\"placement\"") !=
+                         std::string::npos &&
+                     output.str().find("\"node_id\": \"node-a\"") !=
                          std::string::npos &&
                      error.str().empty(),
                  "tasks should expose the Controller task inventory");
@@ -261,12 +324,96 @@ bool TestPoolStatusCommands() {
                      output.str().find("━━━━") != std::string::npos &&
                      output.str().find("\033[") == std::string::npos &&
                      output.str().find("pending") != std::string::npos &&
+                     output.str().find("succeeded") != std::string::npos &&
+                     output.str().find("node-a") != std::string::npos &&
+                     output.str().find("RESOURCES") != std::string::npos &&
+                     output.str().find("1 cores / 64 MiB") !=
+                         std::string::npos &&
+                     output.str().find("legacy-node") != std::string::npos &&
+                     output.str().find("3 cores / 96 MiB") !=
+                         std::string::npos &&
                      output.str().find("2 cores / 4.0 GiB") !=
                          std::string::npos &&
                      output.str().find("waiting for compatible capacity") !=
+                         std::string::npos &&
+                     output.str().find("complete") !=
+                         std::string::npos &&
+                     output.str().find("placement diagnostics") !=
                          std::string::npos,
-                 "tasks should expose a compact operator table");
+                 "tasks should expose retained placement, legacy active allocation, and wrapped status details");
     return ok;
+}
+
+bool TestDiagnosticTextPresentation() {
+    FakeControllerClient client;
+    auto *task = client.task_list_result.response.add_tasks();
+    task->mutable_spec()->set_task_id("diagnostic-task");
+    task->set_state(api::TASK_STATE_FAILED);
+    task->set_status_message("阶段一\n\t\x1b[31m\u2028\u2029\u202E" +
+                             std::string(4'096, 'x'));
+
+    ClientCommand command;
+    command.kind = ClientCommandKind::kTasks;
+    command.output_format = ClientOutputFormat::kTable;
+    std::ostringstream output;
+    std::ostringstream error;
+    const ClientExitCode exit =
+        RunClientCommand(client, command, output, error);
+    const std::string rendered = output.str();
+    const std::size_t line_count = static_cast<std::size_t>(
+        std::count(rendered.begin(), rendered.end(), '\n'));
+    return Expect(exit == ClientExitCode::kSuccess && error.str().empty() &&
+                      rendered.find(
+                          "阶段一\\n\\t\\x1B[31m\\u2028\\u2029\\u202E") !=
+                          std::string::npos &&
+                      rendered.find('\x1b') == std::string::npos &&
+                      rendered.find("use --output=json") !=
+                          std::string::npos &&
+                      line_count <= 10,
+                  "table diagnostics should be safe, UTF-8 preserving, and bounded");
+}
+
+bool TestWideCharacterTableAlignment() {
+    FakeControllerClient client;
+    auto *ascii_task = client.task_list_result.response.add_tasks();
+    ascii_task->mutable_spec()->set_task_id("ascii");
+    ascii_task->set_state(api::TASK_STATE_PENDING);
+    auto *wide_task = client.task_list_result.response.add_tasks();
+    wide_task->mutable_spec()->set_task_id("任务一");
+    wide_task->set_state(api::TASK_STATE_PENDING);
+
+    ClientCommand command;
+    command.kind = ClientCommandKind::kTasks;
+    command.output_format = ClientOutputFormat::kTable;
+    std::ostringstream output;
+    std::ostringstream error;
+    if (RunClientCommand(client, command, output, error) !=
+            ClientExitCode::kSuccess ||
+        !error.str().empty()) {
+        return Expect(false, "wide-character task table should render");
+    }
+
+    std::string ascii_line;
+    std::string wide_line;
+    std::istringstream lines(output.str());
+    for (std::string line; std::getline(lines, line);) {
+        if (line.find("ascii") != std::string::npos) {
+            ascii_line = line;
+        }
+        if (line.find("任务一") != std::string::npos) {
+            wide_line = line;
+        }
+    }
+    const std::size_t ascii_state = ascii_line.find("pending");
+    const std::size_t wide_state = wide_line.find("pending");
+    return Expect(!ascii_line.empty() && !wide_line.empty() &&
+                      ascii_state != std::string::npos &&
+                      wide_state != std::string::npos &&
+                      drex::diagnostics::DisplayWidth(
+                          std::string_view(ascii_line).substr(0, ascii_state)) ==
+                          drex::diagnostics::DisplayWidth(
+                              std::string_view(wide_line).substr(0, wide_state)),
+                  "ASCII and wide task IDs should preserve column alignment");
 }
 
 bool TestLookupCancelAndWait() {
@@ -337,7 +484,8 @@ bool TestRpcFailure() {
 
 int main() {
     if (TestSubmitParsingAndExecution() && TestParsingFailures() &&
-        TestPoolStatusCommands() && TestLookupCancelAndWait() &&
+        TestPoolStatusCommands() && TestDiagnosticTextPresentation() &&
+        TestWideCharacterTableAlignment() && TestLookupCancelAndWait() &&
         TestRpcFailure()) {
         std::cout << "client_command_test: PASS\n";
         return 0;

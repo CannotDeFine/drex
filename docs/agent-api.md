@@ -189,7 +189,14 @@ The response also reports `accepts_tasks`, `workload_health_error`, active task
 leases, and pending and rejected task-result counts. Scheduling-backend outage,
 outbox rejection, lease renewal failure, or unresolved isolation cleanup makes
 `accepts_tasks=false` locally and publishes the same state to the Controller
-heartbeat.
+heartbeat. Stable node and Agent-instance identifiers are limited to 255
+encoded bytes, and a published workload-health diagnostic is limited to 16 KiB
+by both the Agent producer and Controller boundary. When several local health
+sources are combined, the Agent truncates the final diagnostic with an explicit
+marker before registration or heartbeat. The Agent rejects an invalid
+configured node identifier, advertised endpoint, or device profile before
+starting its registration loop. Published inventory is also subject to the
+Controller's per-field, element-count, and 1-MiB cumulative metadata limits.
 
 When state is `RETRYING`, `last_error_code` and `last_error` describe the latest
 failure. A DReX Controller application error uses a stable

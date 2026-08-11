@@ -12,6 +12,7 @@ target_link_libraries(drex_client_control
         drex_control_v1_proto
     PRIVATE
         drex::project_warnings
+        drex::diagnostic_text
         ${BRPC_LIB}
         ${BRPC_DEPS}
         ${ABSL_LIBRARIES}

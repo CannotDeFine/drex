@@ -51,9 +51,10 @@ Controller or Client to open an inbound connection to a device node.
 `ControllerCoordinator` retains pending task order and reconciles it when nodes
 or capacity become available. Resource accounting remains in
 `ResourceController`, while a replaceable `PlacementPolicy` chooses among
-already-feasible full node and proposed-allocation snapshots. Policy code runs
-outside the state lock, and the selected candidate is revalidated before
-reservation.
+already-feasible nodes. The Controller presents one complete node and proposed
+allocation snapshot at a time, so a policy may stop early without materializing
+the whole feasible pool. Policy code runs outside the state lock, at most one
+selection is retained, and that candidate is revalidated before reservation.
 
 The controller must not manipulate a worker's local cgroups or device runtime.
 It records desired allocation and delegates enforcement to the agent.
@@ -72,7 +73,8 @@ credentials, namespaces, and device enforcement remain later runtime slices.
 Retryable Controller responses retain a pending result, a superseded terminal
 race is acknowledged, and a stable rejection is quarantined durably. Lease,
 outbox, and isolation failures drain new admission through the next heartbeat
-without mutating node inventory.
+without mutating node inventory. Agent-produced health, command, and terminal
+task diagnostics are bounded before they cross or enter a durable RPC boundary.
 The Agent layer owns the following node-local responsibilities. The current
 CPU composition implements process creation, cancellation, cgroup enforcement,
 lease renewal, and terminal reporting; workspace transfer, output streaming,
@@ -120,6 +122,8 @@ The control plane uses DReX-owned, versioned types:
   state;
 - `Allocation`: assigned node, compute resource IDs, CPU cores, memory,
   network channel, bandwidth, and utilization;
+- `TaskPlacement`: lease-free observation of the most recent allocation,
+  retained after its resources are released;
 - `Lease`: allocation ownership, generation, and expiry.
 
 The process description contains an argument vector whose first element is an
@@ -131,11 +135,13 @@ An agent must receive the complete allocation, including assigned compute
 resource and network-channel IDs. Selecting only a node is insufficient because
 it cannot enforce the resource decision.
 
-One v1 `Task` owns one `Allocation`, and one allocation belongs to one node.
-The current multi-node pool distributes independent tasks across Agents; it
-does not claim gang scheduling for one distributed job. A future distributed
-job contract must use a new placement-group/job model with multiple child
-allocations and end-to-end network paths rather than overloading this field.
+One v1 `Task` owns at most one active `Allocation`, and one allocation belongs
+to one node. Its lease-free `TaskPlacement` remains queryable after completion
+without retaining capacity or launch authority. The current multi-node pool
+distributes independent tasks across Agents; it does not claim gang scheduling
+for one distributed job. A future distributed job contract must use a new
+placement-group/job model with multiple child allocations and end-to-end
+network paths rather than overloading this field.
 
 Built-in compute kinds are CPU, GPU, NPU, FPGA, DPU, and ASIC. A named custom
 kind preserves extensibility without weakening validation for the built-in

@@ -1,12 +1,57 @@
 #include "controller/resource_controller.h"
 
+#include "common/control_limits.h"
 #include "controller/placement_policy.h"
 
 #include <algorithm>
+#include <string_view>
 #include <utility>
 
 namespace drex::controller {
 namespace {
+
+bool IsBoundedIdentifier(std::string_view value) {
+    return control_limits::IsStableIdentifier(value);
+}
+
+bool IsBoundedOptionalIdentifier(std::string_view value) {
+    return control_limits::IsOptionalStableIdentifier(value);
+}
+
+bool IsBoundedDiagnostic(std::string_view value) {
+    return control_limits::IsDiagnostic(value);
+}
+
+bool ConsumeBytes(std::size_t amount, std::size_t maximum,
+                  std::size_t *consumed) {
+    if (*consumed > maximum || amount > maximum - *consumed) {
+        return false;
+    }
+    *consumed += amount;
+    return true;
+}
+
+bool ConsumeText(std::string_view value, std::size_t field_maximum,
+                 std::size_t total_maximum, std::size_t *consumed) {
+    return value.size() <= field_maximum &&
+           ConsumeBytes(value.size(), total_maximum, consumed);
+}
+
+bool ConsumeLabels(const std::map<std::string, std::string> &labels,
+                   std::size_t total_maximum, std::size_t *consumed) {
+    if (labels.size() > control_limits::kMaximumLabelsPerResource) {
+        return false;
+    }
+    for (const auto &[key, value] : labels) {
+        if (!control_limits::IsLabelKey(key) ||
+            !control_limits::IsLabelValue(value) ||
+            !ConsumeBytes(key.size(), total_maximum, consumed) ||
+            !ConsumeBytes(value.size(), total_maximum, consumed)) {
+            return false;
+        }
+    }
+    return true;
+}
 
 template <typename T>
 bool WouldExceed(T capacity, T used, T requested) {
@@ -160,20 +205,47 @@ const std::string &Status::message() const { return message_; }
 
 Status ResourceController::ValidateNode(const NodeDescriptor &node, const std::string &agent_instance_id,
                                         std::uint64_t heartbeat_generation) {
-    if (node.node_id.empty()) {
-        return Status::Error(StatusCode::kInvalidArgument, "node_id must not be empty");
+    if (!IsBoundedIdentifier(node.node_id)) {
+        return Status::Error(StatusCode::kInvalidArgument,
+                             "node_id must contain 1 to 255 bytes");
     }
-    if (node.endpoint.empty()) {
-        return Status::Error(StatusCode::kInvalidArgument, "node endpoint must not be empty");
+    if (!control_limits::IsEndpoint(node.endpoint)) {
+        return Status::Error(StatusCode::kInvalidArgument,
+                             "node endpoint must contain 1 to 1024 bytes");
     }
-    if (agent_instance_id.empty()) {
-        return Status::Error(StatusCode::kInvalidArgument, "agent_instance_id must not be empty");
+    if (!IsBoundedIdentifier(agent_instance_id)) {
+        return Status::Error(StatusCode::kInvalidArgument,
+                             "agent_instance_id must contain 1 to 255 bytes");
     }
     if (heartbeat_generation == 0) {
         return Status::Error(StatusCode::kInvalidArgument, "heartbeat generation must be positive");
     }
     if (node.cpu_core_count == 0 && node.memory_bytes == 0 && node.compute_resources.empty() && node.network_channels.empty()) {
         return Status::Error(StatusCode::kInvalidArgument, "node must advertise at least one resource");
+    }
+    if (node.cpu_core_count > control_limits::kMaximumCpuCoreIds ||
+        node.cpu_core_ids.size() > control_limits::kMaximumCpuCoreIds ||
+        node.compute_resources.size() >
+            control_limits::kMaximumComputeResourcesPerNode ||
+        node.network_channels.size() >
+            control_limits::kMaximumNetworkChannelsPerNode) {
+        return Status::Error(
+            StatusCode::kInvalidArgument,
+            "node resource inventory exceeds its allowed element counts");
+    }
+
+    std::size_t descriptor_bytes = 0;
+    if (!ConsumeBytes(node.node_id.size(),
+                      control_limits::kMaximumNodeDescriptorBytes,
+                      &descriptor_bytes) ||
+        !ConsumeBytes(node.endpoint.size(),
+                      control_limits::kMaximumNodeDescriptorBytes,
+                      &descriptor_bytes) ||
+        !ConsumeBytes(node.cpu_core_ids.size() * sizeof(std::uint32_t),
+                      control_limits::kMaximumNodeDescriptorBytes,
+                      &descriptor_bytes)) {
+        return Status::Error(StatusCode::kInvalidArgument,
+                             "node resource inventory exceeds 1048576 bytes");
     }
     if (!node.cpu_core_ids.empty()) {
         const std::set<std::uint32_t> cpu_core_ids(node.cpu_core_ids.begin(),
@@ -188,69 +260,104 @@ Status ResourceController::ValidateNode(const NodeDescriptor &node, const std::s
 
     std::set<std::string> resource_ids;
     for (const auto &resource : node.compute_resources) {
-        if (resource.resource_id.empty()) {
-            return Status::Error(StatusCode::kInvalidArgument, "compute resource_id must not be empty");
+        if (!IsBoundedIdentifier(resource.resource_id)) {
+            return Status::Error(StatusCode::kInvalidArgument,
+                                 "compute resource_id must contain 1 to 255 bytes");
         }
         if (!IsValidComputeKind(resource.kind) ||
-            (resource.kind == ComputeKind::kCustom && resource.custom_kind.empty()) ||
+            (resource.kind == ComputeKind::kCustom &&
+             !IsBoundedIdentifier(resource.custom_kind)) ||
             (resource.kind != ComputeKind::kCustom && !resource.custom_kind.empty())) {
             return Status::Error(StatusCode::kInvalidArgument, "compute resource kind is invalid");
         }
         if (!resource_ids.insert(resource.resource_id).second) {
             return Status::Error(StatusCode::kInvalidArgument, "compute resource_id must be unique within a node");
         }
-        if (resource.profile.empty() || TierRank(resource.tier) == 0) {
+        if (!IsBoundedIdentifier(resource.profile) ||
+            TierRank(resource.tier) == 0) {
             return Status::Error(StatusCode::kInvalidArgument, "compute resource profile and tier are required");
+        }
+        if (!ConsumeBytes(resource.resource_id.size(),
+                          control_limits::kMaximumNodeDescriptorBytes,
+                          &descriptor_bytes) ||
+            !ConsumeBytes(resource.custom_kind.size(),
+                          control_limits::kMaximumNodeDescriptorBytes,
+                          &descriptor_bytes) ||
+            !ConsumeText(resource.vendor,
+                         control_limits::kMaximumVendorBytes,
+                         control_limits::kMaximumNodeDescriptorBytes,
+                         &descriptor_bytes) ||
+            !ConsumeText(resource.model, control_limits::kMaximumModelBytes,
+                         control_limits::kMaximumNodeDescriptorBytes,
+                         &descriptor_bytes) ||
+            !ConsumeBytes(resource.profile.size(),
+                          control_limits::kMaximumNodeDescriptorBytes,
+                          &descriptor_bytes) ||
+            !ConsumeLabels(resource.labels,
+                           control_limits::kMaximumNodeDescriptorBytes,
+                           &descriptor_bytes)) {
+            return Status::Error(
+                StatusCode::kInvalidArgument,
+                "compute resource metadata exceeds its field or node budget");
         }
         if (resource.capacity.utilization_percent == 0 || resource.capacity.utilization_percent > 100) {
             return Status::Error(StatusCode::kInvalidArgument, "compute utilization capacity must be between 1 and 100");
-        }
-        if (std::any_of(resource.labels.begin(), resource.labels.end(), [](const auto &label) { return label.first.empty(); })) {
-            return Status::Error(StatusCode::kInvalidArgument, "compute label keys must not be empty");
         }
     }
 
     std::set<std::string> channel_ids;
     for (const auto &channel : node.network_channels) {
-        if (channel.channel_id.empty() || channel.fabric_id.empty()) {
+        if (!IsBoundedIdentifier(channel.channel_id) ||
+            !IsBoundedIdentifier(channel.fabric_id)) {
             return Status::Error(StatusCode::kInvalidArgument, "network channel_id and fabric_id are required");
         }
         if (!IsValidNetworkKind(channel.kind) ||
-            (channel.kind == NetworkKind::kCustom && channel.custom_kind.empty()) ||
+            (channel.kind == NetworkKind::kCustom &&
+             !IsBoundedIdentifier(channel.custom_kind)) ||
             (channel.kind != NetworkKind::kCustom && !channel.custom_kind.empty())) {
             return Status::Error(StatusCode::kInvalidArgument, "network channel kind is invalid");
         }
         if (!channel_ids.insert(channel.channel_id).second) {
             return Status::Error(StatusCode::kInvalidArgument, "network channel_id must be unique within a node");
         }
+        if (!ConsumeBytes(channel.channel_id.size(),
+                          control_limits::kMaximumNodeDescriptorBytes,
+                          &descriptor_bytes) ||
+            !ConsumeBytes(channel.custom_kind.size(),
+                          control_limits::kMaximumNodeDescriptorBytes,
+                          &descriptor_bytes) ||
+            !ConsumeBytes(channel.fabric_id.size(),
+                          control_limits::kMaximumNodeDescriptorBytes,
+                          &descriptor_bytes) ||
+            !ConsumeLabels(channel.labels,
+                           control_limits::kMaximumNodeDescriptorBytes,
+                           &descriptor_bytes)) {
+            return Status::Error(
+                StatusCode::kInvalidArgument,
+                "network channel metadata exceeds its field or node budget");
+        }
         if (channel.bandwidth_mbps == 0 || channel.latency_us == 0) {
             return Status::Error(StatusCode::kInvalidArgument, "network channel bandwidth and latency must be positive");
-        }
-        if (std::any_of(channel.labels.begin(), channel.labels.end(), [](const auto &label) { return label.first.empty(); })) {
-            return Status::Error(StatusCode::kInvalidArgument, "network label keys must not be empty");
         }
     }
     return Status::Ok();
 }
 
 Status ResourceController::ValidateTask(const TaskSpec &task) {
-    if (task.task_id.empty()) {
-        return Status::Error(StatusCode::kInvalidArgument, "task_id must not be empty");
+    if (!IsBoundedIdentifier(task.task_id)) {
+        return Status::Error(StatusCode::kInvalidArgument,
+                             "task_id must contain 1 to 255 bytes");
     }
-    constexpr std::size_t kMaximumArguments = 256;
-    constexpr std::size_t kMaximumEnvironmentEntries = 256;
-    constexpr std::size_t kMaximumArgumentBytes = 4'096;
-    constexpr std::size_t kMaximumEnvironmentKeyBytes = 255;
-    constexpr std::size_t kMaximumEnvironmentValueBytes = 8'192;
-    constexpr std::size_t kMaximumProcessBytes = 65'536;
-    if (task.process.argv.empty() || task.process.argv.size() > kMaximumArguments ||
-        task.process.environment.size() > kMaximumEnvironmentEntries) {
+    if (task.process.argv.empty() ||
+        task.process.argv.size() > control_limits::kMaximumArguments ||
+        task.process.environment.size() >
+            control_limits::kMaximumEnvironmentEntries) {
         return Status::Error(StatusCode::kInvalidArgument,
                              "process argv and environment exceed their allowed counts");
     }
     std::size_t process_bytes = task.process.working_directory.size();
     for (const auto &argument : task.process.argv) {
-        if (argument.size() > kMaximumArgumentBytes ||
+        if (argument.size() > control_limits::kMaximumArgumentBytes ||
             argument.find('\0') != std::string::npos) {
             return Status::Error(StatusCode::kInvalidArgument,
                                  "process arguments must be bounded and contain no NUL bytes");
@@ -263,50 +370,76 @@ Status ResourceController::ValidateTask(const TaskSpec &task) {
     }
     if (task.process.working_directory.empty() ||
         task.process.working_directory.front() != '/' ||
-        task.process.working_directory.size() > kMaximumArgumentBytes ||
+        task.process.working_directory.size() >
+            control_limits::kMaximumArgumentBytes ||
         task.process.working_directory.find('\0') != std::string::npos) {
         return Status::Error(StatusCode::kInvalidArgument,
                              "process working directory must be a bounded absolute path");
     }
     for (const auto &[key, value] : task.process.environment) {
-        if (key.empty() || key.size() > kMaximumEnvironmentKeyBytes ||
+        if (key.empty() ||
+            key.size() > control_limits::kMaximumEnvironmentKeyBytes ||
             key.find('=') != std::string::npos ||
             key.find('\0') != std::string::npos ||
-            value.size() > kMaximumEnvironmentValueBytes ||
+            value.size() > control_limits::kMaximumEnvironmentValueBytes ||
             value.find('\0') != std::string::npos) {
             return Status::Error(StatusCode::kInvalidArgument,
                                  "process environment contains an invalid key or value");
         }
         process_bytes += key.size() + value.size();
     }
-    if (process_bytes > kMaximumProcessBytes) {
+    if (process_bytes > control_limits::kMaximumProcessBytes) {
         return Status::Error(StatusCode::kInvalidArgument,
                              "process specification exceeds 65536 bytes");
     }
-    if (task.cpu_core_count == 0 || task.memory_bytes == 0) {
+    if (task.cpu_core_count == 0 ||
+        task.cpu_core_count > control_limits::kMaximumCpuCoreIds ||
+        task.memory_bytes == 0) {
         return Status::Error(
             StatusCode::kInvalidArgument,
-            "executable tasks require positive host CPU and memory resources");
+            "executable tasks require bounded positive host CPU and memory resources");
     }
+
+    if (task.compute_resources.size() >
+        control_limits::kMaximumComputeRequirementsPerTask) {
+        return Status::Error(
+            StatusCode::kInvalidArgument,
+            "task compute requirements exceed their allowed count");
+    }
+    std::size_t resource_bytes = task.task_id.size();
 
     for (const auto &resource : task.compute_resources) {
         if (!IsValidComputeKind(resource.kind) ||
-            (resource.kind == ComputeKind::kCustom && resource.custom_kind.empty()) ||
+            (resource.kind == ComputeKind::kCustom &&
+             !IsBoundedIdentifier(resource.custom_kind)) ||
             (resource.kind != ComputeKind::kCustom && !resource.custom_kind.empty())) {
             return Status::Error(StatusCode::kInvalidArgument, "compute requirement kind is invalid");
         }
         if (resource.count == 0) {
             return Status::Error(StatusCode::kInvalidArgument, "compute requirement count must be positive");
         }
-        if (resource.minimum_tier.has_value() && TierRank(*resource.minimum_tier) == 0) {
-            return Status::Error(StatusCode::kInvalidArgument, "minimum compute tier is invalid");
+        if (!IsBoundedOptionalIdentifier(resource.profile) ||
+            (resource.minimum_tier.has_value() &&
+             TierRank(*resource.minimum_tier) == 0)) {
+            return Status::Error(
+                StatusCode::kInvalidArgument,
+                "compute profile must not exceed 255 bytes and minimum tier must be valid");
+        }
+        if (!ConsumeBytes(resource.custom_kind.size(),
+                          control_limits::kMaximumTaskResourceBytes,
+                          &resource_bytes) ||
+            !ConsumeBytes(resource.profile.size(),
+                          control_limits::kMaximumTaskResourceBytes,
+                          &resource_bytes) ||
+            !ConsumeLabels(resource.required_labels,
+                           control_limits::kMaximumTaskResourceBytes,
+                           &resource_bytes)) {
+            return Status::Error(
+                StatusCode::kInvalidArgument,
+                "compute requirement metadata exceeds its field or task budget");
         }
         if (resource.utilization_percent == 0 || resource.utilization_percent > 100) {
             return Status::Error(StatusCode::kInvalidArgument, "compute utilization must be between 1 and 100");
-        }
-        if (std::any_of(resource.required_labels.begin(), resource.required_labels.end(),
-                        [](const auto &label) { return label.first.empty(); })) {
-            return Status::Error(StatusCode::kInvalidArgument, "required compute label keys must not be empty");
         }
     }
 
@@ -314,19 +447,32 @@ Status ResourceController::ValidateTask(const TaskSpec &task) {
         const auto &network = *task.network;
         if (network.kind.has_value() &&
             (!IsValidNetworkKind(*network.kind) ||
-             (*network.kind == NetworkKind::kCustom && network.custom_kind.empty()) ||
+             (*network.kind == NetworkKind::kCustom &&
+              !IsBoundedIdentifier(network.custom_kind)) ||
              (*network.kind != NetworkKind::kCustom && !network.custom_kind.empty()))) {
             return Status::Error(StatusCode::kInvalidArgument, "network requirement kind is invalid");
         }
-        if (!network.kind.has_value() && !network.custom_kind.empty()) {
-            return Status::Error(StatusCode::kInvalidArgument, "custom network kind requires a kind selector");
+        if ((!network.kind.has_value() && !network.custom_kind.empty()) ||
+            !IsBoundedOptionalIdentifier(network.fabric_id)) {
+            return Status::Error(
+                StatusCode::kInvalidArgument,
+                "network kind and fabric identifier are invalid");
+        }
+        if (!ConsumeBytes(network.custom_kind.size(),
+                          control_limits::kMaximumTaskResourceBytes,
+                          &resource_bytes) ||
+            !ConsumeBytes(network.fabric_id.size(),
+                          control_limits::kMaximumTaskResourceBytes,
+                          &resource_bytes) ||
+            !ConsumeLabels(network.required_labels,
+                           control_limits::kMaximumTaskResourceBytes,
+                           &resource_bytes)) {
+            return Status::Error(
+                StatusCode::kInvalidArgument,
+                "network requirement metadata exceeds its field or task budget");
         }
         if (network.bandwidth_mbps == 0) {
             return Status::Error(StatusCode::kInvalidArgument, "network bandwidth must be positive");
-        }
-        if (std::any_of(network.required_labels.begin(), network.required_labels.end(),
-                        [](const auto &label) { return label.first.empty(); })) {
-            return Status::Error(StatusCode::kInvalidArgument, "required network label keys must not be empty");
         }
     }
     return Status::Ok();
@@ -379,6 +525,10 @@ Status ResourceController::RegisterNode(
         ValidateNode(node, agent_instance_id, heartbeat_generation);
     if (!validation.ok()) {
         return validation;
+    }
+    if (!IsBoundedDiagnostic(workload_health_error)) {
+        return Status::Error(StatusCode::kInvalidArgument,
+                             "workload health diagnostic exceeds 16384 bytes");
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
@@ -439,9 +589,15 @@ Status ResourceController::Heartbeat(
     const std::string &node_id, const std::string &agent_instance_id,
     std::uint64_t heartbeat_generation, TimePoint now,
     std::optional<bool> accepts_tasks, std::string workload_health_error) {
-    if (node_id.empty() || agent_instance_id.empty() || heartbeat_generation == 0) {
+    if (!IsBoundedIdentifier(node_id) ||
+        !IsBoundedIdentifier(agent_instance_id) ||
+        heartbeat_generation == 0) {
         return Status::Error(StatusCode::kInvalidArgument,
                              "node_id, agent_instance_id, and heartbeat generation are required");
+    }
+    if (!IsBoundedDiagnostic(workload_health_error)) {
+        return Status::Error(StatusCode::kInvalidArgument,
+                             "workload health diagnostic exceeds 16384 bytes");
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
@@ -469,7 +625,8 @@ Status ResourceController::Heartbeat(
 
 Status ResourceController::ValidateAgentSession(const std::string &node_id,
                                                 const std::string &agent_instance_id) const {
-    if (node_id.empty() || agent_instance_id.empty()) {
+    if (!IsBoundedIdentifier(node_id) ||
+        !IsBoundedIdentifier(agent_instance_id)) {
         return Status::Error(StatusCode::kInvalidArgument,
                              "node_id and agent_instance_id are required");
     }
@@ -548,21 +705,29 @@ bool ResourceController::TryCreateAllocation(const NodeRecord &node, const TaskS
     candidate.node_id = node.descriptor.node_id;
     candidate.memory_bytes = task.memory_bytes;
 
-    std::vector<std::uint32_t> candidate_cpu_ids =
-        node.descriptor.cpu_core_ids;
-    if (candidate_cpu_ids.empty()) {
-        candidate_cpu_ids.reserve(node.descriptor.cpu_core_count);
+    candidate.cpu_core_ids.reserve(task.cpu_core_count);
+    const auto select_core = [&candidate, &node, &task](std::uint32_t core) {
+        if (candidate.cpu_core_ids.size() >= task.cpu_core_count) {
+            return false;
+        }
+        if (node.allocated_cpu_cores.find(core) ==
+            node.allocated_cpu_cores.end()) {
+            candidate.cpu_core_ids.push_back(core);
+        }
+        return candidate.cpu_core_ids.size() < task.cpu_core_count;
+    };
+    if (node.descriptor.cpu_core_ids.empty()) {
         for (std::uint32_t core = 0; core < node.descriptor.cpu_core_count;
              ++core) {
-            candidate_cpu_ids.push_back(core);
+            if (!select_core(core)) {
+                break;
+            }
         }
-    }
-    for (const std::uint32_t core : candidate_cpu_ids) {
-        if (candidate.cpu_core_ids.size() >= task.cpu_core_count) {
-            break;
-        }
-        if (node.allocated_cpu_cores.find(core) == node.allocated_cpu_cores.end()) {
-            candidate.cpu_core_ids.push_back(core);
+    } else {
+        for (const std::uint32_t core : node.descriptor.cpu_core_ids) {
+            if (!select_core(core)) {
+                break;
+            }
         }
     }
 
@@ -631,13 +796,14 @@ void ResourceController::ReserveAllocation(NodeRecord *node, const Allocation &a
 }
 
 AllocationResult ResourceController::Allocate(const std::string &task_id, std::chrono::milliseconds lease_duration, TimePoint now) {
-    if (task_id.empty() || lease_duration <= std::chrono::milliseconds::zero()) {
+    if (!IsBoundedIdentifier(task_id) ||
+        lease_duration <= std::chrono::milliseconds::zero()) {
         return {Status::Error(StatusCode::kInvalidArgument, "task_id and a positive lease duration are required"), std::nullopt};
     }
 
     TaskSpec task_spec;
-    std::vector<PlacementCandidate> placement_candidates;
     std::shared_ptr<const PlacementPolicy> placement_policy;
+    std::string scan_end_node_id;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         const auto task = tasks_.find(task_id);
@@ -653,57 +819,83 @@ AllocationResult ResourceController::Allocate(const std::string &task_id, std::c
         }
         task_spec = task->second.spec;
         placement_policy = placement_policy_;
-        for (const auto &[node_id, node] : nodes_) {
-            (void)node_id;
-            Allocation allocation;
-            if (!TryCreateAllocation(node, task_spec, &allocation)) {
-                continue;
-            }
-            NodeSnapshot snapshot;
-            snapshot.descriptor = node.descriptor;
-            snapshot.agent_instance_id = node.agent_instance_id;
-            snapshot.health = node.health;
-            snapshot.heartbeat_generation = node.heartbeat_generation;
-            snapshot.last_heartbeat = node.last_heartbeat;
-            snapshot.used_cpu_core_count =
-                static_cast<std::uint32_t>(node.allocated_cpu_cores.size());
-            snapshot.used_memory_bytes = node.used_memory_bytes;
-            snapshot.workload_health_error = node.workload_health_error;
-            for (const auto &[resource_id, resource] : node.compute_resources) {
-                (void)resource_id;
-                snapshot.compute_resources.push_back(
-                    ComputeResourceSnapshot{resource.descriptor, resource.used});
-            }
-            for (const auto &[channel_id, channel] : node.network_channels) {
-                (void)channel_id;
-                snapshot.network_channels.push_back(NetworkChannelSnapshot{
-                    channel.descriptor, channel.used_bandwidth_mbps});
-            }
-            placement_candidates.push_back(
-                PlacementCandidate{std::move(snapshot), std::move(allocation)});
+        if (!nodes_.empty()) {
+            scan_end_node_id = nodes_.rbegin()->first;
         }
     }
-    if (placement_candidates.empty()) {
+
+    std::optional<PlacementCandidate> selected_candidate;
+    std::string after_node_id;
+    bool scan_complete = scan_end_node_id.empty();
+    while (!scan_complete) {
+        std::optional<PlacementCandidate> candidate;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto task = tasks_.find(task_id);
+            if (task == tasks_.end()) {
+                return {Status::Error(StatusCode::kNotFound,
+                                      "task is not submitted"),
+                        std::nullopt};
+            }
+            if (task->second.state != TaskState::kPending) {
+                return {Status::Error(
+                            StatusCode::kFailedPrecondition,
+                            "only a pending task can be allocated"),
+                        std::nullopt};
+            }
+
+            auto node = after_node_id.empty()
+                            ? nodes_.begin()
+                            : nodes_.upper_bound(after_node_id);
+            while (node != nodes_.end() &&
+                   node->first <= scan_end_node_id) {
+                after_node_id = node->first;
+                Allocation proposed_allocation;
+                if (TryCreateAllocation(node->second, task_spec,
+                                        &proposed_allocation)) {
+                    candidate = PlacementCandidate{
+                        MakeNodeSnapshot(node->second),
+                        std::move(proposed_allocation)};
+                    break;
+                }
+                ++node;
+            }
+            scan_complete = node == nodes_.end() ||
+                            after_node_id >= scan_end_node_id;
+        }
+
+        if (!candidate.has_value()) {
+            continue;
+        }
+        PlacementDecision decision{PlacementDecision::kKeepCurrent};
+        try {
+            decision = placement_policy->Consider(
+                task_spec, *candidate,
+                selected_candidate.has_value() ? &*selected_candidate
+                                               : nullptr);
+        } catch (...) {
+            return {Status::Error(
+                        StatusCode::kFailedPrecondition,
+                        "placement policy threw while considering a node"),
+                    std::nullopt};
+        }
+        if (decision == PlacementDecision::kSelectCandidate ||
+            decision == PlacementDecision::kSelectCandidateAndStop) {
+            selected_candidate = std::move(candidate);
+        }
+        if (decision == PlacementDecision::kKeepCurrentAndStop ||
+            decision == PlacementDecision::kSelectCandidateAndStop) {
+            break;
+        }
+    }
+    if (!selected_candidate.has_value()) {
         return {Status::Error(StatusCode::kResourceExhausted,
                               "no healthy node satisfies the task requirements"),
                 std::nullopt};
     }
-    std::optional<std::size_t> selected;
-    try {
-        selected = placement_policy->Select(task_spec, placement_candidates);
-    } catch (...) {
-        return {Status::Error(StatusCode::kFailedPrecondition,
-                              "placement policy threw while selecting a node"),
-                std::nullopt};
-    }
-    if (!selected.has_value() || *selected >= placement_candidates.size()) {
-        return {Status::Error(StatusCode::kFailedPrecondition,
-                              "placement policy did not select a feasible node"),
-                std::nullopt};
-    }
 
     const std::string selected_node_id =
-        placement_candidates[*selected].node.descriptor.node_id;
+        selected_candidate->node.descriptor.node_id;
     std::lock_guard<std::mutex> lock(mutex_);
     auto task = tasks_.find(task_id);
     if (task == tasks_.end()) {
@@ -769,6 +961,7 @@ void ResourceController::ReleaseAllocation(TaskRecord *task) {
             }
         }
     }
+    task->last_allocation = allocation;
     task->allocation.reset();
 }
 
@@ -813,7 +1006,8 @@ void ResourceController::PruneTerminalTasks(
 
 LeaseResult ResourceController::RenewLease(const std::string &task_id, std::uint64_t generation,
                                            std::chrono::milliseconds lease_duration, TimePoint now) {
-    if (task_id.empty() || generation == 0 || lease_duration <= std::chrono::milliseconds::zero()) {
+    if (!IsBoundedIdentifier(task_id) || generation == 0 ||
+        lease_duration <= std::chrono::milliseconds::zero()) {
         return {Status::Error(StatusCode::kInvalidArgument, "task_id, generation, and a positive lease duration are required"), std::nullopt};
     }
 
@@ -840,8 +1034,12 @@ LeaseResult ResourceController::RenewLease(const std::string &task_id, std::uint
 
 Status ResourceController::ReportTaskState(const std::string &task_id, std::uint64_t generation, TaskState state, TimePoint now,
                                            std::string message) {
-    if (task_id.empty() || generation == 0) {
+    if (!IsBoundedIdentifier(task_id) || generation == 0) {
         return Status::Error(StatusCode::kInvalidArgument, "task_id and allocation generation are required");
+    }
+    if (!IsBoundedDiagnostic(message)) {
+        return Status::Error(StatusCode::kInvalidArgument,
+                             "task status diagnostic exceeds 16384 bytes");
     }
     if (state != TaskState::kRunning && state != TaskState::kSucceeded &&
         state != TaskState::kFailed && state != TaskState::kCanceled &&
@@ -897,8 +1095,13 @@ Status ResourceController::ReportTaskState(const std::string &task_id, std::uint
 }
 
 Status ResourceController::CancelTask(TaskCancellationRequest request) {
-    if (request.task_id.empty()) {
-        return Status::Error(StatusCode::kInvalidArgument, "task_id must not be empty");
+    if (!IsBoundedIdentifier(request.task_id)) {
+        return Status::Error(StatusCode::kInvalidArgument,
+                             "task_id must contain 1 to 255 bytes");
+    }
+    if (!IsBoundedDiagnostic(request.message)) {
+        return Status::Error(StatusCode::kInvalidArgument,
+                             "task status diagnostic exceeds 16384 bytes");
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
@@ -946,15 +1149,29 @@ std::optional<NodeSnapshot> ResourceController::GetNode(const std::string &node_
     return MakeNodeSnapshot(node->second);
 }
 
-std::vector<NodeSnapshot> ResourceController::ListNodes() const {
+NodeSnapshotPage ResourceController::ListNodesPage(
+    std::string_view after_node_id, std::size_t page_size) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    std::vector<NodeSnapshot> snapshots;
-    snapshots.reserve(nodes_.size());
-    for (const auto &[node_id, node] : nodes_) {
-        (void)node_id;
-        snapshots.push_back(MakeNodeSnapshot(node));
+    NodeSnapshotPage page;
+    const std::size_t bounded_page_size =
+        std::min(page_size, static_cast<std::size_t>(
+                                control_limits::kMaximumListPageSize));
+    if (bounded_page_size == 0) {
+        return page;
     }
-    return snapshots;
+    auto node = after_node_id.empty()
+                    ? nodes_.begin()
+                    : nodes_.upper_bound(std::string(after_node_id));
+    page.nodes.reserve(std::min(bounded_page_size, nodes_.size()));
+    while (node != nodes_.end() &&
+           page.nodes.size() < bounded_page_size) {
+        page.nodes.push_back(MakeNodeSnapshot(node->second));
+        ++node;
+    }
+    if (node != nodes_.end() && !page.nodes.empty()) {
+        page.next_node_id = page.nodes.back().descriptor.node_id;
+    }
+    return page;
 }
 
 NodeSnapshot ResourceController::MakeNodeSnapshot(const NodeRecord &node) {
@@ -987,19 +1204,34 @@ std::optional<TaskSnapshot> ResourceController::GetTask(const std::string &task_
     return MakeTaskSnapshot(task->second);
 }
 
-std::vector<TaskSnapshot> ResourceController::ListTasks() const {
+TaskSnapshotPage ResourceController::ListTasksPage(
+    std::string_view after_task_id, std::size_t page_size) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    std::vector<TaskSnapshot> snapshots;
-    snapshots.reserve(tasks_.size());
-    for (const auto &[task_id, task] : tasks_) {
-        (void)task_id;
-        snapshots.push_back(MakeTaskSnapshot(task));
+    TaskSnapshotPage page;
+    const std::size_t bounded_page_size =
+        std::min(page_size, static_cast<std::size_t>(
+                                control_limits::kMaximumListPageSize));
+    if (bounded_page_size == 0) {
+        return page;
     }
-    return snapshots;
+    auto task = after_task_id.empty()
+                    ? tasks_.begin()
+                    : tasks_.upper_bound(std::string(after_task_id));
+    page.tasks.reserve(std::min(bounded_page_size, tasks_.size()));
+    while (task != tasks_.end() &&
+           page.tasks.size() < bounded_page_size) {
+        page.tasks.push_back(MakeTaskSnapshot(task->second));
+        ++task;
+    }
+    if (task != tasks_.end() && !page.tasks.empty()) {
+        page.next_task_id = page.tasks.back().spec.task_id;
+    }
+    return page;
 }
 
 TaskSnapshot ResourceController::MakeTaskSnapshot(const TaskRecord &task) {
     return TaskSnapshot{task.spec, task.state, task.allocation,
+                        task.last_allocation,
                         task.last_allocation_generation, task.lease_duration,
                         task.status_message};
 }

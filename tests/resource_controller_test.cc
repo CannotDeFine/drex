@@ -1,6 +1,8 @@
 #include "controller/resource_controller.h"
 #include "controller/placement_policy.h"
 
+#include "common/control_limits.h"
+
 #include <algorithm>
 #include <chrono>
 #include <iostream>
@@ -25,6 +27,7 @@ using drex::controller::NetworkRequirement;
 using drex::controller::NodeDescriptor;
 using drex::controller::NodeHealth;
 using drex::controller::PlacementCandidate;
+using drex::controller::PlacementDecision;
 using drex::controller::PlacementPolicy;
 using drex::controller::ProcessSpec;
 using drex::controller::ResourceController;
@@ -470,6 +473,11 @@ bool TestSixComputeKindsProfilesAndNetworkPooling() {
     ok &= Expect(allocation.allocation->network.has_value() && allocation.allocation->network->channel_id == "ib0" &&
                      allocation.allocation->network->bandwidth_mbps == 60'000,
                  "allocation should contain the selected heterogeneous network channel");
+    const auto active_task = controller.GetTask("six-kind-task");
+    ok &= Expect(active_task.has_value() &&
+                     active_task->allocation.has_value() &&
+                     !active_task->last_allocation.has_value(),
+                 "active tasks should not duplicate their allocation as history");
 
     for (const auto &[kind, name] : tiered_kinds) {
         for (const auto &[tier, tier_name] : profile_tiers) {
@@ -516,6 +524,15 @@ bool TestSixComputeKindsProfilesAndNetworkPooling() {
     ok &= ExpectStatus(controller.ReportTaskState("six-kind-task", allocation.allocation->lease.generation,
                                                   TaskState::kSucceeded, now),
                        StatusCode::kOk, "terminal task should release compute and network capacity");
+    const auto terminal_task = controller.GetTask("six-kind-task");
+    ok &= Expect(terminal_task.has_value() &&
+                     !terminal_task->allocation.has_value() &&
+                     terminal_task->last_allocation.has_value() &&
+                     terminal_task->last_allocation->node_id ==
+                         "heterogeneous-node" &&
+                     terminal_task->last_allocation->compute_resources.size() == 6 &&
+                     terminal_task->last_allocation->network.has_value(),
+                 "terminal task should retain its released placement for observation");
     const auto competing = controller.Allocate("competing-network-task", 30s, now);
     ok &= ExpectStatus(competing.status, StatusCode::kOk, "released network bandwidth should be reusable");
     return ok;
@@ -567,6 +584,202 @@ bool TestValidationAndTaskTransitions() {
                        "canceled task must not be allocated");
     ok &= ExpectStatus(controller.ReportTaskState("pending-task", 1, TaskState::kRunning, now), StatusCode::kFailedPrecondition,
                        "task report must carry a matching allocation generation");
+    return ok;
+}
+
+bool TestBoundedIdentifiersAndDiagnostics() {
+    ResourceController controller;
+    const auto now = MonotonicClock::time_point{};
+    bool ok = true;
+
+    NodeDescriptor oversized_node = MakeGpuNode();
+    oversized_node.node_id = std::string(
+        drex::control_limits::kMaximumStableIdentifierBytes + 1, 'n');
+    ok &= ExpectStatus(
+        controller.RegisterNode(oversized_node, kAgentInstance, 1, now),
+        StatusCode::kInvalidArgument,
+        "oversized node identifiers should be rejected");
+
+    NodeDescriptor oversized_resource = MakeGpuNode();
+    oversized_resource.compute_resources.front().resource_id =
+        std::string(
+            drex::control_limits::kMaximumStableIdentifierBytes + 1, 'r');
+    ok &= ExpectStatus(
+        controller.RegisterNode(oversized_resource, kAgentInstance, 1, now),
+        StatusCode::kInvalidArgument,
+        "oversized resource identifiers should be rejected");
+
+    ok &= ExpectStatus(
+        controller.RegisterNode(MakeGpuNode(), kAgentInstance, 1, now,
+                                std::string(
+                                    drex::control_limits::kMaximumDiagnosticBytes +
+                                        1,
+                                    'd')),
+        StatusCode::kInvalidArgument,
+        "oversized registration diagnostics should be rejected");
+    ok &= ExpectStatus(
+        controller.RegisterNode(MakeGpuNode(), kAgentInstance, 1, now),
+        StatusCode::kOk, "bounded node metadata should register");
+    ok &= ExpectStatus(
+        controller.Heartbeat("node-a", kAgentInstance, 2, now, false,
+                             std::string(
+                                 drex::control_limits::kMaximumDiagnosticBytes +
+                                     1,
+                                 'd')),
+        StatusCode::kInvalidArgument,
+        "oversized heartbeat diagnostics should be rejected");
+
+    TaskSpec oversized_task = MakeGpuTask(
+        std::string(drex::control_limits::kMaximumStableIdentifierBytes + 1,
+                    't'),
+        10);
+    ok &= ExpectStatus(controller.SubmitTask(oversized_task),
+                       StatusCode::kInvalidArgument,
+                       "oversized task identifiers should be rejected");
+
+    TaskSpec task = MakeGpuTask("bounded-task", 10);
+    ok &= ExpectStatus(controller.SubmitTask(task), StatusCode::kOk,
+                       "bounded task metadata should submit");
+    const auto allocation = controller.Allocate(task.task_id, 30s, now);
+    if (!allocation.allocation.has_value()) {
+        return Expect(false, "bounded task should allocate");
+    }
+    const std::string oversized_diagnostic(
+        drex::control_limits::kMaximumDiagnosticBytes + 1, 'd');
+    ok &= ExpectStatus(
+        controller.ReportTaskState(
+            task.task_id, allocation.allocation->lease.generation,
+            TaskState::kRunning, now, oversized_diagnostic),
+        StatusCode::kInvalidArgument,
+        "oversized task-state diagnostics should be rejected");
+    ok &= ExpectStatus(
+        controller.CancelTask({task.task_id, oversized_diagnostic}),
+        StatusCode::kInvalidArgument,
+        "oversized cancellation diagnostics should be rejected");
+    const auto snapshot = controller.GetTask(task.task_id);
+    ok &= Expect(snapshot.has_value() &&
+                     snapshot->state == TaskState::kAllocated &&
+                     snapshot->status_message.empty(),
+                 "rejected diagnostics must not mutate task state");
+    return ok;
+}
+
+bool TestBoundedResourceMetadata() {
+    ResourceController controller;
+    const auto now = MonotonicClock::time_point{};
+    bool ok = true;
+
+    NodeDescriptor too_many_resources = MakeGpuNode();
+    too_many_resources.compute_resources.resize(
+        drex::control_limits::kMaximumComputeResourcesPerNode + 1);
+    ok &= ExpectStatus(
+        controller.RegisterNode(too_many_resources, kAgentInstance, 1, now),
+        StatusCode::kInvalidArgument,
+        "node compute resource counts should be bounded");
+
+    NodeDescriptor too_many_implicit_cpus = MakeGpuNode();
+    too_many_implicit_cpus.cpu_core_count =
+        drex::control_limits::kMaximumCpuCoreIds + 1;
+    ok &= ExpectStatus(
+        controller.RegisterNode(too_many_implicit_cpus, kAgentInstance, 1,
+                                now),
+        StatusCode::kInvalidArgument,
+        "implicit node CPU counts should be bounded");
+
+    NodeDescriptor oversized_node_label = MakeGpuNode();
+    oversized_node_label.compute_resources.front().labels["backend"] =
+        std::string(drex::control_limits::kMaximumLabelValueBytes + 1, 'v');
+    ok &= ExpectStatus(
+        controller.RegisterNode(oversized_node_label, kAgentInstance, 1, now),
+        StatusCode::kInvalidArgument,
+        "node label values should be bounded");
+
+    NodeDescriptor oversized_inventory = MakeGpuNode();
+    oversized_inventory.compute_resources.clear();
+    for (std::size_t index = 0; index < 600; ++index) {
+        auto resource = MakeComputeResource(
+            "gpu-" + std::to_string(index), ComputeKind::kGpu, "gpu-medium",
+            ComputeTier::kMedium);
+        resource.vendor.assign(drex::control_limits::kMaximumVendorBytes, 'v');
+        resource.model.assign(drex::control_limits::kMaximumModelBytes, 'm');
+        resource.labels["description"].assign(
+            drex::control_limits::kMaximumLabelValueBytes, 'd');
+        oversized_inventory.compute_resources.push_back(std::move(resource));
+    }
+    ok &= ExpectStatus(
+        controller.RegisterNode(oversized_inventory, kAgentInstance, 1, now),
+        StatusCode::kInvalidArgument,
+        "node metadata should have an aggregate byte budget");
+
+    TaskSpec too_many_requirements = MakeGpuTask("too-many-requirements", 10);
+    too_many_requirements.compute_resources.resize(
+        drex::control_limits::kMaximumComputeRequirementsPerTask + 1);
+    ok &= ExpectStatus(controller.SubmitTask(too_many_requirements),
+                       StatusCode::kInvalidArgument,
+                       "task compute requirement counts should be bounded");
+
+    TaskSpec too_many_cpus = MakeGpuTask("too-many-cpus", 10);
+    too_many_cpus.cpu_core_count =
+        drex::control_limits::kMaximumCpuCoreIds + 1;
+    ok &= ExpectStatus(controller.SubmitTask(too_many_cpus),
+                       StatusCode::kInvalidArgument,
+                       "task CPU counts should be bounded");
+
+    TaskSpec oversized_task_label = MakeGpuTask("oversized-task-label", 10);
+    oversized_task_label.compute_resources.front()
+        .required_labels["backend"] = std::string(
+        drex::control_limits::kMaximumLabelValueBytes + 1, 'v');
+    ok &= ExpectStatus(controller.SubmitTask(oversized_task_label),
+                       StatusCode::kInvalidArgument,
+                       "task label values should be bounded");
+
+    TaskSpec oversized_task_metadata = MakeGpuTask("large-task-metadata", 10);
+    oversized_task_metadata.compute_resources.clear();
+    for (std::size_t resource_index = 0;
+         resource_index <
+         drex::control_limits::kMaximumComputeRequirementsPerTask;
+         ++resource_index) {
+        ComputeRequirement requirement =
+            MakeComputeRequirement(ComputeKind::kGpu, 10);
+        for (std::size_t label_index = 0; label_index < 4; ++label_index) {
+            requirement.required_labels.emplace(
+                "label-" + std::to_string(resource_index) + "-" +
+                    std::to_string(label_index),
+                std::string(drex::control_limits::kMaximumLabelValueBytes,
+                            'v'));
+        }
+        oversized_task_metadata.compute_resources.push_back(
+            std::move(requirement));
+    }
+    ok &= ExpectStatus(controller.SubmitTask(oversized_task_metadata),
+                       StatusCode::kInvalidArgument,
+                       "task metadata should have an aggregate byte budget");
+    ok &= Expect(controller.ListNodesPage({}, 1).nodes.empty() &&
+                     controller.ListTasksPage({}, 1).tasks.empty(),
+                 "rejected metadata must not enter Controller state");
+    return ok;
+}
+
+bool TestLargeImplicitCpuInventoryAllocatesNarrowly() {
+    ResourceController controller;
+    const auto now = MonotonicClock::time_point{};
+    NodeDescriptor node = MakeGpuNode();
+    node.cpu_core_count = drex::control_limits::kMaximumCpuCoreIds;
+    bool ok = ExpectStatus(
+        controller.RegisterNode(node, kAgentInstance, 1, now), StatusCode::kOk,
+        "maximum bounded implicit CPU inventory should register");
+
+    TaskSpec task = MakeGpuTask("narrow-cpu-allocation", 10);
+    task.cpu_core_count = 1;
+    ok &= ExpectStatus(controller.SubmitTask(task), StatusCode::kOk,
+                       "small task should submit against a large CPU inventory");
+    const auto allocation = controller.Allocate(task.task_id, 30s, now);
+    ok &= ExpectStatus(allocation.status, StatusCode::kOk,
+                       "small task should allocate without materializing all CPUs");
+    ok &= Expect(allocation.allocation.has_value() &&
+                     allocation.allocation->cpu_core_ids ==
+                         std::vector<std::uint32_t>{0},
+                 "allocation should contain only the requested implicit CPU ID");
     return ok;
 }
 
@@ -685,8 +898,12 @@ bool TestStableInventorySnapshots() {
                        StatusCode::kOk,
                        "first inventory task should submit");
 
-    const auto nodes = controller.ListNodes();
-    const auto tasks = controller.ListTasks();
+    const auto nodes = controller.ListNodesPage({}, 64).nodes;
+    const auto tasks = controller.ListTasksPage({}, 64).tasks;
+    const auto first_node_page = controller.ListNodesPage({}, 1);
+    const auto second_node_page = controller.ListNodesPage("node-a", 1);
+    const auto first_task_page = controller.ListTasksPage({}, 1);
+    const auto second_task_page = controller.ListTasksPage("task-a", 1);
     ok &= Expect(nodes.size() == 2 &&
                      nodes[0].descriptor.node_id == "node-a" &&
                      nodes[0].agent_instance_id == "agent-a" &&
@@ -695,32 +912,50 @@ bool TestStableInventorySnapshots() {
     ok &= Expect(tasks.size() == 2 && tasks[0].spec.task_id == "task-a" &&
                      tasks[1].spec.task_id == "task-b",
                  "task inventory snapshots should be ordered by stable ID");
+    ok &= Expect(
+        first_node_page.nodes.size() == 1 &&
+            first_node_page.nodes.front().descriptor.node_id == "node-a" &&
+            first_node_page.next_node_id == std::optional<std::string>("node-a") &&
+            second_node_page.nodes.size() == 1 &&
+            second_node_page.nodes.front().descriptor.node_id == "node-b" &&
+            !second_node_page.next_node_id.has_value(),
+        "node inventory pages should advance by stable node ID");
+    ok &= Expect(
+        first_task_page.tasks.size() == 1 &&
+            first_task_page.tasks.front().spec.task_id == "task-a" &&
+            first_task_page.next_task_id == std::optional<std::string>("task-a") &&
+            second_task_page.tasks.size() == 1 &&
+            second_task_page.tasks.front().spec.task_id == "task-b" &&
+            !second_task_page.next_task_id.has_value(),
+        "task inventory pages should advance by stable task ID");
     return ok;
 }
 
 class LastFitPlacementPolicy final : public PlacementPolicy {
   public:
-    [[nodiscard]] std::optional<std::size_t> Select(
-        const TaskSpec &,
-        const std::vector<PlacementCandidate> &candidates) const override {
-        if (candidates.empty()) {
-            return std::nullopt;
-        }
-        saw_complete_candidate_ = std::all_of(
-            candidates.begin(), candidates.end(), [](const auto &candidate) {
-                return !candidate.node.descriptor.node_id.empty() &&
-                       !candidate.node.compute_resources.empty() &&
-                       !candidate.proposed_allocation.compute_resources.empty();
-            });
-        return candidates.size() - 1;
+    [[nodiscard]] PlacementDecision Consider(
+        const TaskSpec &, const PlacementCandidate &candidate,
+        const PlacementCandidate *) const override {
+        saw_complete_candidate_ =
+            saw_complete_candidate_ ||
+            (!candidate.node.descriptor.node_id.empty() &&
+             !candidate.node.compute_resources.empty() &&
+             !candidate.proposed_allocation.compute_resources.empty());
+        ++candidate_count_;
+        return PlacementDecision::kSelectCandidate;
     }
 
     [[nodiscard]] bool saw_complete_candidate() const {
         return saw_complete_candidate_;
     }
 
+    [[nodiscard]] std::size_t candidate_count() const {
+        return candidate_count_;
+    }
+
   private:
     mutable bool saw_complete_candidate_{false};
+    mutable std::size_t candidate_count_{0};
 };
 
 bool TestReplaceablePlacementPolicy() {
@@ -748,8 +983,9 @@ bool TestReplaceablePlacementPolicy() {
     ok &= Expect(allocation.allocation.has_value() &&
                      allocation.allocation->node_id == "node-b",
                  "ResourceController should honor its replaceable placement policy");
-    ok &= Expect(policy->saw_complete_candidate(),
-                 "placement policy should receive full node and proposed allocation snapshots");
+    ok &= Expect(
+        policy->saw_complete_candidate() && policy->candidate_count() == 2,
+        "placement policy should consider complete candidates one at a time");
     return ok;
 }
 
@@ -760,7 +996,11 @@ int main() {
                     TestHeartbeatHealthAndGeneration() && TestNodeTaskAdmissionCapability() &&
                     TestAgentTakeoverAndInventoryReconciliation() &&
                     TestSixComputeKindsProfilesAndNetworkPooling() &&
-                    TestValidationAndTaskTransitions() && TestExplicitCpuCoreIds() &&
+                    TestValidationAndTaskTransitions() &&
+                    TestBoundedIdentifiersAndDiagnostics() &&
+                    TestBoundedResourceMetadata() &&
+                    TestLargeImplicitCpuInventoryAllocatesNarrowly() &&
+                    TestExplicitCpuCoreIds() &&
                     TestTerminalTaskRetentionBound() &&
                     TestFirstSubmissionOwnsLeaseDuration() &&
                     TestStableInventorySnapshots() &&

@@ -12,6 +12,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace drex::controller {
@@ -177,9 +178,20 @@ struct TaskSnapshot {
     TaskSpec spec;
     TaskState state{TaskState::kPending};
     std::optional<Allocation> allocation;
+    std::optional<Allocation> last_allocation;
     std::uint64_t last_allocation_generation{0};
     std::chrono::milliseconds lease_duration{30'000};
     std::string status_message;
+};
+
+struct NodeSnapshotPage {
+    std::vector<NodeSnapshot> nodes;
+    std::optional<std::string> next_node_id;
+};
+
+struct TaskSnapshotPage {
+    std::vector<TaskSnapshot> tasks;
+    std::optional<std::string> next_task_id;
 };
 
 struct AllocationResult {
@@ -225,9 +237,11 @@ class ResourceController {
     void PruneTerminalTasks(const std::set<std::string> &protected_task_ids = {});
 
     [[nodiscard]] std::optional<NodeSnapshot> GetNode(const std::string &node_id) const;
-    [[nodiscard]] std::vector<NodeSnapshot> ListNodes() const;
+    [[nodiscard]] NodeSnapshotPage ListNodesPage(
+        std::string_view after_node_id, std::size_t page_size) const;
     [[nodiscard]] std::optional<TaskSnapshot> GetTask(const std::string &task_id) const;
-    [[nodiscard]] std::vector<TaskSnapshot> ListTasks() const;
+    [[nodiscard]] TaskSnapshotPage ListTasksPage(
+        std::string_view after_task_id, std::size_t page_size) const;
 
   private:
     struct ComputeResourceRecord {
@@ -257,6 +271,7 @@ class ResourceController {
         TaskSpec spec;
         TaskState state{TaskState::kPending};
         std::optional<Allocation> allocation;
+        std::optional<Allocation> last_allocation;
         std::uint64_t last_allocation_generation{0};
         std::chrono::milliseconds lease_duration{30'000};
         std::string status_message;

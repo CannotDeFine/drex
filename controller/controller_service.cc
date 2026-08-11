@@ -1,5 +1,7 @@
 #include "controller/controller_service.h"
 
+#include "common/control_limits.h"
+
 #include <brpc/closure_guard.h>
 #include <brpc/controller.h>
 
@@ -22,6 +24,103 @@ namespace api = ::drex::control::v1;
 
 constexpr std::uint32_t kMaximumPolledCommands = 16;
 constexpr std::uint32_t kMaximumPollWaitMilliseconds = 30'000;
+
+Status ValidateNodeProtoEnvelope(const api::NodeDescriptor &node) {
+    if (!control_limits::IsStableIdentifier(node.node_id()) ||
+        static_cast<std::size_t>(node.cpu_core_ids_size()) >
+            control_limits::kMaximumCpuCoreIds ||
+        static_cast<std::size_t>(node.compute_resources_size()) >
+            control_limits::kMaximumComputeResourcesPerNode ||
+        static_cast<std::size_t>(node.network_channels_size()) >
+            control_limits::kMaximumNetworkChannelsPerNode) {
+        return Status::Error(
+            StatusCode::kInvalidArgument,
+            "node identity or resource element counts exceed their limits");
+    }
+    for (const auto &resource : node.compute_resources()) {
+        if (static_cast<std::size_t>(resource.labels_size()) >
+            control_limits::kMaximumLabelsPerResource) {
+            return Status::Error(StatusCode::kInvalidArgument,
+                                 "compute resource label count exceeds 64");
+        }
+    }
+    for (const auto &channel : node.network_channels()) {
+        if (static_cast<std::size_t>(channel.labels_size()) >
+            control_limits::kMaximumLabelsPerResource) {
+            return Status::Error(StatusCode::kInvalidArgument,
+                                 "network channel label count exceeds 64");
+        }
+    }
+    if (node.ByteSizeLong() >
+        control_limits::kMaximumNodeDescriptorWireBytes) {
+        return Status::Error(
+            StatusCode::kInvalidArgument,
+            "serialized node inventory exceeds 4194304 bytes");
+    }
+    return Status::Ok();
+}
+
+Status ValidateTaskProtoEnvelope(const api::TaskSpec &task) {
+    if (!control_limits::IsStableIdentifier(task.task_id()) ||
+        static_cast<std::size_t>(task.process().argv_size()) >
+            control_limits::kMaximumArguments ||
+        static_cast<std::size_t>(task.process().environment_size()) >
+            control_limits::kMaximumEnvironmentEntries ||
+        static_cast<std::size_t>(
+            task.resources().compute_resources_size()) >
+            control_limits::kMaximumComputeRequirementsPerTask) {
+        return Status::Error(
+            StatusCode::kInvalidArgument,
+            "task identity or process and resource element counts exceed their limits");
+    }
+    for (const auto &resource : task.resources().compute_resources()) {
+        if (static_cast<std::size_t>(resource.required_labels_size()) >
+            control_limits::kMaximumLabelsPerResource) {
+            return Status::Error(StatusCode::kInvalidArgument,
+                                 "compute requirement label count exceeds 64");
+        }
+    }
+    if (task.resources().has_network() &&
+        static_cast<std::size_t>(
+            task.resources().network().required_labels_size()) >
+            control_limits::kMaximumLabelsPerResource) {
+        return Status::Error(StatusCode::kInvalidArgument,
+                             "network requirement label count exceeds 64");
+    }
+    if (task.process().ByteSizeLong() >
+            control_limits::kMaximumProcessWireBytes ||
+        task.resources().ByteSizeLong() >
+            control_limits::kMaximumTaskResourceWireBytes) {
+        return Status::Error(
+            StatusCode::kInvalidArgument,
+            "serialized task process or resources exceed their byte limits");
+    }
+    return Status::Ok();
+}
+
+Status ParseListPage(std::uint32_t requested_size,
+                     std::string_view page_token,
+                     std::uint32_t *page_size) {
+    if (requested_size > control_limits::kMaximumListPageSize ||
+        !control_limits::IsOptionalStableIdentifier(page_token)) {
+        return Status::Error(
+            StatusCode::kInvalidArgument,
+            "page_size must not exceed 64 and page_token must not exceed 255 bytes");
+    }
+    *page_size = requested_size == 0
+                     ? control_limits::kDefaultListPageSize
+                     : requested_size;
+    return Status::Ok();
+}
+
+bool FitsListResponse(std::size_t current_bytes,
+                      std::size_t record_bytes) {
+    constexpr std::size_t kResponseFramingReserve = 1'024;
+    const std::size_t budget =
+        control_limits::kMaximumListResponseBytes -
+        kResponseFramingReserve;
+    return current_bytes <= budget && record_bytes <= budget - current_bytes;
+}
 
 std::string ShortEnumName(std::string name) {
     const std::size_t separator = name.rfind('_');
@@ -269,7 +368,12 @@ api::TaskState ToProto(TaskState input) {
 }
 
 Status EndpointFromProto(const api::AgentEndpoint &input, std::string *output) {
-    if (input.host().empty() || input.port() == 0 || input.port() > 65'535) {
+    const std::size_t framing_bytes =
+        input.host().find(':') == std::string::npos ? 6 : 8;
+    if (input.host().empty() ||
+        input.host().size() >
+            control_limits::kMaximumEndpointBytes - framing_bytes ||
+        input.port() == 0 || input.port() > 65'535) {
         return InvalidArgument("agent endpoint host and a valid TCP port are required");
     }
     if (input.host().find(':') != std::string::npos) {
@@ -598,6 +702,34 @@ void AllocationToProto(const Allocation &input, TimePoint monotonic_now, std::in
     }
 }
 
+void PlacementToProto(const Allocation &input, api::TaskPlacement *output) {
+    output->set_allocation_id(input.allocation_id);
+    output->set_node_id(input.node_id);
+    for (std::uint32_t core : input.cpu_core_ids) {
+        output->add_cpu_core_ids(core);
+    }
+    output->set_memory_bytes(input.memory_bytes);
+    for (const auto &resource : input.compute_resources) {
+        auto *proto_resource = output->add_compute_resources();
+        proto_resource->set_resource_id(resource.resource_id);
+        proto_resource->set_kind(ToProto(resource.kind));
+        proto_resource->set_custom_kind(resource.custom_kind);
+        proto_resource->set_profile(resource.profile);
+        proto_resource->set_tier(ToProto(resource.tier));
+        proto_resource->set_memory_bytes(resource.memory_bytes);
+        proto_resource->set_compute_units(resource.compute_units);
+        proto_resource->set_utilization_percent(resource.utilization_percent);
+    }
+    if (input.network.has_value()) {
+        auto *network = output->mutable_network();
+        network->set_channel_id(input.network->channel_id);
+        network->set_kind(ToProto(input.network->kind));
+        network->set_custom_kind(input.network->custom_kind);
+        network->set_fabric_id(input.network->fabric_id);
+        network->set_bandwidth_mbps(input.network->bandwidth_mbps);
+    }
+}
+
 void NodeCommandToProto(const NodeCommand &input, TimePoint monotonic_now,
                         std::int64_t unix_now_ms, api::NodeCommand *output) {
     output->set_command_id(input.command_id);
@@ -627,6 +759,14 @@ void TaskToProto(const TaskSnapshot &input, TimePoint monotonic_now, std::int64_
     output->set_state(ToProto(input.state));
     if (input.allocation.has_value()) {
         AllocationToProto(*input.allocation, monotonic_now, unix_now_ms, output->mutable_allocation());
+    }
+    const Allocation *placement =
+        input.allocation.has_value()
+            ? &*input.allocation
+            : (input.last_allocation.has_value() ? &*input.last_allocation
+                                                 : nullptr);
+    if (placement != nullptr) {
+        PlacementToProto(*placement, output->mutable_placement());
     }
     output->set_status_message(input.status_message);
 }
@@ -681,8 +821,23 @@ void ControllerServiceImpl::RegisterNode(google::protobuf::RpcController *rpc_co
         FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT, "register-node request and response are required");
         return;
     }
+    if (!control_limits::IsStableIdentifier(
+            request->agent_instance_id()) ||
+        request->heartbeat_generation() == 0 ||
+        (request->has_runtime_status() &&
+         !control_limits::IsDiagnostic(
+             request->runtime_status().health_error()))) {
+        FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT,
+                "registration identity, generation, or health diagnostic is invalid");
+        return;
+    }
+    Status status = ValidateNodeProtoEnvelope(request->node());
+    if (!status.ok()) {
+        FailRpc(rpc_controller, status);
+        return;
+    }
     NodeDescriptor node;
-    Status status = NodeFromProto(request->node(), &node);
+    status = NodeFromProto(request->node(), &node);
     if (!status.ok()) {
         FailRpc(rpc_controller, status);
         return;
@@ -723,6 +878,17 @@ void ControllerServiceImpl::Heartbeat(google::protobuf::RpcController *rpc_contr
     brpc::ClosureGuard done_guard(done);
     if (request == nullptr || response == nullptr) {
         FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT, "heartbeat request and response are required");
+        return;
+    }
+    if (!control_limits::IsStableIdentifier(request->node_id()) ||
+        !control_limits::IsStableIdentifier(
+            request->agent_instance_id()) ||
+        request->heartbeat_generation() == 0 ||
+        (request->has_runtime_status() &&
+         !control_limits::IsDiagnostic(
+             request->runtime_status().health_error()))) {
+        FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT,
+                "heartbeat identity, generation, or health diagnostic is invalid");
         return;
     }
     const auto previous = controller_.GetNode(request->node_id());
@@ -770,15 +936,42 @@ void ControllerServiceImpl::ListNodes(
                 "list-nodes request and response are required");
         return;
     }
+    std::uint32_t page_size = 0;
+    const Status pagination =
+        ParseListPage(request->page_size(), request->page_token(), &page_size);
+    if (!pagination.ok()) {
+        FailRpc(rpc_controller, pagination);
+        return;
+    }
     const CurrentTime now = Now();
-    for (const auto &node : controller_.ListNodes()) {
-        if (!NodeToProto(node, now.monotonic, now.unix_ms,
-                         response->add_nodes())) {
-            response->clear_nodes();
+    const NodeSnapshotPage page =
+        controller_.ListNodesPage(request->page_token(), page_size);
+    std::size_t response_bytes = 0;
+    std::string last_node_id;
+    bool byte_limited = false;
+    for (const auto &node : page.nodes) {
+        api::NodeRecord record;
+        if (!NodeToProto(node, now.monotonic, now.unix_ms, &record)) {
             FailInternal(rpc_controller,
                          "controller node inventory could not be serialized");
             return;
         }
+        const std::size_t record_bytes = record.ByteSizeLong() + 16;
+        if (!FitsListResponse(response_bytes, record_bytes)) {
+            if (last_node_id.empty()) {
+                FailInternal(rpc_controller,
+                             "one node record exceeds the list response budget");
+                return;
+            }
+            byte_limited = true;
+            break;
+        }
+        response_bytes += record_bytes;
+        last_node_id = node.descriptor.node_id;
+        response->add_nodes()->Swap(&record);
+    }
+    if (byte_limited || page.next_node_id.has_value()) {
+        response->set_next_page_token(last_node_id);
     }
 }
 
@@ -791,8 +984,13 @@ void ControllerServiceImpl::SubmitTask(google::protobuf::RpcController *rpc_cont
         FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT, "submit-task request and response are required");
         return;
     }
+    Status status = ValidateTaskProtoEnvelope(request->task());
+    if (!status.ok()) {
+        FailRpc(rpc_controller, status);
+        return;
+    }
     TaskSpec task;
-    Status status = TaskFromProto(request->task(), &task);
+    status = TaskFromProto(request->task(), &task);
     if (!status.ok()) {
         FailRpc(rpc_controller, status);
         return;
@@ -844,8 +1042,10 @@ void ControllerServiceImpl::GetTask(google::protobuf::RpcController *rpc_control
                                     api::GetTaskResponse *response,
                                     google::protobuf::Closure *done) {
     brpc::ClosureGuard done_guard(done);
-    if (request == nullptr || response == nullptr || request->task_id().empty()) {
-        FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT, "task_id is required");
+    if (request == nullptr || response == nullptr ||
+        !control_limits::IsStableIdentifier(request->task_id())) {
+        FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT,
+                "task_id must contain 1 to 255 bytes");
         return;
     }
     const auto snapshot = controller_.GetTask(request->task_id());
@@ -867,9 +1067,38 @@ void ControllerServiceImpl::ListTasks(
                 "list-tasks request and response are required");
         return;
     }
+    std::uint32_t page_size = 0;
+    const Status pagination =
+        ParseListPage(request->page_size(), request->page_token(), &page_size);
+    if (!pagination.ok()) {
+        FailRpc(rpc_controller, pagination);
+        return;
+    }
     const CurrentTime now = Now();
-    for (const auto &task : controller_.ListTasks()) {
-        TaskToProto(task, now.monotonic, now.unix_ms, response->add_tasks());
+    const TaskSnapshotPage page =
+        controller_.ListTasksPage(request->page_token(), page_size);
+    std::size_t response_bytes = 0;
+    std::string last_task_id;
+    bool byte_limited = false;
+    for (const auto &task : page.tasks) {
+        api::TaskRecord record;
+        TaskToProto(task, now.monotonic, now.unix_ms, &record);
+        const std::size_t record_bytes = record.ByteSizeLong() + 16;
+        if (!FitsListResponse(response_bytes, record_bytes)) {
+            if (last_task_id.empty()) {
+                FailInternal(rpc_controller,
+                             "one task record exceeds the list response budget");
+                return;
+            }
+            byte_limited = true;
+            break;
+        }
+        response_bytes += record_bytes;
+        last_task_id = task.spec.task_id;
+        response->add_tasks()->Swap(&record);
+    }
+    if (byte_limited || page.next_task_id.has_value()) {
+        response->set_next_page_token(last_task_id);
     }
 }
 
@@ -878,8 +1107,10 @@ void ControllerServiceImpl::CancelTask(google::protobuf::RpcController *rpc_cont
                                        api::CancelTaskResponse *response,
                                        google::protobuf::Closure *done) {
     brpc::ClosureGuard done_guard(done);
-    if (request == nullptr || response == nullptr) {
-        FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT, "cancel-task request and response are required");
+    if (request == nullptr || response == nullptr ||
+        !control_limits::IsStableIdentifier(request->task_id())) {
+        FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT,
+                "cancel-task request, response, and bounded task_id are required");
         return;
     }
     const auto task_before_cancel = controller_.GetTask(request->task_id());
@@ -920,8 +1151,11 @@ void ControllerServiceImpl::RenewLease(google::protobuf::RpcController *rpc_cont
                                        api::RenewLeaseResponse *response,
                                        google::protobuf::Closure *done) {
     brpc::ClosureGuard done_guard(done);
-    if (request == nullptr || response == nullptr) {
-        FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT, "renew-lease request and response are required");
+    if (request == nullptr || response == nullptr ||
+        !control_limits::IsStableIdentifier(request->task_id()) ||
+        request->lease_generation() == 0) {
+        FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT,
+                "renew-lease request, response, bounded task_id, and generation are required");
         return;
     }
     std::chrono::milliseconds lease_duration;
@@ -952,6 +1186,13 @@ void ControllerServiceImpl::ReportTaskState(google::protobuf::RpcController *rpc
     brpc::ClosureGuard done_guard(done);
     if (request == nullptr || response == nullptr) {
         FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT, "task-state request and response are required");
+        return;
+    }
+    if (!control_limits::IsStableIdentifier(request->task_id()) ||
+        request->lease_generation() == 0 ||
+        !control_limits::IsDiagnostic(request->message())) {
+        FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT,
+                "task-state identity, generation, or diagnostic is invalid");
         return;
     }
     TaskState state{TaskState::kPending};
@@ -998,10 +1239,33 @@ void ControllerServiceImpl::ReportTaskState(google::protobuf::RpcController *rpc
                   : api::TASK_STATE_REPORT_DISPOSITION_APPLIED);
     TaskToProto(*snapshot, now.monotonic, now.unix_ms, response->mutable_task());
     if (!duplicate) {
+        const Allocation *placement =
+            snapshot->allocation.has_value()
+                ? &*snapshot->allocation
+                : (snapshot->last_allocation.has_value()
+                       ? &*snapshot->last_allocation
+                       : nullptr);
         ABSL_LOG(INFO) << "task.state_changed task=" << request->task_id()
                        << " state="
                        << ShortEnumName(
                               api::TaskState_Name(ToProto(snapshot->state)))
+                       << " node="
+                       << (placement == nullptr ? "unallocated"
+                                                : placement->node_id)
+                       << " allocation="
+                       << (placement == nullptr ? "none"
+                                                : placement->allocation_id)
+                       << " cpu_cores="
+                       << (placement == nullptr
+                               ? 0
+                               : placement->cpu_core_ids.size())
+                       << " memory_bytes="
+                       << (placement == nullptr ? 0
+                                                : placement->memory_bytes)
+                       << " compute_resources="
+                       << (placement == nullptr
+                               ? 0
+                               : placement->compute_resources.size())
                        << " status="
                        << (snapshot->status_message.empty()
                                ? "none"
@@ -1015,8 +1279,10 @@ void ControllerServiceImpl::PollNodeCommands(
     const api::PollNodeCommandsRequest *request,
     api::PollNodeCommandsResponse *response, google::protobuf::Closure *done) {
     brpc::ClosureGuard done_guard(done);
-    if (request == nullptr || response == nullptr || request->node_id().empty() ||
-        request->agent_instance_id().empty() || request->max_commands() == 0 ||
+    if (request == nullptr || response == nullptr ||
+        !control_limits::IsStableIdentifier(request->node_id()) ||
+        !control_limits::IsStableIdentifier(request->agent_instance_id()) ||
+        request->max_commands() == 0 ||
         request->max_commands() > kMaximumPolledCommands ||
         request->wait_timeout_ms() > kMaximumPollWaitMilliseconds) {
         FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT,
@@ -1073,12 +1339,16 @@ void ControllerServiceImpl::AckNodeCommand(
     const api::AckNodeCommandRequest *request,
     api::AckNodeCommandResponse *response, google::protobuf::Closure *done) {
     brpc::ClosureGuard done_guard(done);
-    if (request == nullptr || response == nullptr || request->node_id().empty() ||
-        request->agent_instance_id().empty() || request->command_id().empty() ||
+    if (request == nullptr || response == nullptr ||
+        !control_limits::IsStableIdentifier(request->node_id()) ||
+        !control_limits::IsStableIdentifier(
+            request->agent_instance_id()) ||
+        !control_limits::IsStableIdentifier(request->command_id()) ||
+        !control_limits::IsDiagnostic(request->message()) ||
         request->sequence() == 0 ||
         request->result() == api::NODE_COMMAND_RESULT_UNSPECIFIED) {
         FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT,
-                "node, agent instance, command identity, sequence, and result are required");
+                "node, agent instance, bounded command identity and diagnostic, sequence, and result are required");
         return;
     }
     if (request->result() != api::NODE_COMMAND_RESULT_APPLIED &&

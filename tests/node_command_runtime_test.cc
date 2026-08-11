@@ -3,6 +3,8 @@
 #include "agent/node_command_runtime.h"
 #include "controller/controller_service.h"
 
+#include "common/control_limits.h"
+
 #include "drex/control/v1/controller.pb.h"
 
 #include <brpc/channel.h>
@@ -16,6 +18,7 @@
 #include <iostream>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -57,6 +60,11 @@ bool Expect(bool condition, const std::string &message) {
         std::cerr << "FAIL: " << message << '\n';
     }
     return condition;
+}
+
+bool EndsWith(std::string_view value, std::string_view suffix) {
+    return value.size() >= suffix.size() &&
+           value.substr(value.size() - suffix.size()) == suffix;
 }
 
 api::NodeCommand MakeLaunchCommand() {
@@ -270,6 +278,32 @@ bool TestRetryableLaunchIsNotAcknowledged() {
     return ok;
 }
 
+bool TestAcknowledgementDiagnosticIsBounded() {
+    ScriptedControllerClient client;
+    ScriptedExecutor executor;
+    client.poll_results.push_back(
+        {ControllerCallResult::Success(), {MakeLaunchCommand()}});
+    executor.launch_results.push_back(CommandExecutionResult::Applied(
+        std::string(drex::control_limits::kMaximumDiagnosticBytes + 1'024,
+                    'x')));
+
+    NodeCommandProcessorOptions options;
+    options.node_id = "node-a";
+    options.agent_instance_id = "instance-a";
+    options.poll_wait_timeout_ms = 0;
+    NodeCommandProcessor processor(std::move(options), client, executor);
+
+    const auto result = processor.Step();
+    constexpr std::string_view marker = "... [truncated]";
+    return Expect(
+        result.kind == NodeCommandStepKind::kProcessed &&
+            client.acknowledgements.size() == 1 &&
+            client.acknowledgements.front().message.size() ==
+                drex::control_limits::kMaximumDiagnosticBytes &&
+            EndsWith(client.acknowledgements.front().message, marker),
+        "Agent command acknowledgements should bound executor diagnostics");
+}
+
 NodeDescriptor MakeNode() {
     NodeDescriptor node;
     node.node_id = "remote-node";
@@ -458,6 +492,7 @@ bool TestRemoteCommandRuntimeEndToEnd() {
 int main() {
     const bool ok = TestExecutionAndAcknowledgementRetries() &&
                     TestRetryableLaunchIsNotAcknowledged() &&
+                    TestAcknowledgementDiagnosticIsBounded() &&
                     TestRemoteCommandRuntimeEndToEnd();
     if (ok) {
         std::cout << "node_command_runtime_test: PASS\n";

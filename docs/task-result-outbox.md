@@ -20,6 +20,12 @@ Process exits map to Controller states as follows:
 
 Each record includes the task ID, allocation generation, terminal state, and a
 diagnostic message containing the allocation ID and available exit status.
+The Agent validates the final report before serialization and reserves space
+for the allocation and exit-status suffix before bounding the process message.
+The complete diagnostic remains within 16 KiB, carries an explicit truncation
+marker when needed, and never loses its structured identity suffix. A locally
+generated process error therefore cannot be durably quarantined merely because
+it exceeds the Controller's public message limit.
 
 ## Persistence and retry
 

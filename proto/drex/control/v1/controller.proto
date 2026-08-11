@@ -146,6 +146,7 @@ message NodeDescriptor {
 // an Agent can drain new work without changing active allocations.
 message NodeRuntimeStatus {
     bool accepts_tasks = 1;
+    // Controller validation limits this diagnostic to 16 KiB.
     string health_error = 2;
 }
 
@@ -193,6 +194,7 @@ message ProcessSpec {
 }
 
 message TaskSpec {
+    // Stable identifiers are limited to 255 encoded bytes.
     string task_id = 1;
     ResourceRequirements resources = 2;
     ProcessSpec process = 3;
@@ -237,11 +239,23 @@ message Allocation {
     NetworkAllocation network = 8;
 }
 
+// Read-only placement history retained after an active allocation is released.
+// Unlike Allocation, this record carries no live lease or ownership authority.
+message TaskPlacement {
+    string allocation_id = 1;
+    string node_id = 2;
+    repeated uint32 cpu_core_ids = 3;
+    uint64 memory_bytes = 4;
+    repeated ComputeAllocation compute_resources = 5;
+    NetworkAllocation network = 6;
+}
+
 message TaskRecord {
     TaskSpec spec = 1;
     TaskState state = 2;
     Allocation allocation = 3;
     string status_message = 4;
+    TaskPlacement placement = 5;
 }
 
 message RegisterNodeRequest {
@@ -266,10 +280,18 @@ message HeartbeatResponse {
     NodeRecord node = 1;
 }
 
-message ListNodesRequest {}
+message ListNodesRequest {
+    // Zero selects the Controller default. Values above 64 are rejected.
+    uint32 page_size = 1;
+    // Opaque cursor returned by the preceding ListNodes response.
+    string page_token = 2;
+}
 
 message ListNodesResponse {
+    // The Controller may return fewer records than requested to keep the
+    // serialized response within its byte budget.
     repeated NodeRecord nodes = 1;
+    string next_page_token = 2;
 }
 
 message SubmitTaskRequest {
@@ -289,10 +311,18 @@ message GetTaskResponse {
     TaskRecord task = 1;
 }
 
-message ListTasksRequest {}
+message ListTasksRequest {
+    // Zero selects the Controller default. Values above 64 are rejected.
+    uint32 page_size = 1;
+    // Opaque cursor returned by the preceding ListTasks response.
+    string page_token = 2;
+}
 
 message ListTasksResponse {
+    // The Controller may return fewer records than requested to keep the
+    // serialized response within its byte budget.
     repeated TaskRecord tasks = 1;
+    string next_page_token = 2;
 }
 
 message CancelTaskRequest {
@@ -317,6 +347,7 @@ message ReportTaskStateRequest {
     string task_id = 1;
     uint64 lease_generation = 2;
     TaskState state = 3;
+    // Controller validation limits this diagnostic to 16 KiB.
     string message = 4;
 }
 

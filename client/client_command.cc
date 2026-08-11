@@ -1,5 +1,8 @@
 #include "client/client_command.h"
 
+#include "common/control_limits.h"
+#include "common/diagnostic_text.h"
+
 #include <google/protobuf/util/json_util.h>
 #include <google/protobuf/message.h>
 
@@ -38,8 +41,8 @@ ClientCommandParseResult ParseTaskLookup(const ClientCommandInput &input,
     if (input.positional_arguments.size() != 1) {
         return ParseFailure("this command does not accept process arguments");
     }
-    if (input.task_id.empty()) {
-        return ParseFailure("--task_id must not be empty");
+    if (!control_limits::IsStableIdentifier(input.task_id)) {
+        return ParseFailure("--task_id must contain 1 to 255 bytes");
     }
     ClientCommand command;
     command.kind = kind;
@@ -52,14 +55,24 @@ ClientCommandParseResult ParseList(const ClientCommandInput &input,
     if (input.positional_arguments.size() != 1) {
         return ParseFailure("this command does not accept arguments");
     }
+    if (input.page_size <= 0 ||
+        input.page_size > static_cast<std::int64_t>(
+                              control_limits::kMaximumListPageSize)) {
+        return ParseFailure("--page_size must be between 1 and 64");
+    }
+    if (!control_limits::IsOptionalStableIdentifier(input.page_token)) {
+        return ParseFailure("--page_token must not exceed 255 bytes");
+    }
     ClientCommand command;
     command.kind = kind;
+    command.page_size = static_cast<std::uint32_t>(input.page_size);
+    command.page_token = input.page_token;
     return {std::move(command), {}};
 }
 
 ClientCommandParseResult ParseSubmit(const ClientCommandInput &input) {
-    if (input.task_id.empty()) {
-        return ParseFailure("--task_id must not be empty");
+    if (!control_limits::IsStableIdentifier(input.task_id)) {
+        return ParseFailure("--task_id must contain 1 to 255 bytes");
     }
     if (input.positional_arguments.size() < 2) {
         return ParseFailure("submit requires an absolute executable path");
@@ -73,9 +86,9 @@ ClientCommandParseResult ParseSubmit(const ClientCommandInput &input) {
         return ParseFailure("--working_directory must be an absolute path");
     }
     if (input.cpu_core_count < 0 ||
-        input.cpu_core_count >
-            static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max())) {
-        return ParseFailure("--cpu_core_count is outside the uint32 range");
+        input.cpu_core_count > static_cast<std::int64_t>(
+                                   control_limits::kMaximumCpuCoreIds)) {
+        return ParseFailure("--cpu_core_count must not exceed 65536");
     }
     if (input.cpu_core_count == 0 || input.memory_bytes == 0) {
         return ParseFailure(
@@ -83,6 +96,45 @@ ClientCommandParseResult ParseSubmit(const ClientCommandInput &input) {
     }
     if (input.lease_duration_ms <= 0) {
         return ParseFailure("--lease_duration_ms must be positive");
+    }
+    if (input.positional_arguments.size() - 1 >
+            control_limits::kMaximumArguments ||
+        input.environment.size() >
+            control_limits::kMaximumEnvironmentEntries) {
+        return ParseFailure(
+            "process argv and environment exceed their allowed counts");
+    }
+    std::size_t process_bytes = input.working_directory.size();
+    for (auto argument = std::next(input.positional_arguments.begin());
+         argument != input.positional_arguments.end(); ++argument) {
+        if (argument->size() > control_limits::kMaximumArgumentBytes ||
+            argument->find('\0') != std::string::npos) {
+            return ParseFailure(
+                "process arguments must be bounded and contain no NUL bytes");
+        }
+        process_bytes += argument->size();
+    }
+    if (input.working_directory.size() >
+            control_limits::kMaximumArgumentBytes ||
+        input.working_directory.find('\0') != std::string::npos) {
+        return ParseFailure(
+            "--working_directory must be bounded and contain no NUL bytes");
+    }
+    for (const auto &[key, value] : input.environment) {
+        if (key.empty() ||
+            key.size() > control_limits::kMaximumEnvironmentKeyBytes ||
+            key.find('=') != std::string::npos ||
+            key.find('\0') != std::string::npos ||
+            value.size() >
+                control_limits::kMaximumEnvironmentValueBytes ||
+            value.find('\0') != std::string::npos) {
+            return ParseFailure(
+                "process environment contains an invalid key or value");
+        }
+        process_bytes += key.size() + value.size();
+    }
+    if (process_bytes > control_limits::kMaximumProcessBytes) {
+        return ParseFailure("process specification exceeds 65536 bytes");
     }
 
     ClientCommand command;
@@ -180,18 +232,6 @@ TableCell Cell(std::string text, TableTone tone = TableTone::kDefault) {
     return {std::move(text), tone};
 }
 
-std::string Truncate(std::string value, std::size_t width) {
-    if (value.size() <= width) {
-        return value;
-    }
-    if (width <= 3) {
-        return value.substr(0, width);
-    }
-    value.resize(width - 3);
-    value.append("...");
-    return value;
-}
-
 std::string Repeat(std::string_view value, std::size_t count) {
     std::string repeated;
     repeated.reserve(value.size() * count);
@@ -226,8 +266,9 @@ void WriteCell(std::ostream &output, std::string_view text, TableTone tone,
     } else {
         output << text;
     }
-    if (text.size() < width) {
-        output << std::string(width - text.size(), ' ');
+    const std::size_t display_width = diagnostics::DisplayWidth(text);
+    if (display_width < width) {
+        output << std::string(width - display_width, ' ');
     }
 }
 
@@ -251,11 +292,14 @@ bool PrintTable(const TablePresentation &presentation,
     std::vector<std::size_t> widths;
     widths.reserve(columns.size());
     for (std::size_t column = 0; column < columns.size(); ++column) {
-        std::size_t width = columns[column].heading.size();
+        std::size_t width =
+            diagnostics::DisplayWidth(columns[column].heading);
         for (const auto &row : rows) {
             if (column < row.cells.size()) {
-                width = std::max(width, std::min(row.cells[column].text.size(),
-                                                 columns[column].maximum_width));
+                const std::string value = diagnostics::FormatCell(
+                    row.cells[column].text, columns[column].maximum_width);
+                width =
+                    std::max(width, diagnostics::DisplayWidth(value));
             }
         }
         widths.push_back(width);
@@ -271,14 +315,16 @@ bool PrintTable(const TablePresentation &presentation,
     }
     const std::string label = "DReX // " + std::string(presentation.title);
     table_width = std::max(
-        {table_width, label.size(), presentation.summary.size(),
-         presentation.empty_message.size()});
+        {table_width, diagnostics::DisplayWidth(label),
+         diagnostics::DisplayWidth(presentation.summary),
+         diagnostics::DisplayWidth(presentation.empty_message)});
     output << kPanelIndent;
-    WriteCell(output, label, TableTone::kAccent, label.size(), rich_output);
+    WriteCell(output, label, TableTone::kAccent,
+              diagnostics::DisplayWidth(label), rich_output);
     output << '\n';
     output << kPanelIndent;
     WriteCell(output, presentation.summary, TableTone::kDim,
-              presentation.summary.size(), rich_output);
+              diagnostics::DisplayWidth(presentation.summary), rich_output);
     output << '\n';
     WriteRule(output, table_width, rich_output, "━");
 
@@ -296,7 +342,8 @@ bool PrintTable(const TablePresentation &presentation,
     if (rows.empty()) {
         output << kPanelIndent;
         WriteCell(output, presentation.empty_message, TableTone::kDim,
-                  presentation.empty_message.size(), rich_output);
+                  diagnostics::DisplayWidth(presentation.empty_message),
+                  rich_output);
         output << '\n';
     }
     for (const auto &row : rows) {
@@ -308,19 +355,28 @@ bool PrintTable(const TablePresentation &presentation,
             const TableCell cell = column < row.cells.size()
                                        ? row.cells[column]
                                        : Cell(std::string{});
-            const std::string value = Truncate(cell.text, widths[column]);
+            const std::string value =
+                diagnostics::FormatCell(cell.text, widths[column]);
             WriteCell(output, value, cell.tone, widths[column], rich_output);
         }
         output << '\n';
         for (std::size_t detail = 0; detail < row.details.size(); ++detail) {
             const bool last_detail = detail + 1 == row.details.size();
-            output << kPanelIndent << "  "
-                   << (last_detail ? "╰─ " : "├─ ");
-            const std::string value =
-                Truncate(row.details[detail].text, table_width - 5);
-            WriteCell(output, value, row.details[detail].tone, value.size(),
-                      rich_output);
-            output << '\n';
+            constexpr std::size_t kMaximumDetailLines = 3;
+            const auto lines = diagnostics::FormatLines(
+                row.details[detail].text, table_width - 5,
+                kMaximumDetailLines);
+            for (std::size_t line = 0; line < lines.size(); ++line) {
+                output << kPanelIndent << "  ";
+                if (line == 0) {
+                    output << (last_detail ? "╰─ " : "├─ ");
+                } else {
+                    output << (last_detail ? "   " : "│  ");
+                }
+                WriteCell(output, lines[line], row.details[detail].tone,
+                          diagnostics::DisplayWidth(lines[line]), rich_output);
+                output << '\n';
+            }
         }
     }
     WriteRule(output, table_width, rich_output, "━");
@@ -432,6 +488,45 @@ std::string TaskResources(const api::ResourceRequirements &resources) {
     return output.str();
 }
 
+template <typename Placement>
+std::string PlacedTaskResources(const Placement &placement) {
+    std::ostringstream output;
+    output << placement.cpu_core_ids_size() << " cores / "
+           << HumanBytes(placement.memory_bytes());
+    std::map<std::string, std::size_t> compute_counts;
+    for (const auto &resource : placement.compute_resources()) {
+        ++compute_counts[ComputeKindLabel(resource.kind(),
+                                          resource.custom_kind())];
+    }
+    for (const auto &[kind, count] : compute_counts) {
+        output << " / " << kind << " x" << count;
+    }
+    if (placement.has_network()) {
+        output << " / network";
+    }
+    return output.str();
+}
+
+std::string TaskNode(const api::TaskRecord &task) {
+    if (task.has_allocation()) {
+        return task.allocation().node_id();
+    }
+    if (task.has_placement()) {
+        return task.placement().node_id();
+    }
+    return "-";
+}
+
+std::string TaskResourceSummary(const api::TaskRecord &task) {
+    if (task.has_allocation()) {
+        return PlacedTaskResources(task.allocation());
+    }
+    if (task.has_placement()) {
+        return PlacedTaskResources(task.placement());
+    }
+    return TaskResources(task.spec().resources());
+}
+
 std::string LeaseRemaining(const api::TaskRecord &task) {
     if (!task.has_allocation() || !task.allocation().has_lease()) {
         return "-";
@@ -501,16 +596,16 @@ TableTone TaskStateTone(api::TaskState state) {
 }
 
 TableRow TaskRow(const api::TaskRecord &task) {
+    const bool placed = task.has_allocation() || task.has_placement();
     TableRow row;
     row.cells = {
         Cell(task.spec().task_id(), TableTone::kAccent),
         Cell(LowerEnumName(api::TaskState_Name(task.state()), "TASK_STATE_"),
              TaskStateTone(task.state())),
-        Cell(task.has_allocation() ? task.allocation().node_id() : "-",
-             task.has_allocation() ? TableTone::kAccent : TableTone::kDim),
-        Cell(TaskResources(task.spec().resources())),
+        Cell(TaskNode(task), placed ? TableTone::kAccent : TableTone::kDim),
+        Cell(TaskResourceSummary(task)),
         Cell(LeaseRemaining(task), task.has_allocation() ? TableTone::kDefault
-                                                        : TableTone::kDim),
+                                                         : TableTone::kDim),
     };
     if (!task.status_message().empty()) {
         row.details.push_back(Cell("status  " + task.status_message()));
@@ -522,8 +617,12 @@ bool PrintNodesTable(const api::ListNodesResponse &response,
                      bool rich_output, std::ostream &output,
                      std::string *error) {
     const std::vector<TableColumn> columns = {
-        {"NODE", 18},     {"HEALTH", 8},  {"ADMISSION", 10},
-        {"ENDPOINT", 22}, {"CAPACITY", 20}, {"DEVICES", 18},
+        {"NODE", 18},
+        {"HEALTH", 8},
+        {"ADMISSION", 10},
+        {"ENDPOINT", 22},
+        {"CAPACITY", 20},
+        {"DEVICES", 18},
     };
     std::vector<TableRow> rows;
     rows.reserve(static_cast<std::size_t>(response.nodes_size()));
@@ -537,12 +636,15 @@ bool PrintNodesTable(const api::ListNodesResponse &response,
         accepting += node.node().accepts_tasks() ? 1 : 0;
     }
     const std::string summary =
-        std::to_string(response.nodes_size()) + " total  |  " +
+        std::to_string(response.nodes_size()) + " shown  |  " +
         std::to_string(healthy) + " healthy  |  " +
         std::to_string(accepting) + " accepting  |  " +
         std::to_string(static_cast<std::size_t>(response.nodes_size()) -
                        accepting) +
-        " draining";
+        " draining" +
+        (response.next_page_token().empty()
+             ? std::string{}
+             : "  |  more available; use JSON for next token");
     return PrintTable({"RESOURCE POOL / NODES", summary,
                        "No nodes are registered in this resource pool."},
                       columns, rows, rich_output, output, error);
@@ -550,10 +652,14 @@ bool PrintNodesTable(const api::ListNodesResponse &response,
 
 bool PrintTasksTable(const std::vector<const api::TaskRecord *> &tasks,
                      bool rich_output, std::ostream &output,
-                     std::string *error) {
+                     std::string *error,
+                     std::string_view next_page_token = {}) {
     const std::vector<TableColumn> columns = {
-        {"TASK", 20},      {"STATE", 10}, {"NODE", 18},
-        {"REQUEST", 30},   {"LEASE", 10},
+        {"TASK", 20},
+        {"STATE", 10},
+        {"NODE", 18},
+        {"RESOURCES", 30},
+        {"LEASE", 10},
     };
     std::vector<TableRow> rows;
     rows.reserve(tasks.size());
@@ -573,9 +679,12 @@ bool PrintTasksTable(const std::vector<const api::TaskRecord *> &tasks,
         terminal += IsTerminalTaskState(task->state()) ? 1 : 0;
     }
     const std::string summary =
-        std::to_string(tasks.size()) + " total  |  " +
+        std::to_string(tasks.size()) + " shown  |  " +
         std::to_string(pending) + " pending  |  " + std::to_string(active) +
-        " active  |  " + std::to_string(terminal) + " terminal";
+        " active  |  " + std::to_string(terminal) + " terminal" +
+        (next_page_token.empty()
+             ? std::string{}
+             : "  |  more available; use JSON for next token");
     return PrintTable({"RESOURCE POOL / TASKS", summary,
                        "No tasks are currently retained by the Controller."},
                       columns, rows, rich_output, output, error);
@@ -668,7 +777,8 @@ ClientExitCode FinishTaskListCall(const TaskListCallResult &result,
             tasks.push_back(&task);
         }
         printed =
-            PrintTasksTable(tasks, rich_output, streams.output, &output_error);
+            PrintTasksTable(tasks, rich_output, streams.output, &output_error,
+                            result.response.next_page_token());
     }
     if (!printed) {
         streams.error << output_error << '\n';
@@ -771,7 +881,10 @@ ClientExitCode RunClientCommand(ControllerClient &client,
         return FinishCall(client.SubmitTask(command.submit_request),
                           command.output_format, command.rich_output, streams);
     case ClientCommandKind::kNodes: {
-        const NodeListCallResult result = client.ListNodes();
+        api::ListNodesRequest request;
+        request.set_page_size(command.page_size);
+        request.set_page_token(command.page_token);
+        const NodeListCallResult result = client.ListNodes(request);
         return FinishNodeListCall(result, command.output_format,
                                   command.rich_output, streams);
     }
@@ -779,7 +892,10 @@ ClientExitCode RunClientCommand(ControllerClient &client,
         return FinishCall(client.GetTask(command.task_id),
                           command.output_format, command.rich_output, streams);
     case ClientCommandKind::kTasks: {
-        const TaskListCallResult result = client.ListTasks();
+        api::ListTasksRequest request;
+        request.set_page_size(command.page_size);
+        request.set_page_token(command.page_token);
+        const TaskListCallResult result = client.ListTasks(request);
         return FinishTaskListCall(result, command.output_format,
                                   command.rich_output, streams);
     }

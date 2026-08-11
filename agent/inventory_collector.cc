@@ -1,5 +1,7 @@
 #include "agent/inventory_collector.h"
 
+#include "common/control_limits.h"
+
 #include <set>
 #include <utility>
 
@@ -30,11 +32,11 @@ void InventoryCollector::AddProvider(std::unique_ptr<ResourceProvider> provider,
 }
 
 InventoryCollectionResult InventoryCollector::Collect() const {
-    if (node_id_.empty()) {
-        return Failure("node_id must not be empty");
+    if (!control_limits::IsStableIdentifier(node_id_)) {
+        return Failure("node_id must contain 1 to 255 bytes");
     }
-    if (endpoint_.empty()) {
-        return Failure("node endpoint must not be empty");
+    if (!control_limits::IsEndpoint(endpoint_)) {
+        return Failure("node endpoint must contain 1 to 1024 bytes");
     }
 
     resource::NodeDescriptor node;
