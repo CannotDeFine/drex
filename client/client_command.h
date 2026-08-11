@@ -19,6 +19,7 @@ enum class ClientCommandKind {
     kGet,
     kTasks,
     kCancel,
+    kShare,
     kWait,
 };
 
@@ -30,6 +31,7 @@ enum class ClientOutputFormat {
 struct ClientCommand {
     ClientCommandKind kind{ClientCommandKind::kGet};
     ::drex::control::v1::SubmitTaskRequest submit_request;
+    ::drex::control::v1::UpdateTaskComputeShareRequest share_request;
     std::string task_id;
     std::uint32_t page_size{32};
     std::string page_token;
@@ -53,6 +55,9 @@ struct ClientCommandInput {
     std::int64_t wait_timeout_ms{60'000};
     std::int64_t page_size{32};
     std::string page_token;
+    std::string resource_id;
+    std::int64_t compute_share{0};
+    std::uint64_t expected_revision{0};
 };
 
 struct ClientCommandParseResult {

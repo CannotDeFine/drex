@@ -177,6 +177,27 @@ ClientCommandParseResult ParseWait(const ClientCommandInput &input) {
     return parsed;
 }
 
+ClientCommandParseResult ParseShare(const ClientCommandInput &input) {
+    ClientCommandParseResult parsed =
+        ParseTaskLookup(input, ClientCommandKind::kShare);
+    if (!parsed.ok()) {
+        return parsed;
+    }
+    if (input.compute_share <= 0 || input.compute_share > 100) {
+        return ParseFailure("--compute_share must be between 1 and 100");
+    }
+    if (!control_limits::IsOptionalStableIdentifier(input.resource_id)) {
+        return ParseFailure("--resource_id must not exceed 255 bytes");
+    }
+    auto *request = &parsed.command->share_request;
+    request->set_task_id(input.task_id);
+    request->set_resource_id(input.resource_id);
+    request->set_utilization_percent(
+        static_cast<std::uint32_t>(input.compute_share));
+    request->set_expected_revision(input.expected_revision);
+    return parsed;
+}
+
 ClientCommandParseResult ApplyOutputFormat(ClientCommandParseResult parsed,
                                            const std::string &format,
                                            bool rich_output) {
@@ -473,6 +494,48 @@ std::string DeviceInventory(const api::NodeDescriptor &node) {
     return output.str();
 }
 
+std::string AcceleratorControl(const api::NodeDescriptor &node) {
+    for (const auto &resource : node.compute_resources()) {
+        const auto backend = resource.labels().find("drex.control.backend");
+        if (backend == resource.labels().end()) {
+            continue;
+        }
+        const auto policy = resource.labels().find("drex.control.policy");
+        const auto granularity =
+            resource.labels().find("drex.control.granularity");
+        const auto sharing = resource.labels().find("drex.control.share");
+        std::string summary = backend->second;
+        if (policy != resource.labels().end()) {
+            summary.append(" / ");
+            summary.append(policy->second);
+        }
+        if (sharing != resource.labels().end()) {
+            summary.append(" / ");
+            summary.append(sharing->second);
+        }
+        if (granularity != resource.labels().end()) {
+            summary.push_back(' ');
+            summary.append(granularity->second);
+        }
+        const auto compute_isolation =
+            resource.labels().find("drex.isolation.compute");
+        const auto memory_isolation =
+            resource.labels().find("drex.isolation.memory");
+        const auto device_isolation =
+            resource.labels().find("drex.isolation.device");
+        if ((compute_isolation != resource.labels().end() &&
+             compute_isolation->second == "false") ||
+            (memory_isolation != resource.labels().end() &&
+             memory_isolation->second == "false") ||
+            (device_isolation != resource.labels().end() &&
+             device_isolation->second == "false")) {
+            summary.append(" / no hardware isolation");
+        }
+        return summary;
+    }
+    return {};
+}
+
 std::string TaskResources(const api::ResourceRequirements &resources) {
     std::ostringstream output;
     output << resources.cpu_core_count() << " cores / "
@@ -527,6 +590,54 @@ std::string TaskResourceSummary(const api::TaskRecord &task) {
     return TaskResources(task.spec().resources());
 }
 
+template <typename ComputeResources>
+std::string ComputeShareSummary(const ComputeResources &resources) {
+    std::ostringstream output;
+    bool first = true;
+    for (const auto &resource : resources) {
+        if (resource.kind() == api::COMPUTE_KIND_CPU ||
+            resource.utilization_percent() == 0) {
+            continue;
+        }
+        if (!first) {
+            output << ", ";
+        }
+        first = false;
+        output << ComputeKindLabel(resource.kind(), resource.custom_kind())
+               << '=' << resource.utilization_percent() << "/100";
+    }
+    return output.str();
+}
+
+std::string TaskComputeShares(const api::TaskRecord &task) {
+    if (task.has_allocation()) {
+        return ComputeShareSummary(task.allocation().compute_resources());
+    }
+    if (task.has_placement()) {
+        return ComputeShareSummary(task.placement().compute_resources());
+    }
+    return ComputeShareSummary(task.spec().resources().compute_resources());
+}
+
+std::string TaskComputeShareUpdate(const api::TaskRecord &task) {
+    if (!task.has_compute_share_update()) {
+        return {};
+    }
+    const auto &update = task.compute_share_update();
+    std::ostringstream output;
+    output << "r" << update.revision() << ' '
+           << LowerEnumName(
+                  api::TaskComputeShareUpdateState_Name(update.state()),
+                  "task_compute_share_update_state_")
+           << "  " << update.resource_id() << ' '
+           << update.previous_utilization_percent() << "→"
+           << update.target_utilization_percent();
+    if (!update.message().empty()) {
+        output << "  " << update.message();
+    }
+    return output.str();
+}
+
 std::string LeaseRemaining(const api::TaskRecord &task) {
     if (!task.has_allocation() || !task.allocation().has_lease()) {
         return "-";
@@ -567,6 +678,12 @@ TableRow NodeRow(const api::NodeRecord &record) {
     row.details.push_back(
         Cell("last heartbeat  " + UnixMillis(record.last_heartbeat_unix_ms()),
              TableTone::kDim));
+    const std::string accelerator_control = AcceleratorControl(record.node());
+    if (!accelerator_control.empty()) {
+        row.details.push_back(
+            Cell("accelerator     " + accelerator_control,
+                 TableTone::kAccent));
+    }
     if (!diagnostic.empty()) {
         row.details.push_back(
             Cell("diagnostic      " + diagnostic, TableTone::kWarning));
@@ -607,6 +724,21 @@ TableRow TaskRow(const api::TaskRecord &task) {
         Cell(LeaseRemaining(task), task.has_allocation() ? TableTone::kDefault
                                                          : TableTone::kDim),
     };
+    const std::string compute_shares = TaskComputeShares(task);
+    if (!compute_shares.empty()) {
+        row.details.push_back(
+            Cell("compute share  " + compute_shares, TableTone::kAccent));
+    }
+    const std::string compute_share_update =
+        TaskComputeShareUpdate(task);
+    if (!compute_share_update.empty()) {
+        const bool pending =
+            task.compute_share_update().state() ==
+            api::TASK_COMPUTE_SHARE_UPDATE_STATE_PENDING;
+        row.details.push_back(Cell("share update   " + compute_share_update,
+                                   pending ? TableTone::kWarning
+                                           : TableTone::kAccent));
+    }
     if (!task.status_message().empty()) {
         row.details.push_back(Cell("status  " + task.status_message()));
     }
@@ -838,7 +970,7 @@ bool ClientCommandParseResult::ok() const { return command.has_value(); }
 ClientCommandParseResult ParseClientCommand(const ClientCommandInput &input) {
     if (input.positional_arguments.empty()) {
         return ParseFailure(
-            "a command is required: submit, nodes, get, tasks, cancel, or wait");
+            "a command is required: submit, nodes, get, tasks, cancel, share, or wait");
     }
 
     const std::string &name = input.positional_arguments.front();
@@ -864,12 +996,16 @@ ClientCommandParseResult ParseClientCommand(const ClientCommandInput &input) {
             ParseTaskLookup(input, ClientCommandKind::kCancel),
             input.output_format, input.rich_output);
     }
+    if (name == "share") {
+        return ApplyOutputFormat(ParseShare(input), input.output_format,
+                                 input.rich_output);
+    }
     if (name == "wait") {
         return ApplyOutputFormat(ParseWait(input), input.output_format,
                                  input.rich_output);
     }
     return ParseFailure("unknown command '" + name +
-                        "'; expected submit, nodes, get, tasks, cancel, or wait");
+                        "'; expected submit, nodes, get, tasks, cancel, share, or wait");
 }
 
 ClientExitCode RunClientCommand(ControllerClient &client,
@@ -902,6 +1038,10 @@ ClientExitCode RunClientCommand(ControllerClient &client,
     case ClientCommandKind::kCancel:
         return FinishCall(client.CancelTask(command.task_id),
                           command.output_format, command.rich_output, streams);
+    case ClientCommandKind::kShare:
+        return FinishCall(
+            client.UpdateTaskComputeShare(command.share_request),
+            command.output_format, command.rich_output, streams);
     case ClientCommandKind::kWait:
         return WaitForTask(client, command, streams);
     }

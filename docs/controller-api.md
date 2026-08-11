@@ -49,11 +49,12 @@ first accepted submission is retained while the task waits.
 first-party Client. Node records include static inventory together with current
 heartbeat health, `accepts_tasks`, the owning Agent instance, and
 `workload_health_error`. Task records expose the current lifecycle state,
-active allocation, retained placement, and status message. `allocation` exists
-only while capacity and a lease are active. `placement` records the most recent
-assigned node and concrete CPU, memory, compute, and network resources without
-granting lease or execution authority. Both responses are ordered by stable ID
-so pagination and automation receive deterministic output.
+active allocation, retained placement, latest compute-share update, and status
+message. `allocation` exists only while capacity and a lease are active.
+`placement` records the most recent assigned node and concrete CPU, memory,
+compute, and network resources without granting lease or execution authority.
+Both responses are ordered by stable ID so pagination and automation receive
+deterministic output.
 
 `TaskRecord.placement` is field 5 in the versioned `drex.control.v1` package.
 It is an additive wire-compatible change: older clients ignore it, and updated
@@ -150,8 +151,10 @@ separate RPC so a waiting command request cannot delay node health updates.
 Each command has a stable `command_id` and a sequence that increases within one
 node. Launch commands carry the complete allocation. If its lease is renewed
 while queued, delivery uses the latest deadline. A launch at or after its exact
-lease deadline is discarded and the task expires. Cancellation uses the same
-queue and wakes a waiting poll.
+lease deadline is discarded and the task expires. Runtime compute-share and
+cancellation commands use the same queue and wake a waiting poll. A share
+command is delivered only while its allocation and update revision are still
+current.
 
 Delivery is at least once. Until `AckNodeCommand` succeeds, repeated polls
 return the same command ID and sequence. An identical acknowledgement is
@@ -180,8 +183,12 @@ resource groups. Built-in kinds are CPU, GPU, NPU, FPGA, DPU, and ASIC; a named
 custom kind is available for future accelerators. Every group contains a kind,
 a count of distinct physical resources, optional profile and minimum-tier
 selectors, required capability labels, and per-resource memory, compute-unit,
-and utilization requirements. Utilization is an integer percentage from 1
-through 100.
+and logical scheduling-share requirements. The v1 field retains the name
+`utilization_percent` and accepts an integer from 1 through 100, but its
+enforcement is backend-defined. Executable device inventory publishes the
+active scheduling policy, granularity, sharing behavior, and isolation claims
+as capability labels. XSched UP, for example, treats the value as a
+work-conserving relative XQueue weight rather than an absolute utilization cap.
 
 Every registered compute resource declares its vendor, model, stable profile
 name, low/medium/high tier, capability labels, and capacity. Profiles describe
@@ -212,6 +219,49 @@ separate from the Agent's node scheduling backend: XSched orders and preempts
 device work only after the Controller has selected a node and issued an
 allocation lease. Resource correctness remains in the Controller state layer
 and does not depend on XSched.
+
+## Runtime compute-share updates
+
+`UpdateTaskComputeShare` changes one non-CPU allocation's logical scheduling
+share while its task is `TASK_STATE_RUNNING`. The requested value is an integer
+from 1 through 100 and retains the backend-defined semantics advertised by the
+node. An empty `resource_id` selects the task's only non-CPU allocation; tasks
+with several accelerator allocations must identify one explicitly. The RPC
+does not modify CPU cores, memory, compute units, device ownership, or network
+bandwidth.
+
+The operation is asynchronous. A non-no-op request creates a monotonically
+increasing update revision, returns `TASK_COMPUTE_SHARE_UPDATE_STATE_PENDING`,
+and enqueues an allocation-fenced Agent command. The latest transition remains
+visible in `TaskRecord.compute_share_update` with its previous and target
+values, resource ID, state, and diagnostic. A request may include
+`expected_revision` for optimistic concurrency; zero disables that check.
+Only one revision may be pending per task. Repeating the same target while it
+is pending is idempotent, while a conflicting request fails until the current
+revision resolves. Requesting the already-applied value completes immediately
+without an Agent command.
+
+Controller accounting is conservative across the asynchronous boundary:
+
+- an increase reserves its positive delta before the command can be delivered;
+- an Agent rejection rolls that reservation back and preserves the allocation's
+  previous value;
+- a decrease keeps the previous reservation until an applied acknowledgement,
+  then releases the delta;
+- task completion, cancellation, or lease expiry supersedes a pending update
+  and releases the allocation, including any pre-reserved increase, exactly
+  once.
+
+A request or Agent acknowledgement observed at or after the exact allocation
+deadline expires the task in the same Controller critical section. The result
+cannot commit a scheduling share after lease authority has ended merely because
+the periodic expiry sweep has not run yet.
+
+An applied acknowledgement commits the new value to the active allocation. A
+rejected acknowledgement records `REJECTED` but does not fail or terminate the
+running task. A late acknowledgement for a superseded allocation is
+idempotently reconciled. These rules prevent two tasks from observing the same
+logical capacity while the node-local runtime is converging.
 
 ## Network channel semantics
 
@@ -375,6 +425,14 @@ changes. Older peers ignore the new message fields. Updated Agents use the
 relative duration and dynamic heartbeat status; updated result producers treat
 `RETRY_LATER` as retryable and successful `SUPERSEDED` reports as reconciled.
 
+`UpdateTaskComputeShare`, `TaskComputeShareUpdate`, its state enum, the update
+request/response and Agent command messages, `TaskRecord.compute_share_update =
+6`, and `NodeCommand.update_compute_share = 12` are additive v1 changes. No
+field number is reused. Controllers and Agents must be upgraded together before
+the RPC is enabled: an older Agent does not understand the new command payload,
+while older Clients simply do not call the new RPC and ignore the added task
+field.
+
 `ListNodes`, `ListTasks`, and their request and repeated-record response
 messages are additive v1 RPCs. Pagination adds request fields `page_size = 1`
 and `page_token = 2`, plus response field `next_page_token = 2`; no existing
@@ -396,11 +454,12 @@ flow.
 ## User Client behavior
 
 `drex-client` is the first-party user entry point for this API. It connects only
-to the Controller and implements `submit`, `nodes`, `get`, `tasks`, `cancel`,
-and `wait`. Its automatic presentation uses an operator table on a terminal and
-the complete protobuf JSON response when redirected. `--output=table` and
-`--output=json` select either contract explicitly. Application errors retain
-their numeric `drex.control.v1.ErrorCode` value on standard error.
+to the Controller and implements `submit`, `nodes`, `get`, `tasks`, `share`,
+`cancel`, and `wait`. Its automatic presentation uses an operator table on a
+terminal and the complete protobuf JSON response when redirected.
+`--output=table` and `--output=json` select either contract explicitly.
+Application errors retain their numeric `drex.control.v1.ErrorCode` value on
+standard error.
 
 The `wait` command polls `GetTask` until the task succeeds, fails, is canceled,
 or expires. Waiting is observational: it neither renews the allocation lease nor
@@ -417,6 +476,6 @@ running-task reconciliation and durable recovery are not implemented. Network
 reservations are controller accounting and are not yet enforced by traffic
 control or a fabric API. Authentication, high availability, persistence,
 and production-grade Agent isolation remain later milestones. Node commands
-and their acknowledgement history are lost on Controller restart. The XSched
-adapter boundary exists, but the opt-in CPU execution composition does not
-enable it.
+and their acknowledgement history are lost on Controller restart. The opt-in
+XSched CUDA UP adapter provides weighted command-queue scheduling but not GPU
+compute, memory, or device-node isolation.

@@ -66,15 +66,49 @@ bool TestExecutionAdmissionInventory() {
                  "CPU execution inventory must not advertise unenforced resources");
 
     drex::agent::ExecutionInventoryOptions gpu_options = cpu_options;
-    gpu_options.gpu_execution_enabled = true;
+    drex::agent::SchedulingBackendCapabilities up_control;
+    up_control.backend = "xsched-cuda-up";
+    up_control.policy = "up";
+    up_control.domain = "node";
+    up_control.granularity =
+        drex::agent::SchedulingControlGranularity::kCommandQueue;
+    up_control.weighted_sharing = true;
+    up_control.work_conserving = true;
+    up_control.preemptive = true;
+    up_control.maximum_accelerators_per_node = 1;
+    gpu_options.accelerator_control = up_control;
     const auto gpu_execution = drex::agent::ConfigureExecutionInventory(
         MakeInventory(), gpu_options);
     ok &= Expect(gpu_execution.accepts_tasks &&
                      gpu_execution.compute_resources.size() == 2 &&
                      gpu_execution.compute_resources.back().kind ==
                          drex::resource::ComputeKind::kGpu &&
+                     gpu_execution.compute_resources.back().labels.at(
+                         "drex.control.backend") == "xsched-cuda-up" &&
+                     gpu_execution.compute_resources.back().labels.at(
+                         "drex.control.granularity") == "command-queue" &&
+                     gpu_execution.compute_resources.back().labels.at(
+                         "drex.control.share") == "weighted" &&
+                     gpu_execution.compute_resources.back().labels.at(
+                         "drex.control.work_conserving") == "true" &&
+                     gpu_execution.compute_resources.back().labels.at(
+                         "drex.isolation.compute") == "false" &&
+                     gpu_execution.compute_resources.back().labels.at(
+                         "drex.isolation.memory") == "false" &&
+                     gpu_execution.compute_resources.back().labels.at(
+                         "drex.isolation.device") == "false" &&
                      gpu_execution.network_channels.empty(),
-                 "GPU execution inventory should retain only CPU and GPU resources");
+                 "GPU execution inventory should publish weighted UP control without isolation claims");
+
+    auto multi_gpu_inventory = MakeInventory();
+    auto second_gpu = multi_gpu_inventory.compute_resources.back();
+    second_gpu.resource_id = "gpu-1";
+    multi_gpu_inventory.compute_resources.push_back(std::move(second_gpu));
+    const auto unsupported_domain =
+        drex::agent::ConfigureExecutionInventory(
+            std::move(multi_gpu_inventory), gpu_options);
+    ok &= Expect(!unsupported_domain.accepts_tasks,
+                 "node-global UP should fail closed when a node publishes multiple GPUs");
 
     auto inventory_without_gpu = MakeInventory();
     inventory_without_gpu.compute_resources.pop_back();

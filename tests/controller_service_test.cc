@@ -869,6 +869,172 @@ bool TestNodeCommandPullLifecycle() {
     return ok;
 }
 
+bool TestRuntimeComputeShareCommandLifecycle() {
+    ResourceController controller;
+    TimePoint monotonic_now{};
+    std::int64_t unix_now_ms = 1'700'000'000'000;
+    ControllerServiceImpl service(
+        controller, MakeClock(&monotonic_now, &unix_now_ms));
+    bool ok = RegisterNode(&service);
+
+    const api::SubmitTaskRequest submit =
+        MakeSubmitTaskRequest("runtime-share-task");
+    api::SubmitTaskResponse submit_response;
+    brpc::Controller submit_rpc;
+    service.SubmitTask(&submit_rpc, &submit, &submit_response, nullptr);
+    ok &= Expect(!submit_rpc.Failed() &&
+                     submit_response.task().has_allocation(),
+                 "runtime-share task should allocate");
+    if (!submit_response.task().has_allocation()) {
+        return false;
+    }
+
+    api::PollNodeCommandsRequest poll_request;
+    poll_request.set_node_id("node-a");
+    poll_request.set_agent_instance_id("agent-instance-a");
+    poll_request.set_max_commands(4);
+    api::PollNodeCommandsResponse launch_commands;
+    brpc::Controller launch_poll_rpc;
+    service.PollNodeCommands(&launch_poll_rpc, &poll_request,
+                             &launch_commands, nullptr);
+    if (!Expect(!launch_poll_rpc.Failed() &&
+                    launch_commands.commands_size() == 1 &&
+                    launch_commands.commands(0).has_launch_task(),
+                "runtime-share task should produce a launch command")) {
+        return false;
+    }
+
+    api::AckNodeCommandRequest launch_ack;
+    launch_ack.set_node_id("node-a");
+    launch_ack.set_agent_instance_id("agent-instance-a");
+    launch_ack.set_command_id(launch_commands.commands(0).command_id());
+    launch_ack.set_sequence(launch_commands.commands(0).sequence());
+    launch_ack.set_result(api::NODE_COMMAND_RESULT_APPLIED);
+    api::AckNodeCommandResponse launch_ack_response;
+    brpc::Controller launch_ack_rpc;
+    service.AckNodeCommand(&launch_ack_rpc, &launch_ack,
+                           &launch_ack_response, nullptr);
+    ok &= Expect(!launch_ack_rpc.Failed(),
+                 "applied launch should make runtime updates eligible");
+
+    api::UpdateTaskComputeShareRequest update;
+    update.set_task_id("runtime-share-task");
+    update.set_utilization_percent(75);
+    api::UpdateTaskComputeShareResponse update_response;
+    brpc::Controller update_rpc;
+    service.UpdateTaskComputeShare(&update_rpc, &update, &update_response,
+                                   nullptr);
+    ok &= Expect(
+        !update_rpc.Failed() &&
+            update_response.task().has_compute_share_update() &&
+            update_response.task().compute_share_update().state() ==
+                api::TASK_COMPUTE_SHARE_UPDATE_STATE_PENDING &&
+            update_response.task()
+                    .compute_share_update()
+                    .previous_utilization_percent() == 50 &&
+            update_response.task()
+                    .compute_share_update()
+                    .target_utilization_percent() == 75,
+        "Controller RPC should expose the pending share transition");
+
+    api::PollNodeCommandsResponse update_commands;
+    brpc::Controller update_poll_rpc;
+    service.PollNodeCommands(&update_poll_rpc, &poll_request,
+                             &update_commands, nullptr);
+    if (!Expect(!update_poll_rpc.Failed() &&
+                    update_commands.commands_size() == 1 &&
+                    update_commands.commands(0).has_update_compute_share(),
+                "running task should deliver a runtime-share command")) {
+        return false;
+    }
+    const auto &delivered =
+        update_commands.commands(0).update_compute_share();
+    ok &= Expect(delivered.task_id() == "runtime-share-task" &&
+                     delivered.allocation_id() ==
+                         submit_response.task().allocation().allocation_id() &&
+                     delivered.lease_generation() ==
+                         submit_response.task().allocation().lease().generation() &&
+                     delivered.resource_id() == "gpu-0" &&
+                     delivered.utilization_percent() == 75 &&
+                     delivered.revision() ==
+                         update_response.task()
+                             .compute_share_update()
+                             .revision(),
+                 "runtime-share command should preserve allocation fencing and revision");
+
+    api::AckNodeCommandRequest update_ack;
+    update_ack.set_node_id("node-a");
+    update_ack.set_agent_instance_id("agent-instance-a");
+    update_ack.set_command_id(update_commands.commands(0).command_id());
+    update_ack.set_sequence(update_commands.commands(0).sequence());
+    update_ack.set_result(api::NODE_COMMAND_RESULT_APPLIED);
+    update_ack.set_message("XSched queue shares updated");
+    api::AckNodeCommandResponse update_ack_response;
+    brpc::Controller update_ack_rpc;
+    service.AckNodeCommand(&update_ack_rpc, &update_ack,
+                           &update_ack_response, nullptr);
+    const auto applied_task = controller.GetTask("runtime-share-task");
+    const auto applied_node = controller.GetNode("node-a");
+    ok &= Expect(
+        !update_ack_rpc.Failed() && applied_task.has_value() &&
+            applied_task->allocation.has_value() &&
+            applied_task->allocation->compute_resources.front()
+                    .utilization_percent == 75 &&
+            applied_task->compute_share_update.has_value() &&
+            applied_task->compute_share_update->state ==
+                drex::controller::TaskComputeShareUpdateState::kApplied &&
+            applied_node.has_value() &&
+            applied_node->compute_resources.front()
+                    .used.utilization_percent == 75,
+        "applied acknowledgement should commit the share and node accounting");
+
+    api::UpdateTaskComputeShareRequest rejected_update;
+    rejected_update.set_task_id("runtime-share-task");
+    rejected_update.set_resource_id("gpu-0");
+    rejected_update.set_utilization_percent(40);
+    rejected_update.set_expected_revision(delivered.revision());
+    api::UpdateTaskComputeShareResponse rejected_update_response;
+    brpc::Controller rejected_update_rpc;
+    service.UpdateTaskComputeShare(&rejected_update_rpc, &rejected_update,
+                                   &rejected_update_response, nullptr);
+    ok &= Expect(!rejected_update_rpc.Failed(),
+                 "second runtime-share update should stage");
+
+    api::PollNodeCommandsResponse rejected_commands;
+    brpc::Controller rejected_poll_rpc;
+    service.PollNodeCommands(&rejected_poll_rpc, &poll_request,
+                             &rejected_commands, nullptr);
+    if (!Expect(!rejected_poll_rpc.Failed() &&
+                    rejected_commands.commands_size() == 1 &&
+                    rejected_commands.commands(0).has_update_compute_share(),
+                "second runtime-share command should be delivered")) {
+        return false;
+    }
+    update_ack.set_command_id(rejected_commands.commands(0).command_id());
+    update_ack.set_sequence(rejected_commands.commands(0).sequence());
+    update_ack.set_result(api::NODE_COMMAND_RESULT_REJECTED);
+    update_ack.set_message("runtime cannot apply the requested share");
+    api::AckNodeCommandResponse rejected_ack_response;
+    brpc::Controller rejected_ack_rpc;
+    service.AckNodeCommand(&rejected_ack_rpc, &update_ack,
+                           &rejected_ack_response, nullptr);
+    const auto rejected_task = controller.GetTask("runtime-share-task");
+    const auto rejected_node = controller.GetNode("node-a");
+    ok &= Expect(
+        !rejected_ack_rpc.Failed() && rejected_task.has_value() &&
+            rejected_task->allocation.has_value() &&
+            rejected_task->allocation->compute_resources.front()
+                    .utilization_percent == 75 &&
+            rejected_task->compute_share_update.has_value() &&
+            rejected_task->compute_share_update->state ==
+                drex::controller::TaskComputeShareUpdateState::kRejected &&
+            rejected_node.has_value() &&
+            rejected_node->compute_resources.front()
+                    .used.utilization_percent == 75,
+        "rejected acknowledgement should preserve the previously applied share");
+    return ok;
+}
+
 bool TestTerminalReportBeforeLaunchAcknowledgement() {
     ResourceController controller;
     TimePoint monotonic_now{};
@@ -1097,6 +1263,7 @@ int main() {
                     TestControllerServiceLifecycle() &&
                     TestErrorsAndPendingAutomaticScheduling() &&
                     TestNodeCommandPullLifecycle() &&
+                    TestRuntimeComputeShareCommandLifecycle() &&
                     TestTerminalReportBeforeLaunchAcknowledgement() &&
                     TestCommandHistoryRetentionBound() &&
                     TestHeartbeatReconcilesPendingTask() &&

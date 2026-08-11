@@ -21,8 +21,8 @@ example:
 `listen_address` is the local bind address. `advertise_address` is stored in
 Controller inventory and identifies the node-local status endpoint for
 operators and monitoring systems. It is not a task-delivery path: Clients never
-contact it, and launch and cancellation commands remain on the Agent's outbound
-Controller connection.
+contact it, and launch, runtime-share, and cancellation commands remain on the
+Agent's outbound Controller connection.
 
 ## Opt-in execution
 
@@ -46,9 +46,10 @@ empty cgroup v2 subtree with `cpuset`, `memory`, and `pids` controllers:
 
 The workspace and executable roots must be existing absolute directories. The
 state directory is absolute and contains the exclusively locked,
-restart-recoverable `task-results` outbox. The Agent pulls launch and cancel
-commands from the Controller, executes shell-free processes, persists terminal
-results, reports them until acknowledged, and releases Controller capacity.
+restart-recoverable `task-results` outbox. The Agent pulls launch,
+runtime-share, and cancellation commands from the Controller, executes
+shell-free processes, persists terminal results, reports them until
+acknowledged, and releases Controller capacity.
 
 The cgroup root must be an existing absolute directory on a cgroup v2
 filesystem. It must be exclusively delegated to this Agent, contain no
@@ -64,10 +65,12 @@ Every task must reserve at least one CPU and a positive number of memory bytes.
 It rejects accelerator or network allocations defensively if one reaches the
 executor.
 
-### Opt-in XSched CUDA backend
+### Opt-in XSched CUDA UP backend
 
-A GPU node can additionally enable the DReX-owned XSched CUDA adapter. XSched
+A GPU node can additionally enable the DReX-owned XSched CUDA UP adapter. XSched
 is installed and operated separately; it is not a DReX build dependency.
+The backend name is deliberately policy-specific; the former ambiguous
+`xsched-cuda` configuration is rejected instead of silently selecting a policy.
 
 ```sh
 ./build/standard/agent/drex-agent \
@@ -80,9 +83,10 @@ is installed and operated separately; it is not a DReX build dependency.
   --executable_root=/srv/drex/bin \
   --state_directory=/var/lib/drex \
   --cgroup_root=/sys/fs/cgroup/drex-agent \
-  --scheduling_backend=xsched-cuda \
+  --scheduling_backend=xsched-cuda-up \
   --xsched_library_directory=/opt/xsched/lib \
-  --xsched_server_address=127.0.0.1:50000
+  --xsched_server_address=127.0.0.1:50000 \
+  --xsched_up_timeslice_us=5000
 ```
 
 The library directory must contain `libshimcuda.so`; both `libcuda.so` and
@@ -92,30 +96,57 @@ management surface, while `GLB` workload scheduling uses node-local IPC. The
 Agent uses bRPC HTTP to query the read-only `GET /policy` endpoint before it
 registers and periodically in a background health monitor. GPU launch
 preparation, status, and heartbeat paths read cached readiness and never wait
-for the XSched HTTP timeout. DReX accepts policy values `1` through `11` from
-the paired XSched interface. Invalid static configuration, missing libraries,
-or failed NVIDIA GPU discovery prevents Agent startup. An unavailable service
-or invalid runtime response registers or drains the node with
+for the XSched HTTP timeout. DReX requires the endpoint to report policy `4`,
+XSched UP. Another policy would give the Controller's scheduling-share field
+different or no enforcement semantics and is rejected. Invalid static
+configuration, missing libraries, no GPU, or more than one discovered GPU
+prevents execution admission. An unavailable service, policy change, or invalid
+runtime response registers or drains the node with
 `accepts_tasks=false`; the background monitor restores admission after XSched
 recovers.
 
-DReX requires node-server mode because Controller utilization accounting may
-share one GPU between multiple workload processes. Process-local XSched mode is
-not supported. Pure CPU allocations bypass the CUDA backend even when it is
-enabled. GPU allocations receive the validated XSched environment and
-interception library path without a shell or mutation of the Agent process
-environment.
-The backend also overrides `CUDA_VISIBLE_DEVICES` with the UUIDs from the
-validated Controller allocation so a normal CUDA workload selects only its
-assigned devices. This is launch configuration, not protection against a
-malicious process that opens host device nodes directly.
+DReX requires node-server mode because Controller scheduling-share accounting
+may share one GPU between multiple workload processes. Process-local XSched
+mode is not supported. The current UP adapter accepts exactly one discovered
+GPU per Agent and one GPU per allocation because the paired service exposes a
+node-global scheduling domain. Pure CPU allocations bypass the CUDA backend
+even when it is enabled. GPU allocations receive the validated XSched
+environment and interception library path without a shell or mutation of the
+Agent process environment. The backend also overrides `CUDA_VISIBLE_DEVICES`
+with the UUID from the validated Controller allocation so a normal CUDA
+workload selects that device. This is launch configuration, not protection
+against a malicious process that opens host device nodes directly.
 
-If XSched becomes unavailable after registration, the next health update
-drains the node. Once that outage is published, a launch command is left
-unacknowledged and retried after the configured retry interval; it does not
-move the task to a terminal failed state or block later independent commands,
-including task cancellation. Admission recovers automatically after the policy
-endpoint becomes healthy again.
+For this backend, the protocol's `utilization_percent` value is a relative UP
+queue weight from 1 through 100. It is work-conserving rather than a hard usage
+cap: a sole runnable queue may use the whole device, while competing queues
+receive service in proportion to their weights. Every CUDA queue created by a
+workload receives the same weight, so a multi-stream process can own several
+weighted XQueues. `--xsched_up_timeslice_us` configures the common node-wide UP
+timeslice and must be between 100 and 100000 microseconds.
+
+For a running allocation, the Controller may deliver a revisioned
+`UpdateTaskComputeShareCommand`. The local executor validates the task,
+allocation, lease generation, resource ID, revision, and requested share before
+calling the backend. The XSched adapter queries `GET /xqueues`, applies
+utilization hints through `POST /hint` to queues owned by the workload process
+group, and remembers the desired share. Periodic health checks reconcile CUDA
+queues created after the command. Identical revisions are idempotent; stale or
+conflicting revisions are rejected. A post-launch backend tracking exception
+does not misreport an already-running process as unstarted; tracking is retried
+in the background and share commands remain retryable until it recovers.
+Backend cleanup is likewise retried without terminating process reaping. A
+temporary xserver error returns a retryable result, so the command is not
+acknowledged as complete. A share command at or after the local lease deadline
+is rejected without calling XSched.
+
+If XSched becomes unavailable after registration, or queue reconciliation
+fails, the next health update drains the node. Once that outage is published, a
+launch or runtime-share command is left unacknowledged and retried after the
+configured retry interval; it does not move the task to a terminal failed state
+or block later independent commands, including task cancellation. Admission
+recovers automatically after the policy and queue endpoints become healthy
+again.
 
 The task cgroup applies assigned CPUs through `cpuset.cpus`, copies the delegated
 NUMA memory-node set, writes `memory.max`, disables task swap, enables group OOM
@@ -149,13 +180,15 @@ The lease loop and command executor expose these operational timing flags:
 | `--lease_renewal_duration_ms` | 30000 | Must be greater than `lease_renew_before_ms`. |
 | `--xsched_probe_timeout_ms` | 1000 | From 1 through 30000 milliseconds. |
 | `--xsched_health_check_interval_ms` | 1000 | From 1 through 30000 milliseconds. |
+| `--xsched_up_timeslice_us` | 5000 | From 100 through 100000 microseconds. |
 
 `--cpu_profile` and `--gpu_profile` label discovered inventory; they do not
 infer performance tiers or enable an execution backend.
 
 This is resource enforcement, not yet an untrusted multi-tenant sandbox. CPU
-and memory limits are enforced by cgroup v2, while XSched orders GPU command
-queues but does not provide Linux device-node isolation. Tasks
+and memory limits are enforced by cgroup v2. XSched UP provides preemptive,
+weighted command-queue scheduling, but no absolute GPU compute limit, GPU
+memory partition, or Linux device-node isolation. Tasks
 still share the Agent's operating-system credentials and host namespaces;
 filesystem namespace confinement, credential separation, seccomp, output
 capture, authentication, device-node isolation, and Controller persistence

@@ -1,15 +1,17 @@
 #pragma once
 
+#include "agent/scheduling/scheduling_backend.h"
 #include "common/resource_model.h"
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace drex::agent {
 
 struct ExecutionInventoryOptions {
     bool execution_enabled{false};
-    bool gpu_execution_enabled{false};
+    std::optional<SchedulingBackendCapabilities> accelerator_control;
     std::vector<std::uint32_t> delegated_cpu_ids;
     std::uint64_t delegated_memory_bytes{0};
 };

@@ -367,6 +367,21 @@ api::TaskState ToProto(TaskState input) {
     return api::TASK_STATE_UNSPECIFIED;
 }
 
+api::TaskComputeShareUpdateState ToProto(
+    TaskComputeShareUpdateState input) {
+    switch (input) {
+    case TaskComputeShareUpdateState::kPending:
+        return api::TASK_COMPUTE_SHARE_UPDATE_STATE_PENDING;
+    case TaskComputeShareUpdateState::kApplied:
+        return api::TASK_COMPUTE_SHARE_UPDATE_STATE_APPLIED;
+    case TaskComputeShareUpdateState::kRejected:
+        return api::TASK_COMPUTE_SHARE_UPDATE_STATE_REJECTED;
+    case TaskComputeShareUpdateState::kSuperseded:
+        return api::TASK_COMPUTE_SHARE_UPDATE_STATE_SUPERSEDED;
+    }
+    return api::TASK_COMPUTE_SHARE_UPDATE_STATE_UNSPECIFIED;
+}
+
 Status EndpointFromProto(const api::AgentEndpoint &input, std::string *output) {
     const std::size_t framing_bytes =
         input.host().find(':') == std::string::npos ? 6 : 8;
@@ -748,6 +763,21 @@ void NodeCommandToProto(const NodeCommand &input, TimePoint monotonic_now,
         process->set_working_directory(input.process.working_directory);
         return;
     }
+    if (input.kind == NodeCommandKind::kUpdateComputeShare) {
+        if (!input.compute_share_update.has_value()) {
+            return;
+        }
+        const TaskComputeShareUpdate &update = *input.compute_share_update;
+        auto *command = output->mutable_update_compute_share();
+        command->set_task_id(input.allocation.task_id);
+        command->set_allocation_id(input.allocation.allocation_id);
+        command->set_lease_generation(input.allocation.lease.generation);
+        command->set_revision(update.revision);
+        command->set_resource_id(update.resource_id);
+        command->set_utilization_percent(
+            update.target_utilization_percent);
+        return;
+    }
     auto *cancel = output->mutable_cancel_task();
     cancel->set_task_id(input.allocation.task_id);
     cancel->set_allocation_id(input.allocation.allocation_id);
@@ -769,6 +799,20 @@ void TaskToProto(const TaskSnapshot &input, TimePoint monotonic_now, std::int64_
         PlacementToProto(*placement, output->mutable_placement());
     }
     output->set_status_message(input.status_message);
+    if (input.compute_share_update.has_value()) {
+        const TaskComputeShareUpdate &update =
+            *input.compute_share_update;
+        auto *proto_update = output->mutable_compute_share_update();
+        proto_update->set_revision(update.revision);
+        proto_update->set_allocation_id(update.allocation_id);
+        proto_update->set_resource_id(update.resource_id);
+        proto_update->set_previous_utilization_percent(
+            update.previous_utilization_percent);
+        proto_update->set_target_utilization_percent(
+            update.target_utilization_percent);
+        proto_update->set_state(ToProto(update.state));
+        proto_update->set_message(update.message);
+    }
 }
 
 } // namespace
@@ -1146,6 +1190,77 @@ void ControllerServiceImpl::CancelTask(google::protobuf::RpcController *rpc_cont
                           api::TaskState_Name(ToProto(snapshot->state)));
 }
 
+void ControllerServiceImpl::UpdateTaskComputeShare(
+    google::protobuf::RpcController *rpc_controller,
+    const api::UpdateTaskComputeShareRequest *request,
+    api::UpdateTaskComputeShareResponse *response,
+    google::protobuf::Closure *done) {
+    brpc::ClosureGuard done_guard(done);
+    if (request == nullptr || response == nullptr) {
+        FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT,
+                "compute-share update request and response are required");
+        return;
+    }
+
+    const CurrentTime request_time = Now();
+    const TaskComputeShareUpdateResult result =
+        controller_.StageTaskComputeShareUpdate(
+            {request->task_id(), request->resource_id(),
+             request->utilization_percent(),
+             request->expected_revision()},
+            request_time.monotonic);
+    if (!result.status.ok()) {
+        coordinator_.Reconcile(request_time.monotonic);
+        FailRpc(rpc_controller, result.status);
+        return;
+    }
+    if (!result.update.has_value()) {
+        FailInternal(rpc_controller,
+                     "successful compute-share update returned no state");
+        return;
+    }
+
+    auto snapshot = controller_.GetTask(request->task_id());
+    if (!snapshot.has_value()) {
+        FailInternal(rpc_controller,
+                     "updated task is missing from controller state");
+        return;
+    }
+    if (result.command_required) {
+        if (!snapshot->allocation.has_value()) {
+            FailInternal(rpc_controller,
+                         "running task lost its compute-share allocation");
+            return;
+        }
+        const auto node =
+            controller_.GetNode(snapshot->allocation->node_id);
+        if (!node.has_value()) {
+            FailInternal(rpc_controller,
+                         "allocated node is missing during compute-share update");
+            return;
+        }
+        command_queue_.EnqueueComputeShareUpdate(
+            *snapshot->allocation, *result.update,
+            node->agent_instance_id);
+    }
+
+    snapshot = controller_.GetTask(request->task_id());
+    if (!snapshot.has_value()) {
+        FailInternal(rpc_controller,
+                     "updated task is missing after command creation");
+        return;
+    }
+    TaskToProto(*snapshot, request_time.monotonic, request_time.unix_ms,
+                response->mutable_task());
+    ABSL_LOG(INFO) << "task.compute_share_requested task="
+                   << request->task_id() << " resource="
+                   << result.update->resource_id << " previous="
+                   << result.update->previous_utilization_percent
+                   << " target="
+                   << result.update->target_utilization_percent
+                   << " revision=" << result.update->revision;
+}
+
 void ControllerServiceImpl::RenewLease(google::protobuf::RpcController *rpc_controller,
                                        const api::RenewLeaseRequest *request,
                                        api::RenewLeaseResponse *response,
@@ -1328,6 +1443,25 @@ void ControllerServiceImpl::PollNodeCommands(
                 continue;
             }
             delivery.allocation = *task->allocation;
+        } else if (command.kind ==
+                   NodeCommandKind::kUpdateComputeShare) {
+            const auto task =
+                controller_.GetTask(command.allocation.task_id);
+            const bool current =
+                task.has_value() && task->state == TaskState::kRunning &&
+                task->allocation.has_value() &&
+                task->allocation->allocation_id ==
+                    command.allocation.allocation_id &&
+                task->compute_share_update.has_value() &&
+                command.compute_share_update.has_value() &&
+                task->compute_share_update->state ==
+                    TaskComputeShareUpdateState::kPending &&
+                task->compute_share_update->revision ==
+                    command.compute_share_update->revision;
+            if (!current) {
+                command_queue_.Discard(command.command_id);
+                continue;
+            }
         }
         NodeCommandToProto(delivery, now.monotonic, now.unix_ms,
                            response->add_commands());
@@ -1393,6 +1527,7 @@ void ControllerServiceImpl::AckNodeCommand(
     }
 
     const NodeCommand &command = *claim.command;
+    const TimePoint acknowledgement_time = Now().monotonic;
     if (command.kind == NodeCommandKind::kCancelTask &&
         outcome == NodeCommandOutcome::kRejected) {
         command_queue_.ReleaseAcknowledgement(command.command_id);
@@ -1411,7 +1546,7 @@ void ControllerServiceImpl::AckNodeCommand(
                                         : request->message();
         status = controller_.ReportTaskState(command.allocation.task_id,
                                              command.allocation.lease.generation, state,
-                                             Now().monotonic, message);
+                                             acknowledgement_time, message);
         if (!status.ok() && outcome == NodeCommandOutcome::kApplied) {
             const auto task = controller_.GetTask(command.allocation.task_id);
             const bool terminal =
@@ -1431,13 +1566,33 @@ void ControllerServiceImpl::AckNodeCommand(
             FailRpc(rpc_controller, status);
             return;
         }
+    } else if (command.kind == NodeCommandKind::kUpdateComputeShare) {
+        if (!command.compute_share_update.has_value()) {
+            command_queue_.ReleaseAcknowledgement(command.command_id);
+            FailInternal(rpc_controller,
+                         "compute-share command is missing its update state");
+            return;
+        }
+        status = controller_.ResolveTaskComputeShareUpdate(
+            command.allocation.task_id,
+            command.allocation.allocation_id,
+            command.compute_share_update->revision,
+            outcome == NodeCommandOutcome::kApplied,
+            acknowledgement_time,
+            request->message());
+        if (!status.ok()) {
+            command_queue_.ReleaseAcknowledgement(command.command_id);
+            FailRpc(rpc_controller, status);
+            return;
+        }
     } else {
         const std::string message = request->message().empty()
                                         ? "node cancellation applied"
                                         : request->message();
         status = controller_.ReportTaskState(command.allocation.task_id,
                                              command.allocation.lease.generation,
-                                             TaskState::kCanceled, Now().monotonic,
+                                             TaskState::kCanceled,
+                                             acknowledgement_time,
                                              message);
         if (!status.ok()) {
             const auto task = controller_.GetTask(command.allocation.task_id);
@@ -1456,7 +1611,7 @@ void ControllerServiceImpl::AckNodeCommand(
     }
 
     command_queue_.CompleteAcknowledgement(command.command_id, outcome);
-    coordinator_.Reconcile(Now().monotonic);
+    coordinator_.Reconcile(acknowledgement_time);
     response->set_acknowledged_sequence(command.sequence);
     response->set_duplicate(false);
     ABSL_LOG(INFO) << "command.acknowledged node=" << request->node_id()

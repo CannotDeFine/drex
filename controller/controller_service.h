@@ -52,6 +52,11 @@ class ControllerServiceImpl final : public ::drex::control::v1::ControllerServic
                     const ::drex::control::v1::CancelTaskRequest *request,
                     ::drex::control::v1::CancelTaskResponse *response,
                     google::protobuf::Closure *done) override;
+    void UpdateTaskComputeShare(
+        google::protobuf::RpcController *rpc_controller,
+        const ::drex::control::v1::UpdateTaskComputeShareRequest *request,
+        ::drex::control::v1::UpdateTaskComputeShareResponse *response,
+        google::protobuf::Closure *done) override;
     void RenewLease(google::protobuf::RpcController *rpc_controller,
                     const ::drex::control::v1::RenewLeaseRequest *request,
                     ::drex::control::v1::RenewLeaseResponse *response,

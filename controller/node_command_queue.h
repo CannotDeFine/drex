@@ -20,6 +20,7 @@ namespace drex::controller {
 enum class NodeCommandKind {
     kLaunchTask,
     kCancelTask,
+    kUpdateComputeShare,
 };
 
 enum class NodeCommandOutcome {
@@ -35,6 +36,7 @@ struct NodeCommand {
     NodeCommandKind kind{NodeCommandKind::kLaunchTask};
     Allocation allocation;
     ProcessSpec process;
+    std::optional<TaskComputeShareUpdate> compute_share_update;
 };
 
 struct NodeCommandTarget {
@@ -69,6 +71,10 @@ class NodeCommandQueue {
     void EnqueueLaunch(const Allocation &allocation, const ProcessSpec &process,
                        const std::string &agent_instance_id);
     void EnqueueCancel(const Allocation &allocation, const std::string &agent_instance_id);
+    void EnqueueComputeShareUpdate(
+        const Allocation &allocation,
+        const TaskComputeShareUpdate &update,
+        const std::string &agent_instance_id);
 
     [[nodiscard]] std::vector<NodeCommand> Poll(const NodeCommandTarget &target,
                                                 std::size_t max_commands,
@@ -102,7 +108,9 @@ class NodeCommandQueue {
     };
 
     void Enqueue(NodeCommandKind kind, const Allocation &allocation,
-                 const ProcessSpec &process, const std::string &agent_instance_id);
+                 const ProcessSpec &process,
+                 std::optional<TaskComputeShareUpdate> compute_share_update,
+                 const std::string &agent_instance_id);
     [[nodiscard]] std::vector<NodeCommand> SelectCommands(
         const NodeCommandTarget &target, std::size_t max_commands) const;
 

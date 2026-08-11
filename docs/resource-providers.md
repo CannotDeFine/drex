@@ -33,7 +33,7 @@ enforces these boundaries:
 
 The node Agent always registers the Linux CPU provider as required. NVIDIA GPU
 discovery is optional for status-only nodes, omitted from the default CPU
-execution composition, and required when the XSched CUDA backend is enabled.
+execution composition, and required when the XSched CUDA UP backend is enabled.
 This keeps CPU-only nodes usable while preventing an explicitly configured GPU
 node from registering executable capacity after discovery fails.
 

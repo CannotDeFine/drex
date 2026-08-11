@@ -2,6 +2,7 @@
 
 #include "common/resource_model.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -13,9 +14,35 @@
 
 namespace drex::agent {
 
+enum class SchedulingControlGranularity {
+    kNone,
+    kCommandQueue,
+    kProcess,
+};
+
+// Describes what an execution backend can actually control. These capabilities
+// are published with executable accelerator inventory so placement and
+// operators do not confuse weighted scheduling with hardware isolation.
+struct SchedulingBackendCapabilities {
+    std::string backend;
+    std::string policy;
+    std::string domain;
+    SchedulingControlGranularity granularity{
+        SchedulingControlGranularity::kNone};
+    bool weighted_sharing{false};
+    bool work_conserving{false};
+    bool preemptive{false};
+    bool compute_isolation{false};
+    bool memory_isolation{false};
+    bool device_isolation{false};
+    std::size_t maximum_accelerators_per_node{0};
+};
+
 struct AssignedComputeResource {
     std::string resource_id;
     resource::ComputeKind kind{resource::ComputeKind::kCustom};
+    // This v1 field is a backend-defined logical scheduling share. It is not
+    // necessarily an absolute device-utilization limit.
     std::uint32_t utilization_percent{0};
 };
 
@@ -47,6 +74,40 @@ class ValidatedSchedulingRequest {
 struct SchedulingLaunchConfig {
     std::map<std::string, std::string> environment;
     std::vector<std::filesystem::path> prepend_library_paths;
+};
+
+struct SchedulingRuntimeWorkload {
+    std::string task_id;
+    std::string allocation_id;
+    std::int64_t process_id{0};
+    std::vector<AssignedComputeResource> compute_resources;
+};
+
+struct SchedulingRuntimeUpdate {
+    std::string task_id;
+    std::string allocation_id;
+    std::uint64_t revision{0};
+    std::string resource_id;
+    std::uint32_t utilization_percent{0};
+};
+
+enum class SchedulingRuntimeUpdateDisposition {
+    kApplied,
+    kRejected,
+    kUnavailable,
+};
+
+struct SchedulingRuntimeUpdateResult {
+    SchedulingRuntimeUpdateDisposition disposition{
+        SchedulingRuntimeUpdateDisposition::kRejected};
+    std::string error;
+
+    [[nodiscard]] bool ok() const;
+    [[nodiscard]] bool retryable() const;
+
+    static SchedulingRuntimeUpdateResult Applied();
+    static SchedulingRuntimeUpdateResult Rejected(std::string error);
+    static SchedulingRuntimeUpdateResult Unavailable(std::string error);
 };
 
 enum class SchedulingPreparationDisposition {
@@ -83,6 +144,9 @@ class SchedulingBackend {
     virtual ~SchedulingBackend() = default;
 
     [[nodiscard]] virtual std::string_view Name() const = 0;
+    [[nodiscard]] virtual SchedulingBackendCapabilities Capabilities() const {
+        return {};
+    }
 
     // Refresh may perform blocking backend I/O and is reserved for the
     // background health monitor. It converts probe exceptions into a cached
@@ -90,6 +154,12 @@ class SchedulingBackend {
     [[nodiscard]] std::string RefreshReadiness();
     [[nodiscard]] std::string ReadinessError() const;
     [[nodiscard]] virtual SchedulingPreparationResult Prepare(const ValidatedSchedulingRequest &request) const = 0;
+    virtual void TrackRuntimeWorkload(
+        const SchedulingRuntimeWorkload &workload) const;
+    virtual void ForgetRuntimeWorkload(
+        std::string_view allocation_id) const;
+    [[nodiscard]] virtual SchedulingRuntimeUpdateResult UpdateRuntimeShare(
+        const SchedulingRuntimeUpdate &update) const;
 
   protected:
     [[nodiscard]] virtual std::string ProbeReadiness() = 0;

@@ -5,7 +5,7 @@
 `drex-client` is the user-facing bRPC client for the global Controller. A
 Client can run on a different host from every device Agent. It never chooses or
 contacts a device node directly: the Controller selects a healthy Agent, and
-that Agent pulls the launch or cancellation command.
+that Agent pulls launch, runtime-share, and cancellation commands.
 
 All commands accept `--controller_address`, `--rpc_timeout_ms`,
 `--rpc_max_retry`, and `--output`. The default Controller address is
@@ -39,8 +39,8 @@ the public protobuf API directly.
 
 The current CLI exposes only CPU and node-memory requests, and both values must
 be positive so the Agent can enforce them with cpuset and `memory.max`. The
-control protocol and opt-in XSched Agent composition already represent GPU
-requirements; a future CLI change will expose those and other compute or
+control protocol and opt-in XSched CUDA UP Agent composition already represent
+GPU requirements; a future CLI change will expose those and other compute or
 network requests.
 
 Task IDs contain at most 255 encoded bytes and make submission retries
@@ -86,6 +86,35 @@ not form a transactional snapshot when pool membership changes concurrently.
 The Controller can return fewer records than requested to keep a serialized
 response within 8 MiB, so clients must follow the token rather than infer the
 last page from its record count.
+
+## Runtime compute share
+
+Change the logical scheduling share of a running accelerator allocation:
+
+```bash
+drex-client share \
+  --controller_address=10.0.0.10:8070 \
+  --task_id=gpu-job-42 \
+  --compute_share=70 \
+  --resource_id=gpu:GPU-uuid \
+  --expected_revision=3
+```
+
+`--compute_share` is required and accepts 1 through 100. `--resource_id` may be
+omitted when the task owns exactly one non-CPU resource; it is required to
+disambiguate several accelerator allocations. `--expected_revision` is an
+optional optimistic-concurrency guard. Use the latest
+`compute_share_update.revision` returned by `get`, `tasks`, or the preceding
+`share` call; zero disables the guard.
+
+The response normally reports a pending revision because the Controller must
+deliver the change to the owning Agent. Later `get` or `tasks` calls expose
+`PENDING`, `APPLIED`, `REJECTED`, or `SUPERSEDED`, together with the previous
+and target values and a diagnostic. An applied update changes the active
+allocation shown in the task table. A rejected update leaves the task running
+with its previous share. The meaning is backend-defined: XSched UP treats it as
+a work-conserving relative XQueue weight, not an absolute GPU utilization cap.
+JSON is the authoritative machine-readable update state.
 
 ## Query, cancel, and wait
 
@@ -138,8 +167,14 @@ the truncation marker directs operators to JSON whenever the complete value is
 required.
 In the node panel, `CAPACITY` is the Agent's host CPU-core and memory capacity;
 `DEVICES` counts its published heterogeneous compute-resource descriptors, such
-as `CPU x1, GPU x1`. Device models, profiles, tiers, capacities, and resource
-IDs remain available in JSON rather than being compressed into the table.
+as `CPU x1, GPU x1`. When executable accelerator inventory carries DReX control
+labels, a secondary `accelerator` line summarizes the backend, policy, share
+type, granularity, and absence of hardware isolation. Task details similarly
+show each accelerator's allocated logical compute share, such as `GPU=40/100`.
+Device models, profiles, tiers, capacities, resource IDs, and the exact
+capability-label map remain available in JSON rather than being compressed into
+the table. Automation must use those labels instead of parsing the presentation
+text.
 
 Diagnostics go to standard error. The command exit statuses are stable for
 scripting:

@@ -3,9 +3,9 @@
 ## Responsibility
 
 `LocalProcessExecutor` is the node-local implementation boundary behind
-`NodeCommandExecutor`. It accepts only Controller launch and cancellation
-commands that have already crossed the Agent command-pull channel. It never
-builds or invokes a shell command.
+`NodeCommandExecutor`. It accepts only Controller launch, runtime compute-share,
+and cancellation commands that have already crossed the Agent command-pull
+channel. It never builds or invokes a shell command.
 
 Before launch it:
 
@@ -25,6 +25,19 @@ Before launch it:
 The child environment starts from the Agent environment. Task values override
 inherited values, and scheduling-backend values override task values so a task
 cannot silently replace allocation-derived scheduler settings.
+
+After a scheduled child starts, the executor records its PID and assigned
+compute resources with the backend. A runtime share command must match the
+active task, allocation, lease generation, and assigned resource. Positive
+revisions are monotonic; replaying an identical revision succeeds without a
+second backend call, while stale or conflicting values fail closed. The
+backend call occurs outside the executor state lock so a slow node scheduler
+does not block process reaping. A command at or after the local lease deadline
+is rejected before the backend call. If post-launch runtime tracking throws,
+the child remains correctly recorded as running, the reaper retries tracking,
+and share updates remain retryable until tracking recovers. Tracking removal is
+attempted only after process and cgroup cleanup completes; backend exceptions
+are contained and retried without terminating the reaper thread.
 
 ## Process lifecycle
 
@@ -67,20 +80,23 @@ process.
 ## Current boundary
 
 The executor applies environment produced by any `SchedulingBackend`, including
-the XSched CUDA adapter. Exit observers can reject an event handoff and receive
-it again while the executor remains active. `DurableTaskResultOutbox` uses that
-contract to accept events only after local persistence. The opt-in
+the XSched CUDA UP adapter. Exit observers can reject an event handoff and
+receive it again while the executor remains active. `DurableTaskResultOutbox`
+uses that contract to accept events only after local persistence. The opt-in
 `drex-agent` composition rejects compute allocations beyond CPU unless the
-XSched CUDA backend is explicitly configured. Pure CPU allocations bypass that
-backend. A permanent GPU launch validation error is acknowledged as rejected,
-while temporary XSched unavailability leaves the launch command unacknowledged
-for redelivery. Unenforced network allocations are always rejected.
+XSched CUDA UP backend is explicitly configured. Pure CPU allocations bypass
+that backend. A permanent GPU launch validation error is acknowledged as
+rejected, while temporary XSched unavailability leaves the launch command
+unacknowledged for redelivery. Runtime share updates use the same retry behavior
+when XSched is temporarily unavailable. Unenforced network allocations are
+always rejected.
 
 The cgroup v2 implementation is covered by an unprivileged filesystem-adapter
 test; deployment startup performs the real kernel capability probe. Physical
-GPU acceptance testing remains pending. Process credential separation,
-filesystem namespaces,
-seccomp, device-node isolation, output capture, workspace provisioning, and
-authentication are not implemented. A workload running with the Agent's own
+GPU acceptance testing remains pending. XSched UP supplies work-conserving
+command-queue weights, not GPU compute or memory isolation. Process credential
+separation, filesystem namespaces, seccomp, device-node isolation, output
+capture, workspace provisioning, and authentication are not implemented. A
+workload running with the Agent's own
 privileges is therefore outside the threat model; this resource boundary must
 not yet be presented as an untrusted multi-tenant sandbox.

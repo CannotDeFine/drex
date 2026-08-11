@@ -4,6 +4,7 @@
 #include "controller/placement_policy.h"
 
 #include <algorithm>
+#include <limits>
 #include <string_view>
 #include <utility>
 
@@ -301,7 +302,7 @@ Status ResourceController::ValidateNode(const NodeDescriptor &node, const std::s
                 "compute resource metadata exceeds its field or node budget");
         }
         if (resource.capacity.utilization_percent == 0 || resource.capacity.utilization_percent > 100) {
-            return Status::Error(StatusCode::kInvalidArgument, "compute utilization capacity must be between 1 and 100");
+            return Status::Error(StatusCode::kInvalidArgument, "compute scheduling-share capacity must be between 1 and 100");
         }
     }
 
@@ -439,7 +440,7 @@ Status ResourceController::ValidateTask(const TaskSpec &task) {
                 "compute requirement metadata exceeds its field or task budget");
         }
         if (resource.utilization_percent == 0 || resource.utilization_percent > 100) {
-            return Status::Error(StatusCode::kInvalidArgument, "compute utilization must be between 1 and 100");
+            return Status::Error(StatusCode::kInvalidArgument, "compute scheduling share must be between 1 and 100");
         }
     }
 
@@ -933,6 +934,18 @@ AllocationResult ResourceController::Allocate(const std::string &task_id, std::c
     return {Status::Ok(), std::move(allocation)};
 }
 
+void ResourceController::SupersedePendingComputeShareUpdate(
+    TaskRecord *task, std::string message) {
+    if (!task->compute_share_update.has_value() ||
+        task->compute_share_update->state !=
+            TaskComputeShareUpdateState::kPending) {
+        return;
+    }
+    task->compute_share_update->state =
+        TaskComputeShareUpdateState::kSuperseded;
+    task->compute_share_update->message = std::move(message);
+}
+
 void ResourceController::ReleaseAllocation(TaskRecord *task) {
     if (!task->allocation.has_value()) {
         return;
@@ -952,7 +965,20 @@ void ResourceController::ReleaseAllocation(TaskRecord *task) {
             }
             resource->second.used.memory_bytes -= allocation_resource.memory_bytes;
             resource->second.used.compute_units -= allocation_resource.compute_units;
-            resource->second.used.utilization_percent -= allocation_resource.utilization_percent;
+            std::uint32_t reserved_share =
+                allocation_resource.utilization_percent;
+            if (task->compute_share_update.has_value()) {
+                const auto &update = *task->compute_share_update;
+                if (update.state == TaskComputeShareUpdateState::kPending &&
+                    update.resource_id == allocation_resource.resource_id &&
+                    update.target_utilization_percent >
+                        update.previous_utilization_percent) {
+                    reserved_share +=
+                        update.target_utilization_percent -
+                        update.previous_utilization_percent;
+                }
+            }
+            resource->second.used.utilization_percent -= reserved_share;
         }
         if (allocation.network.has_value()) {
             auto channel = node->second.network_channels.find(allocation.network->channel_id);
@@ -963,6 +989,8 @@ void ResourceController::ReleaseAllocation(TaskRecord *task) {
     }
     task->last_allocation = allocation;
     task->allocation.reset();
+    SupersedePendingComputeShareUpdate(
+        task, "allocation ended before compute-share update completed");
 }
 
 Status ResourceController::FinishTask(TaskRecord *task, TaskState state, std::string message) {
@@ -1127,6 +1155,255 @@ Status ResourceController::CancelTask(TaskCancellationRequest request) {
                       std::move(request.message));
 }
 
+TaskComputeShareUpdateResult
+ResourceController::StageTaskComputeShareUpdate(
+    const TaskComputeShareUpdateRequest &request, TimePoint now) {
+    if (!IsBoundedIdentifier(request.task_id) ||
+        !IsBoundedOptionalIdentifier(request.resource_id) ||
+        request.utilization_percent == 0 ||
+        request.utilization_percent > 100) {
+        return {Status::Error(
+                    StatusCode::kInvalidArgument,
+                    "task_id, optional resource_id, and scheduling share 1..100 are required"),
+                std::nullopt, false};
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto task = tasks_.find(request.task_id);
+    if (task == tasks_.end()) {
+        return {Status::Error(StatusCode::kNotFound,
+                              "task is not submitted"),
+                std::nullopt, false};
+    }
+    if (task->second.state != TaskState::kRunning ||
+        !task->second.allocation.has_value()) {
+        return {Status::Error(
+                    StatusCode::kFailedPrecondition,
+                    "compute share can be changed only for a running task"),
+                std::nullopt, false};
+    }
+    if (now >= task->second.allocation->lease.expires_at) {
+        FinishTask(
+            &task->second, TaskState::kExpired,
+            "allocation lease expired before compute-share request");
+        return {Status::Error(StatusCode::kFailedPrecondition,
+                              "allocation lease has expired"),
+                std::nullopt, false};
+    }
+
+    Allocation &allocation = *task->second.allocation;
+    auto selected = allocation.compute_resources.end();
+    for (auto resource = allocation.compute_resources.begin();
+         resource != allocation.compute_resources.end(); ++resource) {
+        if (resource->kind == ComputeKind::kCpu ||
+            (!request.resource_id.empty() &&
+             resource->resource_id != request.resource_id)) {
+            continue;
+        }
+        if (selected != allocation.compute_resources.end()) {
+            return {Status::Error(
+                        StatusCode::kInvalidArgument,
+                        "resource_id is required when a task owns multiple accelerator resources"),
+                    std::nullopt, false};
+        }
+        selected = resource;
+    }
+    if (selected == allocation.compute_resources.end()) {
+        return {Status::Error(
+                    StatusCode::kNotFound,
+                    "task does not own the requested accelerator resource"),
+                std::nullopt, false};
+    }
+
+    if (task->second.compute_share_update.has_value() &&
+        task->second.compute_share_update->state ==
+            TaskComputeShareUpdateState::kPending) {
+        const auto &pending = *task->second.compute_share_update;
+        const bool same_resource =
+            selected->resource_id == pending.resource_id;
+        if (same_resource &&
+            request.utilization_percent ==
+                pending.target_utilization_percent) {
+            return {Status::Ok(), pending, false};
+        }
+        return {Status::Error(
+                    StatusCode::kFailedPrecondition,
+                    "task already has a pending compute-share update"),
+                std::nullopt, false};
+    }
+
+    const std::uint64_t latest_revision =
+        task->second.compute_share_update.has_value()
+            ? task->second.compute_share_update->revision
+            : 0;
+    if (request.expected_revision != 0 &&
+        request.expected_revision != latest_revision) {
+        return {Status::Error(
+                    StatusCode::kFailedPrecondition,
+                    "expected compute-share revision does not match"),
+                std::nullopt, false};
+    }
+
+    if (next_compute_share_update_revision_ ==
+        std::numeric_limits<std::uint64_t>::max()) {
+        return {Status::Error(
+                    StatusCode::kResourceExhausted,
+                    "compute-share update revision space is exhausted"),
+                std::nullopt, false};
+    }
+    TaskComputeShareUpdate update;
+    update.revision = next_compute_share_update_revision_++;
+    update.allocation_id = allocation.allocation_id;
+    update.lease_generation = allocation.lease.generation;
+    update.resource_id = selected->resource_id;
+    update.previous_utilization_percent =
+        selected->utilization_percent;
+    update.target_utilization_percent = request.utilization_percent;
+
+    if (update.target_utilization_percent ==
+        update.previous_utilization_percent) {
+        update.state = TaskComputeShareUpdateState::kApplied;
+        update.message = "compute scheduling share is already applied";
+        task->second.compute_share_update = update;
+        return {Status::Ok(), std::move(update), false};
+    }
+
+    auto node = nodes_.find(allocation.node_id);
+    if (node == nodes_.end()) {
+        return {Status::Error(StatusCode::kFailedPrecondition,
+                              "allocated node is unavailable"),
+                std::nullopt, false};
+    }
+    auto resource = node->second.compute_resources.find(selected->resource_id);
+    if (resource == node->second.compute_resources.end()) {
+        return {Status::Error(
+                    StatusCode::kFailedPrecondition,
+                    "allocated compute resource is unavailable"),
+                std::nullopt, false};
+    }
+    if (update.target_utilization_percent >
+        update.previous_utilization_percent) {
+        const std::uint32_t increase =
+            update.target_utilization_percent -
+            update.previous_utilization_percent;
+        if (WouldExceed(
+                resource->second.descriptor.capacity.utilization_percent,
+                resource->second.used.utilization_percent, increase)) {
+            return {Status::Error(
+                        StatusCode::kResourceExhausted,
+                        "requested compute scheduling share exceeds available capacity"),
+                    std::nullopt, false};
+        }
+        resource->second.used.utilization_percent += increase;
+    }
+
+    task->second.compute_share_update = update;
+    return {Status::Ok(), std::move(update), true};
+}
+
+Status ResourceController::ResolveTaskComputeShareUpdate(
+    const std::string &task_id, const std::string &allocation_id,
+    std::uint64_t revision, bool applied, TimePoint now,
+    std::string message) {
+    if (!IsBoundedIdentifier(task_id) ||
+        !IsBoundedIdentifier(allocation_id) || revision == 0 ||
+        !IsBoundedDiagnostic(message)) {
+        return Status::Error(
+            StatusCode::kInvalidArgument,
+            "task, allocation, revision, and bounded update diagnostic are required");
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto task = tasks_.find(task_id);
+    if (task == tasks_.end()) {
+        return Status::Error(StatusCode::kNotFound,
+                             "task is not submitted");
+    }
+    if (!task->second.compute_share_update.has_value() ||
+        task->second.compute_share_update->revision != revision ||
+        task->second.compute_share_update->allocation_id != allocation_id) {
+        return Status::Error(StatusCode::kFailedPrecondition,
+                             "compute-share update is not current");
+    }
+
+    TaskComputeShareUpdate &update =
+        *task->second.compute_share_update;
+    if (update.state == TaskComputeShareUpdateState::kSuperseded) {
+        return Status::Ok();
+    }
+    if (update.state != TaskComputeShareUpdateState::kPending) {
+        const bool outcome_matches =
+            (applied && update.state ==
+                            TaskComputeShareUpdateState::kApplied) ||
+            (!applied && update.state ==
+                             TaskComputeShareUpdateState::kRejected);
+        return outcome_matches
+                   ? Status::Ok()
+                   : Status::Error(
+                         StatusCode::kFailedPrecondition,
+                         "compute-share update outcome conflicts with its resolved state");
+    }
+    if (!task->second.allocation.has_value() ||
+        task->second.allocation->allocation_id != allocation_id) {
+        update.state = TaskComputeShareUpdateState::kSuperseded;
+        update.message = "allocation ended before compute-share update acknowledgement";
+        return Status::Ok();
+    }
+    if (now >= task->second.allocation->lease.expires_at) {
+        return FinishTask(
+            &task->second, TaskState::kExpired,
+            "allocation lease expired before compute-share acknowledgement");
+    }
+
+    Allocation &allocation = *task->second.allocation;
+    auto allocation_resource = std::find_if(
+        allocation.compute_resources.begin(),
+        allocation.compute_resources.end(), [&update](const auto &resource) {
+            return resource.resource_id == update.resource_id;
+        });
+    auto node = nodes_.find(allocation.node_id);
+    if (allocation_resource == allocation.compute_resources.end() ||
+        node == nodes_.end()) {
+        return Status::Error(
+            StatusCode::kFailedPrecondition,
+            "active allocation no longer contains the updated resource");
+    }
+    auto resource = node->second.compute_resources.find(update.resource_id);
+    if (resource == node->second.compute_resources.end()) {
+        return Status::Error(
+            StatusCode::kFailedPrecondition,
+            "allocated compute resource is unavailable");
+    }
+
+    if (applied) {
+        if (update.target_utilization_percent <
+            update.previous_utilization_percent) {
+            const std::uint32_t decrease =
+                update.previous_utilization_percent -
+                update.target_utilization_percent;
+            resource->second.used.utilization_percent -= decrease;
+        }
+        allocation_resource->utilization_percent =
+            update.target_utilization_percent;
+        update.state = TaskComputeShareUpdateState::kApplied;
+        update.message = message.empty()
+                             ? "compute scheduling share updated"
+                             : std::move(message);
+    } else {
+        if (update.target_utilization_percent >
+            update.previous_utilization_percent) {
+            resource->second.used.utilization_percent -=
+                update.target_utilization_percent -
+                update.previous_utilization_percent;
+        }
+        update.state = TaskComputeShareUpdateState::kRejected;
+        update.message = message.empty()
+                             ? "compute scheduling share update rejected"
+                             : std::move(message);
+    }
+    return Status::Ok();
+}
+
 std::size_t ResourceController::ExpireLeases(TimePoint now) {
     std::lock_guard<std::mutex> lock(mutex_);
     std::size_t expired_count = 0;
@@ -1233,7 +1510,7 @@ TaskSnapshot ResourceController::MakeTaskSnapshot(const TaskRecord &task) {
     return TaskSnapshot{task.spec, task.state, task.allocation,
                         task.last_allocation,
                         task.last_allocation_generation, task.lease_duration,
-                        task.status_message};
+                        task.status_message, task.compute_share_update};
 }
 
 } // namespace drex::controller

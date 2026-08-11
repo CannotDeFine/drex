@@ -8,8 +8,19 @@
 namespace drex::controller {
 namespace {
 
-std::string CommandId(NodeCommandKind kind, const Allocation &allocation) {
-    const char *prefix = kind == NodeCommandKind::kLaunchTask ? "command-launch-" : "command-cancel-";
+std::string CommandId(
+    NodeCommandKind kind, const Allocation &allocation,
+    const std::optional<TaskComputeShareUpdate> &compute_share_update =
+        std::nullopt) {
+    if (kind == NodeCommandKind::kUpdateComputeShare) {
+        return "command-share-" + allocation.allocation_id + "-" +
+               std::to_string(compute_share_update.has_value()
+                                  ? compute_share_update->revision
+                                  : 0);
+    }
+    const char *prefix = kind == NodeCommandKind::kLaunchTask
+                             ? "command-launch-"
+                             : "command-cancel-";
     return prefix + allocation.allocation_id + "-" +
            std::to_string(allocation.lease.generation);
 }
@@ -30,18 +41,29 @@ NodeCommandQueue::NodeCommandQueue(std::size_t max_completed_commands)
 void NodeCommandQueue::EnqueueLaunch(const Allocation &allocation,
                                      const ProcessSpec &process,
                                      const std::string &agent_instance_id) {
-    Enqueue(NodeCommandKind::kLaunchTask, allocation, process, agent_instance_id);
+    Enqueue(NodeCommandKind::kLaunchTask, allocation, process, std::nullopt,
+            agent_instance_id);
 }
 
 void NodeCommandQueue::EnqueueCancel(const Allocation &allocation,
                                      const std::string &agent_instance_id) {
-    Enqueue(NodeCommandKind::kCancelTask, allocation, {}, agent_instance_id);
+    Enqueue(NodeCommandKind::kCancelTask, allocation, {}, std::nullopt,
+            agent_instance_id);
+}
+
+void NodeCommandQueue::EnqueueComputeShareUpdate(
+    const Allocation &allocation, const TaskComputeShareUpdate &update,
+    const std::string &agent_instance_id) {
+    Enqueue(NodeCommandKind::kUpdateComputeShare, allocation, {}, update,
+            agent_instance_id);
 }
 
 void NodeCommandQueue::Enqueue(NodeCommandKind kind, const Allocation &allocation,
                                const ProcessSpec &process,
+                               std::optional<TaskComputeShareUpdate> compute_share_update,
                                const std::string &agent_instance_id) {
-    const std::string command_id = CommandId(kind, allocation);
+    const std::string command_id =
+        CommandId(kind, allocation, compute_share_update);
     std::lock_guard<bthread::Mutex> lock(mutex_);
     if (known_command_ids_.find(command_id) != known_command_ids_.end()) {
         return;
@@ -86,6 +108,7 @@ void NodeCommandQueue::Enqueue(NodeCommandKind kind, const Allocation &allocatio
     command.kind = kind;
     command.allocation = allocation;
     command.process = process;
+    command.compute_share_update = std::move(compute_share_update);
     if (next_sequence != std::numeric_limits<std::uint64_t>::max()) {
         ++next_sequence;
     }

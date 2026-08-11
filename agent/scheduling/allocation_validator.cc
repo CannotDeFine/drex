@@ -163,7 +163,7 @@ AllocationValidationResult NodeAllocationValidator::Validate(const api::Allocati
         }
         if (input.utilization_percent() == 0 || input.utilization_percent() > 100) {
             return AllocationValidationResult::Failure(
-                "allocated compute utilization must be between 1 and 100 percent");
+                "allocated compute scheduling share must be between 1 and 100");
         }
         resource::ComputeTier tier;
         if (!ParseComputeTier(input.tier(), &tier)) {

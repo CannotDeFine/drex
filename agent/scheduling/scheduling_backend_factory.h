@@ -15,6 +15,7 @@ struct SchedulingBackendConfiguration {
     std::filesystem::path xsched_library_directory;
     std::string xsched_server_address{"127.0.0.1:50000"};
     std::int32_t xsched_probe_timeout_ms{1'000};
+    std::int64_t xsched_up_timeslice_us{5'000};
 
     // Tests and alternate compositions may provide their own probe. Production
     // composition creates a bRPC HTTP probe when this is null.

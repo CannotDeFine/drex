@@ -16,6 +16,7 @@ service ControllerService {
     rpc GetTask(GetTaskRequest) returns (GetTaskResponse);
     rpc ListTasks(ListTasksRequest) returns (ListTasksResponse);
     rpc CancelTask(CancelTaskRequest) returns (CancelTaskResponse);
+    rpc UpdateTaskComputeShare(UpdateTaskComputeShareRequest) returns (UpdateTaskComputeShareResponse);
     rpc RenewLease(RenewLeaseRequest) returns (RenewLeaseResponse);
     rpc ReportTaskState(ReportTaskStateRequest) returns (ReportTaskStateResponse);
     rpc PollNodeCommands(PollNodeCommandsRequest) returns (PollNodeCommandsResponse);
@@ -98,6 +99,16 @@ enum TaskStateReportDisposition {
     TASK_STATE_REPORT_DISPOSITION_SUPERSEDED = 3;
 }
 
+// Tracks the latest asynchronous runtime scheduling-share update. Controller
+// accounting remains conservative while an update is pending.
+enum TaskComputeShareUpdateState {
+    TASK_COMPUTE_SHARE_UPDATE_STATE_UNSPECIFIED = 0;
+    TASK_COMPUTE_SHARE_UPDATE_STATE_PENDING = 1;
+    TASK_COMPUTE_SHARE_UPDATE_STATE_APPLIED = 2;
+    TASK_COMPUTE_SHARE_UPDATE_STATE_REJECTED = 3;
+    TASK_COMPUTE_SHARE_UPDATE_STATE_SUPERSEDED = 4;
+}
+
 message AgentEndpoint {
     string host = 1;
     uint32 port = 2;
@@ -106,6 +117,8 @@ message AgentEndpoint {
 message ComputeCapacity {
     uint64 memory_bytes = 1;
     uint32 compute_units = 2;
+    // Logical scheduling-share capacity. A backend may implement this as a
+    // work-conserving relative weight rather than an absolute utilization cap.
     uint32 utilization_percent = 3;
 }
 
@@ -168,6 +181,8 @@ message ComputeRequirement {
     map<string, string> required_labels = 6;
     uint64 memory_bytes = 7;
     uint32 compute_units = 8;
+    // Requested scheduling share from 1 through 100. For XSched UP this is a
+    // per-XQueue relative weight, not hardware or security isolation.
     uint32 utilization_percent = 9;
 }
 
@@ -208,6 +223,8 @@ message ComputeAllocation {
     ComputeTier tier = 5;
     uint64 memory_bytes = 6;
     uint32 compute_units = 7;
+    // Reserved logical share. Enforcement semantics are advertised by the
+    // selected resource's drex.control.* and drex.isolation.* labels.
     uint32 utilization_percent = 8;
 }
 
@@ -256,6 +273,17 @@ message TaskRecord {
     Allocation allocation = 3;
     string status_message = 4;
     TaskPlacement placement = 5;
+    TaskComputeShareUpdate compute_share_update = 6;
+}
+
+message TaskComputeShareUpdate {
+    uint64 revision = 1;
+    string allocation_id = 2;
+    string resource_id = 3;
+    uint32 previous_utilization_percent = 4;
+    uint32 target_utilization_percent = 5;
+    TaskComputeShareUpdateState state = 6;
+    string message = 7;
 }
 
 message RegisterNodeRequest {
@@ -333,6 +361,21 @@ message CancelTaskResponse {
     TaskRecord task = 1;
 }
 
+message UpdateTaskComputeShareRequest {
+    string task_id = 1;
+    // Empty selects the task's only non-CPU allocation. A resource ID is
+    // required when the task owns more than one accelerator allocation.
+    string resource_id = 2;
+    uint32 utilization_percent = 3;
+    // Zero disables optimistic-concurrency checking. A nonzero value must
+    // match the latest update revision visible in TaskRecord.
+    uint64 expected_revision = 4;
+}
+
+message UpdateTaskComputeShareResponse {
+    TaskRecord task = 1;
+}
+
 message RenewLeaseRequest {
     string task_id = 1;
     uint64 lease_generation = 2;
@@ -367,6 +410,15 @@ message CancelTaskCommand {
     uint64 lease_generation = 3;
 }
 
+message UpdateTaskComputeShareCommand {
+    string task_id = 1;
+    string allocation_id = 2;
+    uint64 lease_generation = 3;
+    uint64 revision = 4;
+    string resource_id = 5;
+    uint32 utilization_percent = 6;
+}
+
 message NodeCommand {
     string command_id = 1;
     uint64 sequence = 2;
@@ -375,6 +427,7 @@ message NodeCommand {
     oneof payload {
         LaunchTaskCommand launch_task = 10;
         CancelTaskCommand cancel_task = 11;
+        UpdateTaskComputeShareCommand update_compute_share = 12;
     }
 }
 

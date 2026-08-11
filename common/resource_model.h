@@ -35,6 +35,8 @@ enum class NetworkKind {
 struct ComputeCapacity {
     std::uint64_t memory_bytes{0};
     std::uint32_t compute_units{0};
+    // Logical scheduling-share capacity. Enforcement semantics are published
+    // by the active device backend.
     std::uint32_t utilization_percent{100};
 };
 

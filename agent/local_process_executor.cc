@@ -15,6 +15,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -59,6 +60,11 @@ struct ChildProcess {
     std::uint64_t lease_generation{0};
     std::chrono::steady_clock::time_point lease_expiry;
     std::string process_spec;
+    std::vector<AssignedComputeResource> compute_resources;
+    std::uint64_t scheduling_revision{0};
+    bool runtime_tracking_required{false};
+    bool runtime_tracking_pending{false};
+    std::string runtime_tracking_error;
     bool running{true};
     bool finished{false};
     int wait_status{0};
@@ -66,6 +72,12 @@ struct ChildProcess {
     std::string isolation_error;
     TerminationReason termination_reason{TerminationReason::kNone};
 };
+
+SchedulingRuntimeWorkload RuntimeWorkload(const ChildProcess &process) {
+    return {process.task_id, process.allocation_id,
+            static_cast<std::int64_t>(process.pid),
+            process.compute_resources};
+}
 
 struct PreparedProcess {
     std::filesystem::path executable;
@@ -529,6 +541,13 @@ class LocalProcessExecutor::Impl {
         process.lease_generation = launch.allocation().lease().generation();
         process.lease_expiry = local_lease_expiry;
         process.process_spec = ProcessFingerprint(launch.process());
+        process.compute_resources = validation.request->compute_resources();
+        process.runtime_tracking_required = requires_scheduling_backend;
+        process.runtime_tracking_pending = requires_scheduling_backend;
+        if (requires_scheduling_backend) {
+            process.runtime_tracking_error =
+                "runtime scheduling tracking is pending";
+        }
         process.isolation = std::move(isolation.isolation);
         processes_.emplace(process.allocation_id, std::move(process));
         wakeup_.notify_all();
@@ -592,6 +611,115 @@ class LocalProcessExecutor::Impl {
                 process->second.isolation_error);
         }
         return CommandExecutionResult::Applied("workload process group stopped");
+    }
+
+    CommandExecutionResult UpdateComputeShare(
+        const api::UpdateTaskComputeShareCommand &update) {
+        if (update.task_id().empty() || update.allocation_id().empty() ||
+            update.lease_generation() == 0 || update.revision() == 0 ||
+            update.resource_id().empty() ||
+            update.utilization_percent() == 0 ||
+            update.utilization_percent() > 100) {
+            return CommandExecutionResult::Rejected(
+                "runtime compute-share update is incomplete or invalid");
+        }
+        if (options_.scheduling_backend == nullptr) {
+            return CommandExecutionResult::Rejected(
+                "runtime compute-share update requires a scheduling backend");
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto process = processes_.find(update.allocation_id());
+            if (process == processes_.end() || !process->second.running) {
+                return CommandExecutionResult::Rejected(
+                    "allocation process is no longer running");
+            }
+            if (process->second.task_id != update.task_id() ||
+                process->second.lease_generation !=
+                    update.lease_generation()) {
+                return CommandExecutionResult::Rejected(
+                    "runtime compute-share update does not match the local allocation process");
+            }
+            if (process->second.termination_reason !=
+                    TerminationReason::kNone ||
+                options_.monotonic_now() >=
+                    process->second.lease_expiry) {
+                return CommandExecutionResult::Rejected(
+                    "runtime compute-share update arrived after the local allocation lease expired or stopped");
+            }
+            if (process->second.runtime_tracking_pending) {
+                return CommandExecutionResult::Retryable(
+                    "runtime scheduling tracking is not ready: " +
+                    process->second.runtime_tracking_error);
+            }
+            const auto resource = std::find_if(
+                process->second.compute_resources.begin(),
+                process->second.compute_resources.end(),
+                [&update](const auto &candidate) {
+                    return candidate.resource_id == update.resource_id() &&
+                           candidate.kind != resource::ComputeKind::kCpu;
+                });
+            if (resource == process->second.compute_resources.end()) {
+                return CommandExecutionResult::Rejected(
+                    "runtime compute-share update references an unassigned accelerator resource");
+            }
+            if (update.revision() <
+                    process->second.scheduling_revision ||
+                (update.revision() ==
+                     process->second.scheduling_revision &&
+                 update.utilization_percent() !=
+                     resource->utilization_percent)) {
+                return CommandExecutionResult::Rejected(
+                    "runtime compute-share update is stale or conflicting");
+            }
+            if (update.revision() ==
+                process->second.scheduling_revision) {
+                return CommandExecutionResult::Applied(
+                    "runtime compute scheduling share was already applied");
+            }
+        }
+
+        SchedulingRuntimeUpdateResult result;
+        try {
+            result = options_.scheduling_backend->UpdateRuntimeShare(
+                {update.task_id(), update.allocation_id(),
+                 update.revision(), update.resource_id(),
+                 update.utilization_percent()});
+        } catch (const std::exception &error) {
+            return CommandExecutionResult::Retryable(
+                "runtime scheduling update threw an exception: " +
+                std::string(error.what()));
+        } catch (...) {
+            return CommandExecutionResult::Retryable(
+                "runtime scheduling update threw an unknown exception");
+        }
+        if (!result.ok()) {
+            return result.retryable()
+                       ? CommandExecutionResult::Retryable(
+                             std::move(result.error))
+                       : CommandExecutionResult::Rejected(
+                             std::move(result.error));
+        }
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto process = processes_.find(update.allocation_id());
+        if (process != processes_.end() && process->second.running &&
+            process->second.task_id == update.task_id()) {
+            const auto resource = std::find_if(
+                process->second.compute_resources.begin(),
+                process->second.compute_resources.end(),
+                [&update](const auto &candidate) {
+                    return candidate.resource_id == update.resource_id();
+                });
+            if (resource != process->second.compute_resources.end()) {
+                resource->utilization_percent =
+                    update.utilization_percent();
+            }
+            process->second.scheduling_revision = update.revision();
+        }
+        return CommandExecutionResult::Applied(
+            "runtime compute scheduling share updated");
     }
 
     LocalProcessExecutorSnapshot Snapshot() const {
@@ -781,6 +909,7 @@ class LocalProcessExecutor::Impl {
         while (!stop_requested_ || HasUnfinishedProcess()) {
             const auto now = options_.monotonic_now();
             std::vector<std::pair<std::string, pid_t>> running;
+            std::vector<SchedulingRuntimeWorkload> pending_runtime_tracks;
             for (auto &[allocation_id, process] : processes_) {
                 if (process.running &&
                     process.termination_reason == TerminationReason::kNone &&
@@ -792,9 +921,26 @@ class LocalProcessExecutor::Impl {
                 }
                 if (process.running) {
                     running.emplace_back(allocation_id, process.pid);
+                    if (process.runtime_tracking_pending) {
+                        pending_runtime_tracks.push_back(
+                            RuntimeWorkload(process));
+                    }
                 }
             }
             lock.unlock();
+
+            std::vector<std::string> completed_runtime_tracks;
+            if (options_.scheduling_backend != nullptr) {
+                for (const auto &workload : pending_runtime_tracks) {
+                    try {
+                        options_.scheduling_backend->TrackRuntimeWorkload(
+                            workload);
+                        completed_runtime_tracks.push_back(
+                            workload.allocation_id);
+                    } catch (...) {
+                    }
+                }
+            }
 
             std::vector<std::pair<std::string, int>> exited;
             for (const auto &[allocation_id, pid] : running) {
@@ -809,6 +955,14 @@ class LocalProcessExecutor::Impl {
             }
 
             lock.lock();
+            for (const auto &allocation_id : completed_runtime_tracks) {
+                const auto process = processes_.find(allocation_id);
+                if (process != processes_.end() &&
+                    process->second.running) {
+                    process->second.runtime_tracking_pending = false;
+                    process->second.runtime_tracking_error.clear();
+                }
+            }
             for (const auto &[allocation_id, status] : exited) {
                 const auto process = processes_.find(allocation_id);
                 if (process == processes_.end() || !process->second.running) {
@@ -845,6 +999,11 @@ class LocalProcessExecutor::Impl {
                     MakeExitEvent(process, process.wait_status);
                 process.finished = true;
                 finished_order_.push_back(process.allocation_id);
+                if (process.runtime_tracking_required) {
+                    process.runtime_tracking_pending = false;
+                    pending_runtime_forgets_.insert(
+                        process.allocation_id);
+                }
                 pending_exit_events_.push_back(std::move(event));
                 newly_finished = true;
             }
@@ -864,7 +1023,21 @@ class LocalProcessExecutor::Impl {
             const ProcessExitObserver observer = options_.exit_observer;
             const std::vector<ProcessExitEvent> events(
                 pending_exit_events_.begin(), pending_exit_events_.end());
+            const std::vector<std::string> pending_runtime_forgets(
+                pending_runtime_forgets_.begin(),
+                pending_runtime_forgets_.end());
             lock.unlock();
+            std::vector<std::string> completed_runtime_forgets;
+            if (options_.scheduling_backend != nullptr) {
+                for (const auto &allocation_id : pending_runtime_forgets) {
+                    try {
+                        options_.scheduling_backend->ForgetRuntimeWorkload(
+                            allocation_id);
+                        completed_runtime_forgets.push_back(allocation_id);
+                    } catch (...) {
+                    }
+                }
+            }
             std::size_t delivered = observer ? 0 : events.size();
             if (observer) {
                 for (const auto &event : events) {
@@ -879,6 +1052,9 @@ class LocalProcessExecutor::Impl {
                 }
             }
             lock.lock();
+            for (const auto &allocation_id : completed_runtime_forgets) {
+                pending_runtime_forgets_.erase(allocation_id);
+            }
             while (delivered > 0 && !pending_exit_events_.empty()) {
                 pending_exit_events_.pop_front();
                 --delivered;
@@ -895,6 +1071,7 @@ class LocalProcessExecutor::Impl {
     std::map<std::string, ChildProcess> processes_;
     std::deque<std::string> finished_order_;
     std::deque<ProcessExitEvent> pending_exit_events_;
+    std::set<std::string> pending_runtime_forgets_;
     bool isolation_cleanup_blocked_{false};
     bool stop_requested_{false};
     std::thread reaper_;
@@ -914,6 +1091,11 @@ CommandExecutionResult LocalProcessExecutor::Launch(
 CommandExecutionResult LocalProcessExecutor::Cancel(
     const api::CancelTaskCommand &cancellation) {
     return impl_->Cancel(cancellation);
+}
+
+CommandExecutionResult LocalProcessExecutor::UpdateComputeShare(
+    const api::UpdateTaskComputeShareCommand &update) {
+    return impl_->UpdateComputeShare(update);
 }
 
 LocalProcessExecutorSnapshot LocalProcessExecutor::Snapshot() const {

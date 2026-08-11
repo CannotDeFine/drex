@@ -43,7 +43,8 @@ DReX follows a Controller-Agent-Client architecture:
 - Multi-node inventory, health tracking, admission control, placement, leases,
   and transactional resource accounting.
 - Remote task submission, pool-status inspection, lookup, cancellation,
-  waiting, and automatic rescheduling when capacity becomes available.
+  waiting, runtime accelerator-share updates, and automatic rescheduling when
+  capacity becomes available.
 - Outbound Agent command pulling, allowing Clients, the Controller, and device
   nodes to run at separate network locations.
 - A trusted-environment CPU execution path with constrained process lifecycle,
@@ -63,8 +64,8 @@ the heterogeneous control-plane model with deterministic tests.
 | --- | --- |
 | Heterogeneous control plane | Implemented for six built-in compute kinds, custom resources, and network channels |
 | Multi-node CPU execution | Implemented with cgroup v2 enforcement and repeatable acceptance coverage |
-| NVIDIA GPU support | Discovery and opt-in XSched execution composition implemented; hardware acceptance remains pending |
-| XSched integration | Production Agent wiring and node-server readiness probe implemented; CUDA hardware validation remains pending |
+| NVIDIA GPU support | Discovery and opt-in XSched CUDA UP execution composition implemented; hardware acceptance remains pending |
+| XSched integration | Launch-time and runtime weighted, work-conserving XQueue control implemented; GPU isolation and hardware validation remain pending |
 | NPU, FPGA, DPU, and ASIC | Control-plane modeling implemented; hardware providers and validation require suitable devices |
 | Persistence, authentication, and high availability | Planned |
 

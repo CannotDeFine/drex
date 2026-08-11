@@ -113,6 +113,16 @@ bool TestBrpcTaskClient() {
                      tasks.response.tasks(0).spec().task_id() == "client-task",
                  "Client should list the Controller task inventory");
 
+    api::UpdateTaskComputeShareRequest share_update;
+    share_update.set_task_id("client-task");
+    share_update.set_utilization_percent(50);
+    const auto unsupported_share =
+        client.UpdateTaskComputeShare(share_update);
+    ok &= Expect(!unsupported_share.call.ok() &&
+                     unsupported_share.call.error_code ==
+                         api::ERROR_CODE_FAILED_PRECONDITION,
+                 "Client should preserve runtime-share RPC application errors");
+
     const auto canceled = client.CancelTask("client-task");
     ok &= Expect(canceled.call.ok() &&
                      canceled.task.state() == api::TASK_STATE_CANCELING,

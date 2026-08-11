@@ -170,4 +170,24 @@ TaskCallResult BrpcControllerClient::CancelTask(const std::string &task_id) {
     return {std::move(call), std::move(*response.mutable_task())};
 }
 
+TaskCallResult BrpcControllerClient::UpdateTaskComputeShare(
+    const api::UpdateTaskComputeShareRequest &request) {
+    if (!ready()) {
+        return Unavailable(initialization_error_);
+    }
+
+    api::UpdateTaskComputeShareResponse response;
+    brpc::Controller rpc;
+    api::ControllerService_Stub stub(&channel_);
+    stub.UpdateTaskComputeShare(&rpc, &request, &response, nullptr);
+    ControllerCallStatus call = RpcStatus(rpc);
+    if (!call.ok()) {
+        return {std::move(call), {}};
+    }
+    if (!response.has_task()) {
+        return MissingTaskResponse();
+    }
+    return {std::move(call), std::move(*response.mutable_task())};
+}
+
 } // namespace drex::client

@@ -3,6 +3,7 @@
 
 #include "drex/control/v1/controller.pb.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -30,6 +31,9 @@ using drex::agent::ProcessExitKind;
 using drex::agent::SchedulingBackend;
 using drex::agent::SchedulingLaunchConfig;
 using drex::agent::SchedulingPreparationResult;
+using drex::agent::SchedulingRuntimeUpdate;
+using drex::agent::SchedulingRuntimeUpdateResult;
+using drex::agent::SchedulingRuntimeWorkload;
 using drex::agent::ValidatedSchedulingRequest;
 using drex::resource::NodeDescriptor;
 
@@ -56,11 +60,96 @@ class TestSchedulingBackend final : public SchedulingBackend {
         return prepare_calls_.load();
     }
 
+    void TrackRuntimeWorkload(
+        const SchedulingRuntimeWorkload &workload) const override {
+        if (!runtime_tracking_available_.load()) {
+            throw std::runtime_error("injected runtime tracking failure");
+        }
+        std::lock_guard<std::mutex> lock(runtime_mutex_);
+        tracked_workloads_.push_back(workload);
+    }
+
+    void ForgetRuntimeWorkload(
+        std::string_view allocation_id) const override {
+        if (!runtime_forget_available_.load()) {
+            throw std::runtime_error("injected runtime forget failure");
+        }
+        std::lock_guard<std::mutex> lock(runtime_mutex_);
+        forgotten_allocations_.emplace_back(allocation_id);
+    }
+
+    SchedulingRuntimeUpdateResult UpdateRuntimeShare(
+        const SchedulingRuntimeUpdate &update) const override {
+        std::lock_guard<std::mutex> lock(runtime_mutex_);
+        runtime_updates_.push_back(update);
+        return SchedulingRuntimeUpdateResult::Applied();
+    }
+
+    [[nodiscard]] std::vector<SchedulingRuntimeWorkload>
+    tracked_workloads() const {
+        std::lock_guard<std::mutex> lock(runtime_mutex_);
+        return tracked_workloads_;
+    }
+
+    void SetRuntimeTrackingAvailable(bool available) {
+        runtime_tracking_available_.store(available);
+    }
+
+    void SetRuntimeForgetAvailable(bool available) {
+        runtime_forget_available_.store(available);
+    }
+
+    [[nodiscard]] bool WaitUntilTracked(
+        std::string_view allocation_id) const {
+        for (int attempt = 0; attempt < 200; ++attempt) {
+            {
+                std::lock_guard<std::mutex> lock(runtime_mutex_);
+                if (std::any_of(
+                        tracked_workloads_.begin(),
+                        tracked_workloads_.end(),
+                        [allocation_id](const auto &workload) {
+                            return workload.allocation_id == allocation_id;
+                        })) {
+                    return true;
+                }
+            }
+            std::this_thread::sleep_for(5ms);
+        }
+        return false;
+    }
+
+    [[nodiscard]] std::vector<SchedulingRuntimeUpdate> runtime_updates() const {
+        std::lock_guard<std::mutex> lock(runtime_mutex_);
+        return runtime_updates_;
+    }
+
+    [[nodiscard]] bool WaitUntilForgotten(
+        std::string_view allocation_id) const {
+        for (int attempt = 0; attempt < 200; ++attempt) {
+            {
+                std::lock_guard<std::mutex> lock(runtime_mutex_);
+                if (std::find(forgotten_allocations_.begin(),
+                              forgotten_allocations_.end(), allocation_id) !=
+                    forgotten_allocations_.end()) {
+                    return true;
+                }
+            }
+            std::this_thread::sleep_for(5ms);
+        }
+        return false;
+    }
+
   protected:
     [[nodiscard]] std::string ProbeReadiness() override { return {}; }
 
   private:
     mutable std::atomic<std::size_t> prepare_calls_{0};
+    mutable std::atomic<bool> runtime_tracking_available_{true};
+    mutable std::atomic<bool> runtime_forget_available_{true};
+    mutable std::mutex runtime_mutex_;
+    mutable std::vector<SchedulingRuntimeWorkload> tracked_workloads_;
+    mutable std::vector<SchedulingRuntimeUpdate> runtime_updates_;
+    mutable std::vector<std::string> forgotten_allocations_;
 };
 
 class UnavailableSchedulingBackend final : public SchedulingBackend {
@@ -390,6 +479,71 @@ bool TestLocalProcessLifecycle(const std::filesystem::path &self) {
         ok &= Expect(exits.WaitFor(ProcessExitKind::kCanceled, 1),
                      "canceled child should be reaped with cancellation reason");
 
+        api::LaunchTaskCommand runtime_scheduled = MakeLaunch(
+            {"allocation-runtime-share", "task-runtime-share", 9,
+             now_ms.load() + 10'000, self, workspace, "--child-wait"});
+        AddTestAccelerator(&runtime_scheduled);
+        scheduling_backend.SetRuntimeTrackingAvailable(false);
+        ok &= Expect(executor.Launch(runtime_scheduled).applied(),
+                     "post-launch runtime tracking failure must not misreport the child as unstarted");
+        api::UpdateTaskComputeShareCommand share_update;
+        share_update.set_task_id("task-runtime-share");
+        share_update.set_allocation_id("allocation-runtime-share");
+        share_update.set_lease_generation(9);
+        share_update.set_revision(1);
+        share_update.set_resource_id("test-accelerator-0");
+        share_update.set_utilization_percent(70);
+        ok &= Expect(executor.UpdateComputeShare(share_update).retry_later(),
+                     "runtime updates should retry while backend tracking is unavailable");
+        scheduling_backend.SetRuntimeTrackingAvailable(true);
+        ok &= Expect(scheduling_backend.WaitUntilTracked(
+                         "allocation-runtime-share"),
+                     "executor should recover runtime tracking in the background");
+        const auto tracked = scheduling_backend.tracked_workloads();
+        ok &= Expect(
+            !tracked.empty() &&
+                tracked.back().task_id == "task-runtime-share" &&
+                tracked.back().allocation_id == "allocation-runtime-share" &&
+                tracked.back().process_id > 0 &&
+                tracked.back().compute_resources.size() == 1 &&
+                tracked.back().compute_resources.front().resource_id ==
+                    "test-accelerator-0",
+            "executor should bind the launched process to its scheduling backend allocation");
+
+        ok &= Expect(executor.UpdateComputeShare(share_update).applied() &&
+                         executor.UpdateComputeShare(share_update).applied(),
+                     "runtime-share update should be idempotent by revision");
+        auto recorded_updates = scheduling_backend.runtime_updates();
+        ok &= Expect(recorded_updates.size() == 1 &&
+                         recorded_updates.front().revision == 1 &&
+                         recorded_updates.front().utilization_percent == 70,
+                     "idempotent delivery should invoke the backend once");
+        api::UpdateTaskComputeShareCommand conflicting_update = share_update;
+        conflicting_update.set_utilization_percent(60);
+        ok &= Expect(!executor.UpdateComputeShare(conflicting_update).applied(),
+                     "one revision must not bind to conflicting share values");
+        api::UpdateTaskComputeShareCommand stale_update = share_update;
+        stale_update.set_revision(0);
+        ok &= Expect(!executor.UpdateComputeShare(stale_update).applied(),
+                     "runtime-share update should require a positive revision");
+        api::UpdateTaskComputeShareCommand wrong_resource = share_update;
+        wrong_resource.set_revision(2);
+        wrong_resource.set_resource_id("test-accelerator-1");
+        ok &= Expect(!executor.UpdateComputeShare(wrong_resource).applied(),
+                     "runtime-share update should be fenced to an assigned resource");
+        scheduling_backend.SetRuntimeForgetAvailable(false);
+        now_ms.fetch_add(10'000);
+        api::UpdateTaskComputeShareCommand expired_update = share_update;
+        expired_update.set_revision(2);
+        ok &= Expect(!executor.UpdateComputeShare(expired_update).applied(),
+                     "runtime-share updates must stop at the local lease boundary");
+        ok &= Expect(exits.WaitFor(ProcessExitKind::kLeaseExpired, 1),
+                     "expired accelerator work should be reaped");
+        scheduling_backend.SetRuntimeForgetAvailable(true);
+        ok &= Expect(scheduling_backend.WaitUntilForgotten(
+                         "allocation-runtime-share"),
+                     "runtime tracking cleanup should recover after backend exceptions");
+
         const api::LaunchTaskCommand leased = MakeLaunch(
             {"allocation-lease", "task-lease", 5, now_ms.load() + 20,
              self, workspace, "--child-wait"});
@@ -405,14 +559,14 @@ bool TestLocalProcessLifecycle(const std::filesystem::path &self) {
         ok &= Expect(executor.Snapshot().running_processes == 1,
                      "renewal should prevent termination at the original deadline");
         now_ms.fetch_add(80);
-        ok &= Expect(exits.WaitFor(ProcessExitKind::kLeaseExpired, 1),
+        ok &= Expect(exits.WaitFor(ProcessExitKind::kLeaseExpired, 2),
                      "executor should kill and reap work at the renewed lease boundary");
         const auto snapshot = executor.Snapshot();
         ok &= Expect(snapshot.running_processes == 0 &&
                          snapshot.retained_processes <= 2,
                      "finished process tombstones should respect their retention bound");
     }
-    ok &= Expect(task_isolator.requests.size() == 4 &&
+    ok &= Expect(task_isolator.requests.size() == 5 &&
                      task_isolator.requests.front().cpu_core_ids ==
                          std::vector<std::uint32_t>({0}) &&
                      task_isolator.requests.front().memory_bytes == 1'024,

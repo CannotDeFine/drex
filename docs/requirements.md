@@ -29,8 +29,8 @@ The project reports support at four separate levels:
 | --- | --- | --- |
 | Control plane | Deterministic simulated inventory and unit tests | The type can be registered, matched, capacity-checked, allocated, leased, and released. |
 | Provider discovery | Agent provider plus integration tests | DReX can discover the real device and publish stable inventory and capacity. |
-| Execution integration | Agent backend and isolation tests | DReX can translate an allocation into provider-specific scheduling, binding, and cleanup actions. |
-| Hardware validation | Tests on the named device and driver | Discovery, isolation, execution, failure handling, and accounting are verified on physical hardware. |
+| Execution integration | Agent backend and control tests | DReX can translate an allocation into provider-specific scheduling, binding, and cleanup actions and disclose its actual enforcement boundary. |
+| Hardware validation | Tests on the named device and driver | Discovery, scheduling control, available isolation, execution, failure handling, and accounting are verified on physical hardware. |
 
 Passing a simulated control-plane test is not hardware validation. Each
 provider and profile records whether it is simulated or hardware-backed, and
@@ -45,13 +45,22 @@ Every compute resource has:
 - vendor and model identity;
 - a stable profile name and low/medium/high tier;
 - extensible capability labels;
-- memory, compute-unit, and utilization capacities;
+- memory, compute-unit, and logical scheduling-share capacities;
 - current reservations for every capacity dimension.
 
 A successful allocation returns the concrete resource IDs and requested
 capacity. A request either reserves all CPU, node memory, compute, and network
 resources or changes no accounting. Concurrent tasks must not exceed any
 capacity dimension.
+
+A running accelerator allocation may change its backend-defined scheduling
+share without changing device ownership or other resource dimensions. The
+Controller must reserve increases before node application, release decreases
+only after acknowledgement, preserve the previous allocation after rejection,
+and supersede pending updates safely when the task terminates. Delivery and
+execution are revisioned and idempotent. For XSched UP, all XQueues belonging
+to the workload process group eventually receive the latest relative weight,
+including queues created after the Client request.
 
 ## Heterogeneous network acceptance
 
@@ -85,8 +94,10 @@ accelerator kinds or three physical models for three kinds. Therefore:
 - NVIDIA GPU provider discovery publishes stable GPU identity and capacity
   through optional NVML and CUDA Driver APIs;
 - the production executor enforces CPU, memory, descendant, and PID
-  allocations and can apply the opt-in XSched CUDA backend, while physical GPU
-  execution acceptance remains pending;
+  allocations and can apply the opt-in XSched CUDA UP backend; UP supplies
+  launch-time and runtime work-conserving command-queue weights rather than GPU
+  compute or memory isolation, and physical GPU execution acceptance remains
+  pending;
 - the NVIDIA discovery smoke test passes only when it can access a real driver
   and device; it is not full GPU execution hardware validation, and an explicit
   skip is not a validation claim;
@@ -123,8 +134,11 @@ results.
 10. User Client for remote submission, lookup, cancellation, and waiting.
 11. cgroup v2 CPU, memory, descendant, and PID resource enforcement.
 12. Repeatable two-Agent CPU execution, failure, and replacement acceptance.
-13. Opt-in XSched CUDA Agent composition and node-server readiness.
-14. Authentication, workload credentials, and accelerator device isolation.
-15. Network topology graph and multi-node scheduling.
-16. Additional real providers and hardware-specific enforcement as devices
-   become available.
+13. Opt-in XSched CUDA UP Agent composition, capability disclosure, and
+    node-server readiness.
+14. Revisioned runtime compute-share updates with conservative Controller
+    accounting and XQueue reconciliation.
+15. Authentication, workload credentials, and accelerator device isolation.
+16. Network topology graph and multi-node scheduling.
+17. Additional real providers and hardware-specific enforcement as devices
+    become available.

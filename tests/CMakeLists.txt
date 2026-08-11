@@ -278,6 +278,7 @@ target_link_libraries(xsched_cuda_backend_test
         project_options
         project_warnings
         drex::agent_scheduling
+        drex_agent_v1_proto
 )
 drex_enable_static_analysis(xsched_cuda_backend_test)
 

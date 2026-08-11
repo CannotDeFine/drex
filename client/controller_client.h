@@ -46,6 +46,8 @@ class ControllerClient {
     [[nodiscard]] virtual TaskListCallResult ListTasks(
         const ::drex::control::v1::ListTasksRequest &request) = 0;
     [[nodiscard]] virtual TaskCallResult CancelTask(const std::string &task_id) = 0;
+    [[nodiscard]] virtual TaskCallResult UpdateTaskComputeShare(
+        const ::drex::control::v1::UpdateTaskComputeShareRequest &request) = 0;
 };
 
 struct BrpcControllerClientOptions {
@@ -69,6 +71,8 @@ class BrpcControllerClient final : public ControllerClient {
     [[nodiscard]] TaskListCallResult ListTasks(
         const ::drex::control::v1::ListTasksRequest &request) override;
     [[nodiscard]] TaskCallResult CancelTask(const std::string &task_id) override;
+    [[nodiscard]] TaskCallResult UpdateTaskComputeShare(
+        const ::drex::control::v1::UpdateTaskComputeShareRequest &request) override;
 
   private:
     brpc::Channel channel_;

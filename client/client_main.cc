@@ -46,6 +46,12 @@ ABSL_FLAG(std::int64_t, page_size, 32,
           "Number of records returned by nodes or tasks (1..64).");
 ABSL_FLAG(std::string, page_token, "",
           "Opaque next-page token returned by nodes or tasks JSON output.");
+ABSL_FLAG(std::string, resource_id, "",
+          "Allocated accelerator resource ID selected by share.");
+ABSL_FLAG(std::int64_t, compute_share, 0,
+          "Target runtime compute scheduling share (1..100).");
+ABSL_FLAG(std::uint64_t, expected_revision, 0,
+          "Optional compute-share revision for optimistic concurrency.");
 
 namespace {
 
@@ -57,6 +63,7 @@ Commands:
   drex-client get --task_id=ID [flags]
   drex-client tasks [flags]
   drex-client cancel --task_id=ID [flags]
+  drex-client share --task_id=ID --compute_share=N [flags]
   drex-client wait --task_id=ID [flags]
 
 Use --output=table for an operator view or --output=json for stable machine
@@ -110,6 +117,9 @@ drex::client::ClientCommandInput MakeCommandInput(
     input.wait_timeout_ms = absl::GetFlag(FLAGS_wait_timeout_ms);
     input.page_size = absl::GetFlag(FLAGS_page_size);
     input.page_token = absl::GetFlag(FLAGS_page_token);
+    input.resource_id = absl::GetFlag(FLAGS_resource_id);
+    input.compute_share = absl::GetFlag(FLAGS_compute_share);
+    input.expected_revision = absl::GetFlag(FLAGS_expected_revision);
     *ok = ParseEnvironment(absl::GetFlag(FLAGS_environment),
                            &input.environment, error);
     return input;

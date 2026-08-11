@@ -50,19 +50,23 @@ immediately before starting the workload. Backend values override task-provided
 values, and prepended library paths are applied without changing the Agent
 process environment.
 
-Cancellation remains an Agent process-lifecycle operation. Terminating the
-complete workload process group also removes its XSched queues; the Controller
-then records the terminal task state and releases the allocation exactly once.
+After launch, the executor also binds the allocation to its workload process
+group. Runtime scheduling changes remain structured backend calls; they do not
+mutate a shell command or the Agent environment. Cancellation remains an Agent
+process-lifecycle operation. Terminating the complete workload process group
+also removes its XSched queues; the Controller then records the terminal task
+state and releases the allocation exactly once and the executor forgets the
+backend binding.
 
-## Transparent CUDA adapter
+## XSched CUDA UP adapter
 
-`XschedCudaBackend` implements the first backend using XSched's documented
-transparent CUDA integration. It prepares:
+`XschedCudaUpBackend` implements the first backend using XSched's transparent
+CUDA integration and utilization partition (`UP`) policy. It prepares:
 
 - `XSCHED_SCHEDULER=GLB` for the node-local `xserver`;
 - automatic XQueue creation;
 - preemption level, launch threshold, and command batch size;
-- priority and utilization hints;
+- a node-wide UP timeslice and an allocation-derived queue weight;
 - `CUDA_VISIBLE_DEVICES` derived from the validated `gpu:<UUID>` allocation;
 - the configured XSched library directory for CUDA interception.
 
@@ -72,11 +76,43 @@ device node runs its own XSched service, while the DReX Controller owns the
 resource pool across nodes.
 
 DReX does not call `XQueueSubmit` directly. Hardware queue and XQueue handles
-are created inside the workload process, so direct calls from the Agent would
-cross process ownership and bind DReX to platform-specific XSched internals.
-The transparent shim lets XSched observe the real CUDA queues in their owning
-process instead. DReX overrides task-provided CUDA visibility with the UUIDs in
-the Controller allocation, preserving allocation identity on multi-GPU nodes.
+are created inside the workload process; the transparent shim lets XSched
+observe the real CUDA queues there. For runtime weight changes, the Agent asks
+the node-local xserver for its XQueue inventory, selects queues whose owner PID
+is the workload root or belongs to its process group, and posts XSched's
+utilization hint for those handles. XQueue identities never enter the public
+DReX protocol or Controller state. DReX also overrides task-provided CUDA
+visibility with the UUID in the Controller allocation.
+
+The v1 protocol field named `utilization_percent` is a logical scheduling
+share when this backend is active. Each transparent XQueue receives that value
+as its UP weight. It is not a hard utilization ceiling: UP is work-conserving,
+so a workload with weight 30 may use the whole GPU while no competing queue is
+runnable; two runnable queues weighted 30 and 70 receive relative service in
+approximately that ratio. A workload that creates several CUDA queues gives
+each queue the same configured weight, because XSched UP operates at XQueue
+granularity rather than process granularity.
+
+`UpdateTaskComputeShare` changes this weight while a task is running. The
+Controller sends a revisioned command to the owning Agent. The backend stores
+the latest desired weight per allocation and applies it to every currently
+observed XQueue. The health monitor repeats reconciliation, so CUDA queues
+created after the command inherit the latest weight without another Client
+request. Repeated revisions do not resend hints to queues that already
+converged. A temporary inventory or hint failure leaves the Agent command
+unacknowledged for retry and also participates in backend health and node
+admission.
+
+This convergence is intentionally soft and eventually consistent. Process
+group membership is the ownership boundary available from the current XSched
+HTTP inventory; descendants that deliberately escape that group are outside
+the current trusted-workload model. UP remains work-conserving and does not
+provide a hard instantaneous utilization cap.
+
+The capability labels published with executable GPU inventory make this
+boundary machine-readable. They identify the backend, `up` policy, node
+scheduling domain, command-queue granularity, weighted and work-conserving
+behavior, and explicitly set compute, memory, and device isolation to `false`.
 
 ## Dependency and deployment model
 
@@ -92,19 +128,26 @@ this backend must separately provide:
 
 The path is deployment configuration and is never hard-coded in DReX. The
 adapter verifies the directory, shim and interception alias instead of trusting
-an arbitrary absolute path. It also validates priorities, allocation-derived
-utilization, preemption level, batching, and GPU resource type. The adapter uses
-the DReX bRPC stack to query XSched's read-only `GET /policy` HTTP endpoint. It
+an arbitrary absolute path. It also validates the allocation-derived share, UP
+timeslice, preemption level, batching, and GPU resource type. The adapter uses
+the DReX bRPC stack to query XSched's `GET /policy` and `GET /xqueues` HTTP
+endpoints and post runtime utilization changes to `POST /hint`. It
 requires the endpoint to use a loopback host because XSched's `GLB` scheduler
 communicates with workloads through node-local IPC. The probe parses the JSON
-response and requires a positive integral policy value. It fails closed at
-Agent startup for invalid static configuration and accepts only the policy
-values `1` through `11` exposed by the paired XSched interface. Runtime
-unavailability instead starts or drains the Agent with `accepts_tasks=false`,
-allowing the health monitor to restore admission without restarting the Agent.
-Supporting a later XSched policy requires an explicit compatibility update in
-DReX. DReX deliberately supports only node-server mode so separately launched
-workloads share one scheduler.
+response and requires policy `4`, XSched UP. Another active policy is rejected
+because the allocation share would have different or no scheduling semantics.
+It fails closed at Agent startup for invalid static configuration. Runtime
+unavailability or a policy change instead starts or drains the Agent with
+`accepts_tasks=false`, allowing the health monitor to restore admission without
+restarting the Agent. DReX deliberately supports only node-server mode so
+separately launched workloads share one scheduler.
+
+UP scheduling is node-global in the paired XSched service. The current adapter
+therefore enables execution only when the Agent discovers exactly one GPU and
+accepts exactly one GPU in an allocation. This fail-closed restriction prevents
+DReX from claiming independent per-device scheduling domains that the backend
+does not expose. Supporting multiple GPUs requires isolated scheduler domains
+or a DReX adapter for a policy with suitable per-process or per-device control.
 
 ## Current limit
 
@@ -123,7 +166,11 @@ outage snapshot is published, a retryable launch does not prevent later
 commands in the same delivery from being executed. Physical CUDA execution has
 not yet been accepted on hardware.
 
-XSched schedules GPU command queues but does not isolate Linux device nodes.
-Device isolation and authentication remain outside the current trusted-
-environment boundary. Additional XSched platform adapters should implement the
-same DReX interface without changing the Controller.
+XSched UP preempts and schedules GPU command queues, but it does not partition
+GPU memory, enforce an absolute compute limit, or isolate Linux device nodes.
+CPU, node memory, and process-count limits remain cgroup-enforced; GPU capacity
+is Controller admission accounting plus soft queue scheduling. Device isolation
+and authentication remain outside the current trusted-environment boundary.
+A future process-granularity policy such as PUP must use a separate DReX-owned
+adapter and capability declaration rather than silently changing this
+backend's contract.

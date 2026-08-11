@@ -80,7 +80,8 @@ ControllerCallResult NodeCommandProcessor::ValidateCommand(
         return LocalFailure("node command belongs to a different Agent session");
     }
     if (command.payload_case() != api::NodeCommand::kLaunchTask &&
-        command.payload_case() != api::NodeCommand::kCancelTask) {
+        command.payload_case() != api::NodeCommand::kCancelTask &&
+        command.payload_case() != api::NodeCommand::kUpdateComputeShare) {
         return LocalFailure("node command payload is missing or unsupported");
     }
     return ControllerCallResult::Success();
@@ -101,7 +102,11 @@ CommandExecutionResult NodeCommandProcessor::Execute(
         if (command.payload_case() == api::NodeCommand::kLaunchTask) {
             return executor_.Launch(command.launch_task());
         }
-        return executor_.Cancel(command.cancel_task());
+        if (command.payload_case() == api::NodeCommand::kCancelTask) {
+            return executor_.Cancel(command.cancel_task());
+        }
+        return executor_.UpdateComputeShare(
+            command.update_compute_share());
     } catch (const std::exception &error) {
         return CommandExecutionResult::Rejected(
             "node command executor threw an exception: " + std::string(error.what()));

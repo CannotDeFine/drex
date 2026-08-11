@@ -5,6 +5,53 @@
 #include <vector>
 
 namespace drex::agent {
+namespace {
+
+std::string ControlGranularityName(SchedulingControlGranularity granularity) {
+    switch (granularity) {
+    case SchedulingControlGranularity::kCommandQueue:
+        return "command-queue";
+    case SchedulingControlGranularity::kProcess:
+        return "process";
+    case SchedulingControlGranularity::kNone:
+        return "none";
+    }
+    return "unknown";
+}
+
+void PublishControlCapabilities(
+    const SchedulingBackendCapabilities &capabilities,
+    resource::ComputeResourceDescriptor *descriptor) {
+    descriptor->labels.insert_or_assign("drex.control.backend",
+                                        capabilities.backend);
+    descriptor->labels.insert_or_assign("drex.control.policy",
+                                        capabilities.policy);
+    descriptor->labels.insert_or_assign("drex.control.domain",
+                                        capabilities.domain);
+    descriptor->labels.insert_or_assign(
+        "drex.control.granularity",
+        ControlGranularityName(capabilities.granularity));
+    descriptor->labels.insert_or_assign(
+        "drex.control.share",
+        capabilities.weighted_sharing ? "weighted" : "none");
+    descriptor->labels.insert_or_assign(
+        "drex.control.work_conserving",
+        capabilities.work_conserving ? "true" : "false");
+    descriptor->labels.insert_or_assign(
+        "drex.control.preemptive",
+        capabilities.preemptive ? "true" : "false");
+    descriptor->labels.insert_or_assign(
+        "drex.isolation.compute",
+        capabilities.compute_isolation ? "true" : "false");
+    descriptor->labels.insert_or_assign(
+        "drex.isolation.memory",
+        capabilities.memory_isolation ? "true" : "false");
+    descriptor->labels.insert_or_assign(
+        "drex.isolation.device",
+        capabilities.device_isolation ? "true" : "false");
+}
+
+} // namespace
 
 resource::NodeDescriptor ConfigureExecutionInventory(
     resource::NodeDescriptor inventory,
@@ -17,16 +64,28 @@ resource::NodeDescriptor ConfigureExecutionInventory(
         std::remove_if(inventory.compute_resources.begin(),
                        inventory.compute_resources.end(), [&options](const auto &descriptor) {
                            return descriptor.kind != resource::ComputeKind::kCpu &&
-                                  !(options.gpu_execution_enabled &&
+                                  !(options.accelerator_control.has_value() &&
                                     descriptor.kind == resource::ComputeKind::kGpu);
                        }),
         inventory.compute_resources.end());
-    if (options.gpu_execution_enabled) {
-        inventory.accepts_tasks = std::any_of(
+    if (options.accelerator_control.has_value()) {
+        const std::size_t gpu_count = static_cast<std::size_t>(std::count_if(
             inventory.compute_resources.begin(),
             inventory.compute_resources.end(), [](const auto &descriptor) {
                 return descriptor.kind == resource::ComputeKind::kGpu;
-            });
+            }));
+        inventory.accepts_tasks = gpu_count != 0;
+        const std::size_t maximum =
+            options.accelerator_control->maximum_accelerators_per_node;
+        if (maximum != 0 && gpu_count > maximum) {
+            inventory.accepts_tasks = false;
+        }
+        for (auto &descriptor : inventory.compute_resources) {
+            if (descriptor.kind == resource::ComputeKind::kGpu) {
+                PublishControlCapabilities(*options.accelerator_control,
+                                           &descriptor);
+            }
+        }
     }
     inventory.network_channels.clear();
     std::vector<std::uint32_t> discovered_cpu_ids = inventory.cpu_core_ids;

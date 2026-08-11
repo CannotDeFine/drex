@@ -33,6 +33,8 @@ using drex::controller::ProcessSpec;
 using drex::controller::ResourceController;
 using drex::controller::Status;
 using drex::controller::StatusCode;
+using drex::controller::TaskComputeShareUpdateRequest;
+using drex::controller::TaskComputeShareUpdateState;
 using drex::controller::TaskSpec;
 using drex::controller::TaskState;
 
@@ -132,12 +134,12 @@ bool TestAllocationAccountingAndIdempotentRelease() {
     ok &= Expect(allocated_node->used_cpu_core_count == 2, "CPU usage should be reserved");
     ok &= Expect(allocated_node->used_memory_bytes == 1'024, "node memory should be reserved");
     ok &= Expect(allocated_node->compute_resources[0].used.utilization_percent == 60,
-                 "compute utilization should be reserved");
+                 "compute scheduling share should be reserved");
 
     ok &= ExpectStatus(controller.SubmitTask(MakeGpuTask("task-2", 50)), StatusCode::kOk, "second task submission should succeed");
     const auto overcommitted = controller.Allocate("task-2", 30s, now);
     ok &= ExpectStatus(overcommitted.status, StatusCode::kResourceExhausted,
-                       "compute utilization must not be overcommitted");
+                       "compute scheduling share must not be overcommitted");
     ok &= Expect(!overcommitted.allocation.has_value(), "rejected allocation should not return allocation data");
 
     const auto generation = first.allocation->lease.generation;
@@ -159,6 +161,317 @@ bool TestAllocationAccountingAndIdempotentRelease() {
 
     const auto second = controller.Allocate("task-2", 30s, now);
     ok &= ExpectStatus(second.status, StatusCode::kOk, "released capacity should be reusable");
+    return ok;
+}
+
+bool TestRuntimeComputeShareAccounting() {
+    ResourceController controller;
+    const auto now = MonotonicClock::time_point{};
+    bool ok = true;
+
+    ok &= ExpectStatus(
+        controller.RegisterNode(MakeGpuNode(), kAgentInstance, 1, now),
+        StatusCode::kOk, "runtime-share node should register");
+    ok &= ExpectStatus(controller.SubmitTask(MakeGpuTask("share-task", 60)),
+                       StatusCode::kOk,
+                       "runtime-share task should submit");
+    const auto allocation = controller.Allocate("share-task", 30s, now);
+    if (!allocation.allocation.has_value()) {
+        return Expect(false, "runtime-share task should allocate");
+    }
+    const auto generation = allocation.allocation->lease.generation;
+    const std::string allocation_id = allocation.allocation->allocation_id;
+    ok &= ExpectStatus(
+        controller.ReportTaskState("share-task", generation,
+                                   TaskState::kRunning, now),
+        StatusCode::kOk, "runtime-share task should enter running state");
+
+    const TaskComputeShareUpdateRequest increase{"share-task", {}, 80, 0};
+    const auto staged_increase =
+        controller.StageTaskComputeShareUpdate(increase, now);
+    ok &= ExpectStatus(staged_increase.status, StatusCode::kOk,
+                       "share increase should stage");
+    if (!staged_increase.update.has_value()) {
+        return Expect(false, "staged share increase should return an update");
+    }
+    const std::uint64_t increase_revision =
+        staged_increase.update->revision;
+    ok &= Expect(staged_increase.command_required &&
+                     staged_increase.update->state ==
+                         TaskComputeShareUpdateState::kPending,
+                 "share increase should require an Agent command");
+    const auto increased_node = controller.GetNode("node-a");
+    ok &= Expect(
+        increased_node.has_value() &&
+            increased_node->compute_resources.front()
+                    .used.utilization_percent == 80,
+        "Controller should reserve an increase before sending the command");
+
+    const auto duplicate =
+        controller.StageTaskComputeShareUpdate(increase, now);
+    ok &= ExpectStatus(duplicate.status, StatusCode::kOk,
+                       "identical pending update should be idempotent");
+    ok &= Expect(duplicate.update.has_value() &&
+                     duplicate.update->revision == increase_revision &&
+                     !duplicate.command_required,
+                 "identical update should preserve its revision without another command");
+    ok &= ExpectStatus(
+        controller.StageTaskComputeShareUpdate(
+                      {"share-task", {}, 70, increase_revision}, now)
+            .status,
+        StatusCode::kFailedPrecondition,
+        "a conflicting update should not replace a pending update");
+
+    ok &= ExpectStatus(
+        controller.ResolveTaskComputeShareUpdate(
+            "share-task", allocation_id, increase_revision, false, now,
+            "runtime rejected update"),
+        StatusCode::kOk, "rejected increase should resolve");
+    const auto rejected_task = controller.GetTask("share-task");
+    const auto rejected_node = controller.GetNode("node-a");
+    ok &= Expect(
+        rejected_task.has_value() && rejected_task->allocation.has_value() &&
+            rejected_task->allocation->compute_resources.front()
+                    .utilization_percent == 60 &&
+            rejected_task->compute_share_update.has_value() &&
+            rejected_task->compute_share_update->state ==
+                TaskComputeShareUpdateState::kRejected &&
+            rejected_node.has_value() &&
+            rejected_node->compute_resources.front()
+                    .used.utilization_percent == 60,
+        "rejected increase should roll back the reservation and preserve allocation state");
+    ok &= ExpectStatus(
+        controller.ResolveTaskComputeShareUpdate(
+            "share-task", allocation_id, increase_revision, false, now),
+        StatusCode::kOk, "repeated matching resolution should be idempotent");
+    ok &= ExpectStatus(
+        controller.ResolveTaskComputeShareUpdate(
+            "share-task", allocation_id, increase_revision, true, now),
+        StatusCode::kFailedPrecondition,
+        "a resolved update should reject a conflicting outcome");
+
+    ok &= ExpectStatus(
+        controller.StageTaskComputeShareUpdate(
+                      {"share-task", {}, 30, increase_revision + 1}, now)
+            .status,
+        StatusCode::kFailedPrecondition,
+        "stale expected revision should be rejected");
+    const auto staged_decrease = controller.StageTaskComputeShareUpdate(
+        {"share-task", {}, 30, increase_revision}, now);
+    ok &= ExpectStatus(staged_decrease.status, StatusCode::kOk,
+                       "share decrease should stage");
+    if (!staged_decrease.update.has_value()) {
+        return Expect(false, "staged share decrease should return an update");
+    }
+    const std::uint64_t decrease_revision = staged_decrease.update->revision;
+    const auto pending_decrease_node = controller.GetNode("node-a");
+    ok &= Expect(
+        pending_decrease_node.has_value() &&
+            pending_decrease_node->compute_resources.front()
+                    .used.utilization_percent == 60,
+        "Controller should retain a decrease reservation until Agent acknowledgement");
+    ok &= ExpectStatus(controller.ResolveTaskComputeShareUpdate(
+                           "share-task", allocation_id, decrease_revision,
+                           true, now),
+                       StatusCode::kOk,
+                       "applied decrease should resolve");
+    const auto decreased_task = controller.GetTask("share-task");
+    const auto decreased_node = controller.GetNode("node-a");
+    ok &= Expect(
+        decreased_task.has_value() && decreased_task->allocation.has_value() &&
+            decreased_task->allocation->compute_resources.front()
+                    .utilization_percent == 30 &&
+            decreased_node.has_value() &&
+            decreased_node->compute_resources.front()
+                    .used.utilization_percent == 30,
+        "applied decrease should update the allocation and release capacity");
+
+    ok &= ExpectStatus(controller.SubmitTask(MakeGpuTask("competing-task", 60)),
+                       StatusCode::kOk,
+                       "competing task should submit");
+    const auto competing = controller.Allocate("competing-task", 30s, now);
+    if (!competing.allocation.has_value()) {
+        return Expect(false, "competing task should allocate after decrease");
+    }
+    ok &= ExpectStatus(controller.ReportTaskState(
+                           "competing-task",
+                           competing.allocation->lease.generation,
+                           TaskState::kRunning, now),
+                       StatusCode::kOk,
+                       "competing task should enter running state");
+    ok &= ExpectStatus(
+        controller.StageTaskComputeShareUpdate(
+                      {"share-task", {}, 50, decrease_revision}, now)
+            .status,
+        StatusCode::kResourceExhausted,
+        "share increase should respect capacity used by other tasks");
+    ok &= ExpectStatus(controller.ReportTaskState(
+                           "competing-task",
+                           competing.allocation->lease.generation,
+                           TaskState::kSucceeded, now),
+                       StatusCode::kOk,
+                       "competing task should release its share");
+
+    const auto no_op = controller.StageTaskComputeShareUpdate(
+        {"share-task", {}, 30, decrease_revision}, now);
+    ok &= ExpectStatus(no_op.status, StatusCode::kOk,
+                       "already-applied share should be accepted");
+    ok &= Expect(no_op.update.has_value() && !no_op.command_required &&
+                     no_op.update->state ==
+                         TaskComputeShareUpdateState::kApplied,
+                 "already-applied share should resolve without an Agent command");
+    if (!no_op.update.has_value()) {
+        return false;
+    }
+
+    const auto final_increase = controller.StageTaskComputeShareUpdate(
+        {"share-task", {}, 50, no_op.update->revision}, now);
+    if (!final_increase.update.has_value()) {
+        return Expect(false, "final share increase should stage");
+    }
+    ok &= ExpectStatus(controller.ReportTaskState(
+                           "share-task", generation,
+                           TaskState::kSucceeded, now),
+                       StatusCode::kOk,
+                       "task completion should supersede its pending update");
+    const auto terminal_task = controller.GetTask("share-task");
+    const auto released_node = controller.GetNode("node-a");
+    ok &= Expect(
+        terminal_task.has_value() &&
+            terminal_task->compute_share_update.has_value() &&
+            terminal_task->compute_share_update->state ==
+                TaskComputeShareUpdateState::kSuperseded &&
+            released_node.has_value() &&
+            released_node->compute_resources.front()
+                    .used.utilization_percent == 0,
+        "terminal transition should release the pending reservation exactly once");
+    ok &= ExpectStatus(
+        controller.ResolveTaskComputeShareUpdate(
+            "share-task", allocation_id, final_increase.update->revision,
+            true, now),
+        StatusCode::kOk,
+        "late acknowledgement for a superseded update should be idempotent");
+    return ok;
+}
+
+bool TestRuntimeComputeShareAcknowledgementAtLeaseDeadline() {
+    ResourceController controller;
+    const auto now = MonotonicClock::time_point{};
+    bool ok = ExpectStatus(
+        controller.RegisterNode(MakeGpuNode(), kAgentInstance, 1, now),
+        StatusCode::kOk, "lease-boundary node should register");
+    ok &= ExpectStatus(
+        controller.SubmitTask(MakeGpuTask("lease-boundary-share", 40)),
+        StatusCode::kOk, "lease-boundary task should submit");
+    const auto allocation =
+        controller.Allocate("lease-boundary-share", 10ms, now);
+    if (!allocation.allocation.has_value()) {
+        return Expect(false, "lease-boundary task should allocate");
+    }
+    ok &= ExpectStatus(
+        controller.ReportTaskState(
+            "lease-boundary-share",
+            allocation.allocation->lease.generation, TaskState::kRunning,
+            now),
+        StatusCode::kOk, "lease-boundary task should enter running state");
+    const auto update = controller.StageTaskComputeShareUpdate(
+        {"lease-boundary-share", {}, 60, 0}, now);
+    if (!update.update.has_value()) {
+        return Expect(false, "lease-boundary update should stage");
+    }
+
+    ok &= ExpectStatus(
+        controller.ResolveTaskComputeShareUpdate(
+            "lease-boundary-share",
+            allocation.allocation->allocation_id, update.update->revision,
+            true, now + 10ms),
+        StatusCode::kOk,
+        "acknowledgement at the exact deadline should reconcile as expiry");
+    const auto task = controller.GetTask("lease-boundary-share");
+    const auto node = controller.GetNode("node-a");
+    ok &= Expect(
+        task.has_value() && task->state == TaskState::kExpired &&
+            !task->allocation.has_value() &&
+            task->compute_share_update.has_value() &&
+            task->compute_share_update->state ==
+                TaskComputeShareUpdateState::kSuperseded &&
+            node.has_value() &&
+            node->compute_resources.front().used.utilization_percent == 0,
+        "expired acknowledgement should supersede its update and release the reserved increase");
+
+    ok &= ExpectStatus(
+        controller.SubmitTask(
+            MakeGpuTask("request-deadline-share", 40)),
+        StatusCode::kOk, "request-deadline task should submit");
+    const auto request_deadline_allocation = controller.Allocate(
+        "request-deadline-share", 10ms, now + 10ms);
+    if (!request_deadline_allocation.allocation.has_value()) {
+        return Expect(false, "request-deadline task should allocate");
+    }
+    ok &= ExpectStatus(
+        controller.ReportTaskState(
+            "request-deadline-share",
+            request_deadline_allocation.allocation->lease.generation,
+            TaskState::kRunning, now + 10ms),
+        StatusCode::kOk,
+        "request-deadline task should enter running state");
+    ok &= ExpectStatus(
+        controller.StageTaskComputeShareUpdate(
+                      {"request-deadline-share", {}, 60, 0},
+                      now + 20ms)
+            .status,
+        StatusCode::kFailedPrecondition,
+        "share request at the exact deadline should expire the allocation");
+    const auto request_deadline_task =
+        controller.GetTask("request-deadline-share");
+    const auto request_deadline_node = controller.GetNode("node-a");
+    ok &= Expect(
+        request_deadline_task.has_value() &&
+            request_deadline_task->state == TaskState::kExpired &&
+            request_deadline_node.has_value() &&
+            request_deadline_node->compute_resources.front()
+                    .used.utilization_percent == 0,
+        "expired share request should release its allocation immediately");
+    return ok;
+}
+
+bool TestRuntimeComputeShareRequiresUnambiguousResource() {
+    ResourceController controller;
+    const auto now = MonotonicClock::time_point{};
+    NodeDescriptor node = MakeGpuNode();
+    node.compute_resources.push_back(MakeComputeResource(
+        "gpu-1", ComputeKind::kGpu, "gpu-medium", ComputeTier::kMedium));
+    TaskSpec task = MakeGpuTask("multi-resource-share", 20);
+    task.compute_resources.front().count = 2;
+
+    bool ok = ExpectStatus(
+        controller.RegisterNode(node, kAgentInstance, 1, now),
+        StatusCode::kOk, "multi-resource node should register");
+    ok &= ExpectStatus(controller.SubmitTask(task), StatusCode::kOk,
+                       "multi-resource task should submit");
+    const auto allocation =
+        controller.Allocate("multi-resource-share", 30s, now);
+    if (!allocation.allocation.has_value()) {
+        return Expect(false, "multi-resource task should allocate");
+    }
+    ok &= ExpectStatus(
+        controller.ReportTaskState(
+            "multi-resource-share", allocation.allocation->lease.generation,
+            TaskState::kRunning, now),
+        StatusCode::kOk, "multi-resource task should enter running state");
+    ok &= ExpectStatus(
+        controller.StageTaskComputeShareUpdate(
+                      {"multi-resource-share", {}, 40, 0}, now)
+            .status,
+        StatusCode::kInvalidArgument,
+        "multi-resource update should require an explicit resource ID");
+    const auto selected = controller.StageTaskComputeShareUpdate(
+        {"multi-resource-share", "gpu-1", 40, 0}, now);
+    ok &= ExpectStatus(selected.status, StatusCode::kOk,
+                       "explicit accelerator update should stage");
+    ok &= Expect(selected.update.has_value() &&
+                     selected.update->resource_id == "gpu-1",
+                 "explicit update should select the requested accelerator");
     return ok;
 }
 
@@ -992,7 +1305,11 @@ bool TestReplaceablePlacementPolicy() {
 } // namespace
 
 int main() {
-    const bool ok = TestAllocationAccountingAndIdempotentRelease() && TestLeaseRenewalAndExpiry() &&
+    const bool ok = TestAllocationAccountingAndIdempotentRelease() &&
+                    TestRuntimeComputeShareAccounting() &&
+                    TestRuntimeComputeShareAcknowledgementAtLeaseDeadline() &&
+                    TestRuntimeComputeShareRequiresUnambiguousResource() &&
+                    TestLeaseRenewalAndExpiry() &&
                     TestHeartbeatHealthAndGeneration() && TestNodeTaskAdmissionCapability() &&
                     TestAgentTakeoverAndInventoryReconciliation() &&
                     TestSixComputeKindsProfilesAndNetworkPooling() &&

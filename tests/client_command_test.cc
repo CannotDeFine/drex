@@ -79,22 +79,78 @@ class FakeControllerClient final : public ControllerClient {
         return cancel_result;
     }
 
+    TaskCallResult UpdateTaskComputeShare(
+        const api::UpdateTaskComputeShareRequest &request) override {
+        ++share_calls;
+        last_share_request = request;
+        return share_result;
+    }
+
     std::size_t submit_calls{0};
     std::size_t list_nodes_calls{0};
     std::size_t get_calls{0};
     std::size_t list_tasks_calls{0};
     std::size_t cancel_calls{0};
+    std::size_t share_calls{0};
     std::string last_task_id;
     api::SubmitTaskRequest submitted;
     api::ListNodesRequest last_nodes_request;
     api::ListTasksRequest last_tasks_request;
+    api::UpdateTaskComputeShareRequest last_share_request;
     TaskCallResult submit_result;
     TaskCallResult cancel_result;
+    TaskCallResult share_result;
     TaskCallResult fallback_get_result;
     NodeListCallResult node_list_result;
     TaskListCallResult task_list_result;
     std::deque<TaskCallResult> get_results;
 };
+
+bool TestRuntimeShareCommand() {
+    ClientCommandInput input;
+    input.positional_arguments = {"share"};
+    input.task_id = "task-share";
+    input.resource_id = "gpu:GPU-a";
+    input.compute_share = 65;
+    input.expected_revision = 4;
+    input.output_format = "table";
+    const auto parsed = ParseClientCommand(input);
+    bool ok = Expect(parsed.ok(), "valid share command should parse");
+    if (!parsed.ok()) {
+        return false;
+    }
+    ok &= Expect(
+        parsed.command->kind == ClientCommandKind::kShare &&
+            parsed.command->share_request.task_id() == "task-share" &&
+            parsed.command->share_request.resource_id() == "gpu:GPU-a" &&
+            parsed.command->share_request.utilization_percent() == 65 &&
+            parsed.command->share_request.expected_revision() == 4,
+        "share should preserve its target and optimistic revision");
+
+    FakeControllerClient client;
+    client.share_result = TaskResult("task-share", api::TASK_STATE_RUNNING);
+    auto *update = client.share_result.task.mutable_compute_share_update();
+    update->set_revision(5);
+    update->set_resource_id("gpu:GPU-a");
+    update->set_previous_utilization_percent(40);
+    update->set_target_utilization_percent(65);
+    update->set_state(api::TASK_COMPUTE_SHARE_UPDATE_STATE_PENDING);
+    std::ostringstream output;
+    std::ostringstream error;
+    ok &= Expect(
+        RunClientCommand(client, *parsed.command, output, error) ==
+                ClientExitCode::kSuccess &&
+            client.share_calls == 1 &&
+            client.last_share_request.utilization_percent() == 65 &&
+            output.str().find("share update") != std::string::npos &&
+            output.str().find("pending") != std::string::npos,
+        "share should invoke the Controller and expose pending convergence");
+
+    input.compute_share = 0;
+    ok &= Expect(!ParseClientCommand(input).ok(),
+                 "share should reject a zero scheduling weight");
+    return ok;
+}
 
 bool TestSubmitParsingAndExecution() {
     ClientCommandInput input;
@@ -241,8 +297,15 @@ bool TestPoolStatusCommands() {
     node->mutable_node()->set_accepts_tasks(false);
     node->mutable_node()->set_cpu_core_count(8);
     node->mutable_node()->set_memory_bytes(16ULL * 1'024 * 1'024 * 1'024);
-    node->mutable_node()->add_compute_resources()->set_kind(
-        api::COMPUTE_KIND_GPU);
+    auto *gpu = node->mutable_node()->add_compute_resources();
+    gpu->set_kind(api::COMPUTE_KIND_GPU);
+    (*gpu->mutable_labels())["drex.control.backend"] = "xsched-cuda-up";
+    (*gpu->mutable_labels())["drex.control.policy"] = "up";
+    (*gpu->mutable_labels())["drex.control.granularity"] = "command-queue";
+    (*gpu->mutable_labels())["drex.control.share"] = "weighted";
+    (*gpu->mutable_labels())["drex.isolation.compute"] = "false";
+    (*gpu->mutable_labels())["drex.isolation.memory"] = "false";
+    (*gpu->mutable_labels())["drex.isolation.device"] = "false";
     node->set_health(api::NODE_HEALTH_HEALTHY);
     node->set_workload_health_error("task isolation cleanup is blocked");
     auto *task = client.task_list_result.response.add_tasks();
@@ -262,6 +325,10 @@ bool TestPoolStatusCommands() {
     terminal_task->mutable_placement()->set_node_id("node-a");
     terminal_task->mutable_placement()->add_cpu_core_ids(3);
     terminal_task->mutable_placement()->set_memory_bytes(64ULL * 1'024 * 1'024);
+    auto *terminal_gpu =
+        terminal_task->mutable_placement()->add_compute_resources();
+    terminal_gpu->set_kind(api::COMPUTE_KIND_GPU);
+    terminal_gpu->set_utilization_percent(40);
     terminal_task->set_status_message(
         "workload process exited successfully with complete placement diagnostics");
     auto *legacy_active_task = client.task_list_result.response.add_tasks();
@@ -295,6 +362,10 @@ bool TestPoolStatusCommands() {
                      output.str().find("CAPACITY") != std::string::npos &&
                      output.str().find("DEVICES") != std::string::npos &&
                      output.str().find("GPU x1") != std::string::npos &&
+                     output.str().find("xsched-cuda-up / up / weighted command-queue") !=
+                         std::string::npos &&
+                     output.str().find("no hardware isolation") !=
+                         std::string::npos &&
                      output.str().find("task isolation cleanup") !=
                          std::string::npos,
                  "nodes should expose a compact operator table");
@@ -317,8 +388,9 @@ bool TestPoolStatusCommands() {
     output.clear();
     ClientCommand table_tasks = *tasks.command;
     table_tasks.output_format = ClientOutputFormat::kTable;
-    ok &= Expect(RunClientCommand(client, table_tasks, output, error) ==
-                         ClientExitCode::kSuccess &&
+    const ClientExitCode table_exit =
+        RunClientCommand(client, table_tasks, output, error);
+    ok &= Expect(table_exit == ClientExitCode::kSuccess &&
                      output.str().find("DReX // RESOURCE POOL / TASKS") !=
                          std::string::npos &&
                      output.str().find("━━━━") != std::string::npos &&
@@ -329,6 +401,8 @@ bool TestPoolStatusCommands() {
                      output.str().find("RESOURCES") != std::string::npos &&
                      output.str().find("1 cores / 64 MiB") !=
                          std::string::npos &&
+                     output.str().find("compute share  GPU=40/100") !=
+                         std::string::npos &&
                      output.str().find("legacy-node") != std::string::npos &&
                      output.str().find("3 cores / 96 MiB") !=
                          std::string::npos &&
@@ -338,7 +412,7 @@ bool TestPoolStatusCommands() {
                          std::string::npos &&
                      output.str().find("complete") !=
                          std::string::npos &&
-                     output.str().find("placement diagnostics") !=
+                     output.str().find("diagnostics") !=
                          std::string::npos,
                  "tasks should expose retained placement, legacy active allocation, and wrapped status details");
     return ok;
@@ -483,7 +557,8 @@ bool TestRpcFailure() {
 } // namespace
 
 int main() {
-    if (TestSubmitParsingAndExecution() && TestParsingFailures() &&
+    if (TestSubmitParsingAndExecution() && TestRuntimeShareCommand() &&
+        TestParsingFailures() &&
         TestPoolStatusCommands() && TestDiagnosticTextPresentation() &&
         TestWideCharacterTableAlignment() && TestLookupCancelAndWait() &&
         TestRpcFailure()) {

@@ -52,13 +52,15 @@ ABSL_FLAG(std::string, gpu_profile, "nvidia-gpu", "Resource profile assigned to 
 ABSL_FLAG(bool, enable_task_execution, false,
           "Enable the opt-in task execution loop.");
 ABSL_FLAG(std::string, scheduling_backend, "none",
-          "Accelerator scheduling backend: none or xsched-cuda.");
+          "Accelerator scheduling backend: none or xsched-cuda-up.");
 ABSL_FLAG(std::string, xsched_library_directory, "",
           "Absolute directory containing the XSched CUDA interception libraries.");
 ABSL_FLAG(std::string, xsched_server_address, "127.0.0.1:50000",
           "Node-local XSched xserver HTTP address.");
 ABSL_FLAG(std::int32_t, xsched_probe_timeout_ms, 1'000,
           "Timeout for the XSched xserver readiness probe.");
+ABSL_FLAG(std::int64_t, xsched_up_timeslice_us, 5'000,
+          "Node-wide XSched UP scheduling timeslice in microseconds.");
 ABSL_FLAG(std::int64_t, xsched_health_check_interval_ms, 1'000,
           "Interval between background XSched readiness checks.");
 ABSL_FLAG(std::string, workspace_root, "",
@@ -125,6 +127,8 @@ bool RunAgent(const sigset_t &signals) {
         absl::GetFlag(FLAGS_xsched_server_address);
     scheduling_configuration.xsched_probe_timeout_ms =
         absl::GetFlag(FLAGS_xsched_probe_timeout_ms);
+    scheduling_configuration.xsched_up_timeslice_us =
+        absl::GetFlag(FLAGS_xsched_up_timeslice_us);
     auto scheduling = drex::agent::BuildSchedulingBackend(
         scheduling_configuration);
     if (!scheduling.ok()) {
@@ -184,8 +188,10 @@ bool RunAgent(const sigset_t &signals) {
     drex::agent::ExecutionInventoryOptions execution_inventory_options;
     execution_inventory_options.execution_enabled =
         absl::GetFlag(FLAGS_enable_task_execution);
-    execution_inventory_options.gpu_execution_enabled =
-        scheduling.enables_gpu_execution;
+    if (scheduling.backend != nullptr) {
+        execution_inventory_options.accelerator_control =
+            scheduling.backend->Capabilities();
+    }
     if (task_isolator != nullptr) {
         execution_inventory_options.delegated_cpu_ids =
             task_isolator->available_cpu_ids();
@@ -197,14 +203,13 @@ bool RunAgent(const sigset_t &signals) {
             std::move(*inventory.node), execution_inventory_options);
     if (absl::GetFlag(FLAGS_enable_task_execution) &&
         !node_inventory.accepts_tasks) {
-        if (scheduling.enables_gpu_execution &&
-            std::none_of(node_inventory.compute_resources.begin(),
-                         node_inventory.compute_resources.end(),
-                         [](const auto &descriptor) {
-                             return descriptor.kind ==
-                                    drex::resource::ComputeKind::kGpu;
-                         })) {
-            std::cerr << "XSched CUDA backend requires at least one discovered GPU\n";
+        const std::size_t gpu_count = static_cast<std::size_t>(std::count_if(
+            node_inventory.compute_resources.begin(),
+            node_inventory.compute_resources.end(), [](const auto &descriptor) {
+                return descriptor.kind == drex::resource::ComputeKind::kGpu;
+            }));
+        if (scheduling.enables_gpu_execution && gpu_count != 1) {
+            std::cerr << "XSched CUDA UP backend requires exactly one discovered GPU because its scheduling domain is node-global\n";
         } else {
             std::cerr << "delegated cgroup CPU set contains no discovered online CPU\n";
         }

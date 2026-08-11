@@ -94,19 +94,23 @@ Clients submit declarative task and resource requirements to the controller.
 They do not choose a worker, mutate controller accounting directly, or rely on
 an inbound connection to a worker. The production `drex-client` uses the same
 versioned bRPC Controller API for submission, node and task inventory queries,
-single-task lookup, cancellation, and task waiting. Submitted executable and
-working-directory paths are interpreted by the selected Agent and must satisfy
-that Agent's configured policy roots.
+single-task lookup, runtime compute-share updates, cancellation, and task
+waiting. Submitted executable and working-directory paths are interpreted by
+the selected Agent and must satisfy that Agent's configured policy roots.
 
 ### Scheduling adapters
 
-An adapter translates DReX allocation intent into a node-local scheduling
-backend. The first `XschedCudaBackend` prepares XSched's transparent CUDA
-environment and library path from a validated allocation lease. XQueue handles
-remain inside the workload process, so DReX does not call XSched's queue APIs
-from the Controller or Agent. DReX remains correct when the adapter is
-disabled. See [Node Scheduling Backends](scheduling-backends.md) for the exact
-boundary.
+An adapter translates DReX allocation intent into node-local scheduling
+control. The first `XschedCudaUpBackend` prepares XSched's transparent CUDA UP
+environment and library path from a validated allocation lease. The Agent
+tracks the launched process identity and uses the node-local xserver HTTP
+surface to discover that workload's XQueues and change their UP weights. The
+Controller never owns XQueue handles or calls XSched. The adapter publishes its
+policy, domain, granularity, sharing behavior, and isolation capabilities with
+executable inventory. XSched UP currently provides work-conserving queue
+weights, not GPU compute or memory isolation. DReX remains correct when the
+adapter is disabled. See [Node Scheduling Backends](scheduling-backends.md) for
+the exact boundary.
 
 ## Core data model
 
@@ -121,7 +125,7 @@ The control plane uses DReX-owned, versioned types:
 - `Task`: shell-free process description, requested resources, and lifecycle
   state;
 - `Allocation`: assigned node, compute resource IDs, CPU cores, memory,
-  network channel, bandwidth, and utilization;
+  network channel, bandwidth, and backend-defined scheduling share;
 - `TaskPlacement`: lease-free observation of the most recent allocation,
   retained after its resources are released;
 - `Lease`: allocation ownership, generation, and expiry.
@@ -161,6 +165,8 @@ models, and every profile declares a low, medium, or high tier.
 7. External scheduler failures do not silently corrupt DReX accounting.
 8. Isolation cleanup and result reconciliation failures close admission before
    Controller capacity can be reused unsafely.
+9. Runtime share increases are reserved before delivery, while decreases are
+   released only after the Agent acknowledges application.
 
 ## Source layout
 
@@ -196,7 +202,7 @@ release, command acknowledgement, and maintenance sweeps.
 
 The first user Client is implemented in `client/`. Its reusable bRPC adapter
 preserves stable Controller error codes, while `drex-client` provides submit,
-nodes, get, tasks, cancel, and wait commands. The CLI preserves process
+nodes, get, tasks, share, cancel, and wait commands. The CLI preserves process
 arguments as an argv vector, selects a compact operator table on a terminal and
 a complete protobuf JSON response when redirected. The operator view uses a
 compact, borderless DReX status panel with semantic color only on interactive
@@ -216,8 +222,8 @@ disabled by default and requires explicit workspace, executable,
 state-directory, and delegated-cgroup policy before enabling the CPU execution
 loop. Nodes with that loop disabled register `accepts_tasks=false` and are
 excluded from placement. The default execution mode advertises only delegated
-online CPU IDs and memory; enabling the XSched CUDA backend additionally
-advertises discovered NVIDIA GPUs.
+online CPU IDs and memory; enabling the XSched CUDA UP backend additionally
+advertises one discovered NVIDIA GPU and its control capabilities.
 
 The local process executor revalidates the allocation and deadline, confines
 canonical executable and working-directory paths to Agent policy roots, merges
@@ -256,10 +262,11 @@ current inventory, an unexpired lease generation, and concrete CPU, compute,
 memory, and network capacity before creating a scheduling request. This
 structural validation does not authenticate who sent the allocation; the
 future authenticated control channel must enforce Controller identity at its
-transport boundary. The transparent CUDA adapter converts validated options
-and hints into a structured XSched launch environment without adding XSched as
-a source or build dependency. The local process executor applies this
-configuration to child processes. See
+transport boundary. The transparent CUDA UP adapter converts a validated
+logical share into a structured, weighted XSched launch environment without
+adding XSched as a source or build dependency. The local process executor
+applies this configuration to child processes and fences runtime share changes
+by task, allocation, lease generation, resource, and update revision. See
 [Node Scheduling Backends](scheduling-backends.md).
 
 The domain core remains independent of bRPC and wall-clock time. The service

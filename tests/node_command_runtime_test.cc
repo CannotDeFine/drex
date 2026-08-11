@@ -96,6 +96,22 @@ api::NodeCommand MakeCancelCommand() {
     return command;
 }
 
+api::NodeCommand MakeComputeShareUpdateCommand() {
+    api::NodeCommand command;
+    command.set_command_id("command-share-allocation-1-7");
+    command.set_sequence(3);
+    command.set_node_id("node-a");
+    command.set_agent_instance_id("instance-a");
+    auto *update = command.mutable_update_compute_share();
+    update->set_task_id("task-a");
+    update->set_allocation_id("allocation-1");
+    update->set_lease_generation(1);
+    update->set_revision(7);
+    update->set_resource_id("gpu-0");
+    update->set_utilization_percent(75);
+    return command;
+}
+
 class ScriptedControllerClient final : public ControllerClient {
   public:
     ControllerCallResult RegisterNode(const NodeDescriptor &, const std::string &,
@@ -168,10 +184,23 @@ class ScriptedExecutor final : public NodeCommandExecutor {
         return result;
     }
 
+    CommandExecutionResult UpdateComputeShare(
+        const api::UpdateTaskComputeShareCommand &update) override {
+        compute_share_updates.push_back(update);
+        if (update_results.empty()) {
+            return CommandExecutionResult::Applied("share update applied");
+        }
+        CommandExecutionResult result = std::move(update_results.front());
+        update_results.pop_front();
+        return result;
+    }
+
     std::deque<CommandExecutionResult> launch_results;
     std::deque<CommandExecutionResult> cancel_results;
+    std::deque<CommandExecutionResult> update_results;
     std::vector<std::string> launched_allocations;
     std::vector<std::string> canceled_allocations;
+    std::vector<api::UpdateTaskComputeShareCommand> compute_share_updates;
 };
 
 bool TestExecutionAndAcknowledgementRetries() {
@@ -302,6 +331,53 @@ bool TestAcknowledgementDiagnosticIsBounded() {
                 drex::control_limits::kMaximumDiagnosticBytes &&
             EndsWith(client.acknowledgements.front().message, marker),
         "Agent command acknowledgements should bound executor diagnostics");
+}
+
+bool TestComputeShareUpdateDispatchAndRetry() {
+    ScriptedControllerClient client;
+    ScriptedExecutor executor;
+    const api::NodeCommand update = MakeComputeShareUpdateCommand();
+    client.poll_results.push_back(
+        {ControllerCallResult::Success(), {update}});
+    client.poll_results.push_back(
+        {ControllerCallResult::Success(), {update}});
+    executor.update_results.push_back(
+        CommandExecutionResult::Retryable("XSched is recovering"));
+    executor.update_results.push_back(
+        CommandExecutionResult::Applied("XSched queues updated"));
+
+    NodeCommandProcessorOptions options;
+    options.node_id = "node-a";
+    options.agent_instance_id = "instance-a";
+    options.poll_wait_timeout_ms = 0;
+    NodeCommandProcessor processor(std::move(options), client, executor);
+
+    const auto unavailable = processor.Step();
+    bool ok = Expect(
+        unavailable.kind == NodeCommandStepKind::kRetry &&
+            client.acknowledgements.empty() &&
+            executor.compute_share_updates.size() == 1,
+        "retryable share update should remain unacknowledged");
+    const auto applied = processor.Step();
+    ok &= Expect(
+        applied.kind == NodeCommandStepKind::kProcessed &&
+            executor.compute_share_updates.size() == 2 &&
+            client.acknowledgements.size() == 1 &&
+            client.acknowledgements.front().result ==
+                api::NODE_COMMAND_RESULT_APPLIED &&
+            client.acknowledgements.front().command_id == update.command_id(),
+        "redelivered share update should be applied and acknowledged");
+    if (!executor.compute_share_updates.empty()) {
+        const auto &delivered = executor.compute_share_updates.back();
+        ok &= Expect(delivered.task_id() == "task-a" &&
+                         delivered.allocation_id() == "allocation-1" &&
+                         delivered.lease_generation() == 1 &&
+                         delivered.revision() == 7 &&
+                         delivered.resource_id() == "gpu-0" &&
+                         delivered.utilization_percent() == 75,
+                     "Agent should preserve the complete runtime-share command");
+    }
+    return ok;
 }
 
 NodeDescriptor MakeNode() {
@@ -493,6 +569,7 @@ int main() {
     const bool ok = TestExecutionAndAcknowledgementRetries() &&
                     TestRetryableLaunchIsNotAcknowledged() &&
                     TestAcknowledgementDiagnosticIsBounded() &&
+                    TestComputeShareUpdateDispatchAndRetry() &&
                     TestRemoteCommandRuntimeEndToEnd();
     if (ok) {
         std::cout << "node_command_runtime_test: PASS\n";

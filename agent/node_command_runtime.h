@@ -44,6 +44,12 @@ class NodeCommandExecutor {
         const ::drex::control::v1::LaunchTaskCommand &launch) = 0;
     [[nodiscard]] virtual CommandExecutionResult Cancel(
         const ::drex::control::v1::CancelTaskCommand &cancellation) = 0;
+    [[nodiscard]] virtual CommandExecutionResult UpdateComputeShare(
+        const ::drex::control::v1::UpdateTaskComputeShareCommand &update) {
+        (void)update;
+        return CommandExecutionResult::Rejected(
+            "node command executor does not support runtime compute-share updates");
+    }
 };
 
 enum class NodeCommandStepKind {

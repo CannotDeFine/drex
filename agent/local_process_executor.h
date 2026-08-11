@@ -75,6 +75,8 @@ class LocalProcessExecutor final : public NodeCommandExecutor,
         const ::drex::control::v1::LaunchTaskCommand &launch) override;
     [[nodiscard]] CommandExecutionResult Cancel(
         const ::drex::control::v1::CancelTaskCommand &cancellation) override;
+    [[nodiscard]] CommandExecutionResult UpdateComputeShare(
+        const ::drex::control::v1::UpdateTaskComputeShareCommand &update) override;
     [[nodiscard]] LocalProcessExecutorSnapshot Snapshot() const;
     [[nodiscard]] std::vector<TrackedTaskLease> ActiveLeases() const override;
     bool ApplyLeaseRenewal(

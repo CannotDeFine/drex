@@ -63,6 +63,47 @@ SchedulingPreparationResult SchedulingPreparationResult::Unavailable(
     return result;
 }
 
+bool SchedulingRuntimeUpdateResult::ok() const {
+    return disposition == SchedulingRuntimeUpdateDisposition::kApplied &&
+           error.empty();
+}
+
+bool SchedulingRuntimeUpdateResult::retryable() const {
+    return disposition == SchedulingRuntimeUpdateDisposition::kUnavailable;
+}
+
+SchedulingRuntimeUpdateResult SchedulingRuntimeUpdateResult::Applied() {
+    return {SchedulingRuntimeUpdateDisposition::kApplied, {}};
+}
+
+SchedulingRuntimeUpdateResult SchedulingRuntimeUpdateResult::Rejected(
+    std::string error) {
+    return {SchedulingRuntimeUpdateDisposition::kRejected, std::move(error)};
+}
+
+SchedulingRuntimeUpdateResult SchedulingRuntimeUpdateResult::Unavailable(
+    std::string error) {
+    return {SchedulingRuntimeUpdateDisposition::kUnavailable,
+            std::move(error)};
+}
+
+void SchedulingBackend::TrackRuntimeWorkload(
+    const SchedulingRuntimeWorkload &workload) const {
+    (void)workload;
+}
+
+void SchedulingBackend::ForgetRuntimeWorkload(
+    std::string_view allocation_id) const {
+    (void)allocation_id;
+}
+
+SchedulingRuntimeUpdateResult SchedulingBackend::UpdateRuntimeShare(
+    const SchedulingRuntimeUpdate &update) const {
+    (void)update;
+    return SchedulingRuntimeUpdateResult::Rejected(
+        "scheduling backend does not support runtime share updates");
+}
+
 std::string SchedulingBackend::RefreshReadiness() {
     std::string error;
     try {

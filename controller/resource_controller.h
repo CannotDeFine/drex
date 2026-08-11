@@ -174,6 +174,24 @@ struct NodeSnapshot {
     std::vector<NetworkChannelSnapshot> network_channels;
 };
 
+enum class TaskComputeShareUpdateState {
+    kPending,
+    kApplied,
+    kRejected,
+    kSuperseded,
+};
+
+struct TaskComputeShareUpdate {
+    std::uint64_t revision{0};
+    std::string allocation_id;
+    std::uint64_t lease_generation{0};
+    std::string resource_id;
+    std::uint32_t previous_utilization_percent{0};
+    std::uint32_t target_utilization_percent{0};
+    TaskComputeShareUpdateState state{TaskComputeShareUpdateState::kPending};
+    std::string message;
+};
+
 struct TaskSnapshot {
     TaskSpec spec;
     TaskState state{TaskState::kPending};
@@ -182,6 +200,7 @@ struct TaskSnapshot {
     std::uint64_t last_allocation_generation{0};
     std::chrono::milliseconds lease_duration{30'000};
     std::string status_message;
+    std::optional<TaskComputeShareUpdate> compute_share_update;
 };
 
 struct NodeSnapshotPage {
@@ -209,6 +228,19 @@ struct TaskCancellationRequest {
     std::string message;
 };
 
+struct TaskComputeShareUpdateRequest {
+    std::string task_id;
+    std::string resource_id;
+    std::uint32_t utilization_percent{0};
+    std::uint64_t expected_revision{0};
+};
+
+struct TaskComputeShareUpdateResult {
+    Status status;
+    std::optional<TaskComputeShareUpdate> update;
+    bool command_required{false};
+};
+
 class ResourceController {
   public:
     explicit ResourceController(
@@ -233,6 +265,12 @@ class ResourceController {
     LeaseResult RenewLease(const std::string &task_id, std::uint64_t generation, std::chrono::milliseconds lease_duration, TimePoint now);
     Status ReportTaskState(const std::string &task_id, std::uint64_t generation, TaskState state, TimePoint now, std::string message = {});
     Status CancelTask(TaskCancellationRequest request);
+    TaskComputeShareUpdateResult StageTaskComputeShareUpdate(
+        const TaskComputeShareUpdateRequest &request, TimePoint now);
+    Status ResolveTaskComputeShareUpdate(
+        const std::string &task_id, const std::string &allocation_id,
+        std::uint64_t revision, bool applied, TimePoint now,
+        std::string message = {});
     std::size_t ExpireLeases(TimePoint now);
     void PruneTerminalTasks(const std::set<std::string> &protected_task_ids = {});
 
@@ -275,6 +313,7 @@ class ResourceController {
         std::uint64_t last_allocation_generation{0};
         std::chrono::milliseconds lease_duration{30'000};
         std::string status_message;
+        std::optional<TaskComputeShareUpdate> compute_share_update;
     };
 
     struct TaskStateTransition {
@@ -293,6 +332,8 @@ class ResourceController {
 
     bool TryCreateAllocation(const NodeRecord &node, const TaskSpec &task, Allocation *allocation) const;
     void ReserveAllocation(NodeRecord *node, const Allocation &allocation);
+    void SupersedePendingComputeShareUpdate(TaskRecord *task,
+                                            std::string message);
     void ReleaseAllocation(TaskRecord *task);
     Status FinishTask(TaskRecord *task, TaskState state, std::string message);
     mutable std::mutex mutex_;
@@ -302,6 +343,7 @@ class ResourceController {
     std::size_t max_terminal_tasks_{4'096};
     std::shared_ptr<const PlacementPolicy> placement_policy_;
     std::uint64_t next_allocation_generation_{1};
+    std::uint64_t next_compute_share_update_revision_{1};
 };
 
 } // namespace drex::controller
