@@ -36,6 +36,19 @@ ABSL_FLAG(std::int64_t, cpu_core_count, 1,
           "Number of CPU cores requested by a submitted task.");
 ABSL_FLAG(std::uint64_t, memory_bytes, 0,
           "Positive node-memory limit required by a submitted CPU task.");
+ABSL_FLAG(std::int64_t, gpu_count, 0,
+          "Number of GPUs requested by submit; current XSched execution "
+          "supports zero or one.");
+ABSL_FLAG(std::string, gpu_profile, "",
+          "Optional exact GPU resource profile required by submit.");
+ABSL_FLAG(std::string, gpu_minimum_tier, "",
+          "Optional minimum GPU tier: low, medium, or high.");
+ABSL_FLAG(std::uint64_t, gpu_memory_bytes, 0,
+          "GPU memory capacity reserved by submit.");
+ABSL_FLAG(std::int64_t, gpu_compute_units, 0,
+          "GPU compute-unit capacity reserved by submit.");
+ABSL_FLAG(std::int64_t, gpu_share, 0,
+          "GPU scheduling share required by submit (1..100).");
 ABSL_FLAG(std::int64_t, lease_duration_ms, 30'000,
           "Initial allocation lease duration for a submitted task.");
 ABSL_FLAG(std::int64_t, poll_interval_ms, 500,
@@ -69,6 +82,8 @@ Commands:
 Use --output=table for an operator view or --output=json for stable machine
 input. The default selects table on a terminal and JSON when redirected. Use --
 before a submitted executable when any process argument begins with '-'.
+GPU submit additionally requires --gpu_count=1 and --gpu_share=1..100; profile,
+minimum tier, memory, and compute-unit constraints are optional.
 )";
 
 bool RichTerminalOutput() {
@@ -112,6 +127,12 @@ drex::client::ClientCommandInput MakeCommandInput(
     input.working_directory = absl::GetFlag(FLAGS_working_directory);
     input.cpu_core_count = absl::GetFlag(FLAGS_cpu_core_count);
     input.memory_bytes = absl::GetFlag(FLAGS_memory_bytes);
+    input.gpu_count = absl::GetFlag(FLAGS_gpu_count);
+    input.gpu_profile = absl::GetFlag(FLAGS_gpu_profile);
+    input.gpu_minimum_tier = absl::GetFlag(FLAGS_gpu_minimum_tier);
+    input.gpu_memory_bytes = absl::GetFlag(FLAGS_gpu_memory_bytes);
+    input.gpu_compute_units = absl::GetFlag(FLAGS_gpu_compute_units);
+    input.gpu_share = absl::GetFlag(FLAGS_gpu_share);
     input.lease_duration_ms = absl::GetFlag(FLAGS_lease_duration_ms);
     input.poll_interval_ms = absl::GetFlag(FLAGS_poll_interval_ms);
     input.wait_timeout_ms = absl::GetFlag(FLAGS_wait_timeout_ms);

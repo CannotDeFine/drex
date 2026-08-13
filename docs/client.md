@@ -37,11 +37,36 @@ Environment entries use a comma-separated `KEY=VALUE` list. Values containing a
 comma are not representable by this initial CLI; callers that need them can use
 the public protobuf API directly.
 
-The current CLI exposes only CPU and node-memory requests, and both values must
-be positive so the Agent can enforce them with cpuset and `memory.max`. The
-control protocol and opt-in XSched CUDA UP Agent composition already represent
-GPU requirements; a future CLI change will expose those and other compute or
-network requests.
+CPU cores and node memory remain mandatory for every executable task so the
+Agent can enforce them with cpuset and `memory.max`. A GPU task adds one
+accelerator requirement:
+
+```bash
+drex-client submit \
+  --controller_address=10.0.0.10:8070 \
+  --task_id=gpu-job-42 \
+  --working_directory=/srv/drex/workspaces/gpu-job-42 \
+  --cpu_core_count=2 \
+  --memory_bytes=1073741824 \
+  --gpu_count=1 \
+  --gpu_profile=nvidia-gpu \
+  --gpu_minimum_tier=medium \
+  --gpu_share=50 \
+  --lease_duration_ms=120000 \
+  -- /srv/drex/bin/gpu-worker
+```
+
+The current XSched CUDA UP execution backend supports exactly one GPU per task,
+so `--gpu_count` accepts zero or one. A GPU request requires `--gpu_share` from
+1 through 100. The share is Controller-accounted capacity and an XSched UP
+relative queue weight, not an absolute utilization limit. `--gpu_profile` and
+`--gpu_minimum_tier` constrain resource identity and tier;
+`--gpu_memory_bytes` and `--gpu_compute_units` request optional device capacity
+that the Controller reserves and accounts. XSched UP does not enforce either
+dimension in hardware. Omitting those four constraints allows any executable
+GPU on the pool. Other accelerator kinds and network requirements remain
+available in the public protobuf API but are not yet exposed as first-party CLI
+flags.
 
 Task IDs contain at most 255 encoded bytes and make submission retries
 idempotent. The CLI rejects an oversized ID and an oversized process

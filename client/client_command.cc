@@ -94,6 +94,45 @@ ClientCommandParseResult ParseSubmit(const ClientCommandInput &input) {
         return ParseFailure(
             "CPU submit requires positive CPU cores and memory bytes");
     }
+    const bool has_gpu_constraints =
+        !input.gpu_profile.empty() || !input.gpu_minimum_tier.empty() ||
+        input.gpu_memory_bytes != 0 || input.gpu_compute_units != 0 ||
+        input.gpu_share != 0;
+    if (input.gpu_count < 0 || input.gpu_count > 1) {
+        return ParseFailure(
+            "--gpu_count must be 0 or 1 for the current XSched backend");
+    }
+    if (input.gpu_count == 0 && has_gpu_constraints) {
+        return ParseFailure(
+            "--gpu_count=1 is required when GPU constraints are specified");
+    }
+    if (!control_limits::IsOptionalStableIdentifier(input.gpu_profile)) {
+        return ParseFailure("--gpu_profile must not exceed 255 bytes");
+    }
+    api::ComputeTier gpu_minimum_tier =
+        api::COMPUTE_TIER_UNSPECIFIED;
+    if (!input.gpu_minimum_tier.empty()) {
+        if (input.gpu_minimum_tier == "low") {
+            gpu_minimum_tier = api::COMPUTE_TIER_LOW;
+        } else if (input.gpu_minimum_tier == "medium") {
+            gpu_minimum_tier = api::COMPUTE_TIER_MEDIUM;
+        } else if (input.gpu_minimum_tier == "high") {
+            gpu_minimum_tier = api::COMPUTE_TIER_HIGH;
+        } else {
+            return ParseFailure(
+                "--gpu_minimum_tier must be low, medium, or high");
+        }
+    }
+    if (input.gpu_compute_units < 0 ||
+        input.gpu_compute_units > std::numeric_limits<std::uint32_t>::max()) {
+        return ParseFailure(
+            "--gpu_compute_units must fit an unsigned 32-bit integer");
+    }
+    if (input.gpu_count == 1 &&
+        (input.gpu_share <= 0 || input.gpu_share > 100)) {
+        return ParseFailure(
+            "GPU submit requires --gpu_share between 1 and 100");
+    }
     if (input.lease_duration_ms <= 0) {
         return ParseFailure("--lease_duration_ms must be positive");
     }
@@ -147,6 +186,18 @@ ClientCommandParseResult ParseSubmit(const ClientCommandInput &input) {
     task->mutable_resources()->set_cpu_core_count(
         static_cast<std::uint32_t>(input.cpu_core_count));
     task->mutable_resources()->set_memory_bytes(input.memory_bytes);
+    if (input.gpu_count == 1) {
+        auto *gpu = task->mutable_resources()->add_compute_resources();
+        gpu->set_kind(api::COMPUTE_KIND_GPU);
+        gpu->set_count(1);
+        gpu->set_minimum_tier(gpu_minimum_tier);
+        gpu->set_profile(input.gpu_profile);
+        gpu->set_memory_bytes(input.gpu_memory_bytes);
+        gpu->set_compute_units(
+            static_cast<std::uint32_t>(input.gpu_compute_units));
+        gpu->set_utilization_percent(
+            static_cast<std::uint32_t>(input.gpu_share));
+    }
     auto *process = task->mutable_process();
     for (auto argument = std::next(input.positional_arguments.begin());
          argument != input.positional_arguments.end(); ++argument) {

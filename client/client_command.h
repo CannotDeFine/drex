@@ -50,6 +50,12 @@ struct ClientCommandInput {
     bool rich_output{false};
     std::int64_t cpu_core_count{1};
     std::uint64_t memory_bytes{0};
+    std::int64_t gpu_count{0};
+    std::string gpu_profile;
+    std::string gpu_minimum_tier;
+    std::uint64_t gpu_memory_bytes{0};
+    std::int64_t gpu_compute_units{0};
+    std::int64_t gpu_share{0};
     std::int64_t lease_duration_ms{30'000};
     std::int64_t poll_interval_ms{500};
     std::int64_t wait_timeout_ms{60'000};

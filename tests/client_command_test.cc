@@ -205,6 +205,90 @@ bool TestSubmitParsingAndExecution() {
     return ok;
 }
 
+ClientCommandInput MakeGpuSubmitInput() {
+    ClientCommandInput input;
+    input.positional_arguments = {"submit", "/srv/drex/bin/gpu-worker"};
+    input.task_id = "task-gpu-submit";
+    input.working_directory = "/srv/drex/workspaces/task-gpu-submit";
+    input.cpu_core_count = 2;
+    input.memory_bytes = 1ULL << 30U;
+    input.gpu_count = 1;
+    input.gpu_profile = "nvidia-gpu";
+    input.gpu_minimum_tier = "medium";
+    input.gpu_memory_bytes = 8ULL << 30U;
+    input.gpu_compute_units = 40;
+    input.gpu_share = 50;
+    return input;
+}
+
+bool TestGpuSubmitParsing() {
+    ClientCommandInput input = MakeGpuSubmitInput();
+    const auto parsed = ParseClientCommand(input);
+    bool ok = Expect(parsed.ok(), "valid GPU submit should parse");
+    if (!parsed.ok()) {
+        return false;
+    }
+    const auto &resources =
+        parsed.command->submit_request.task().resources();
+    ok &= Expect(
+        resources.compute_resources_size() == 1 &&
+            resources.compute_resources(0).kind() == api::COMPUTE_KIND_GPU &&
+            resources.compute_resources(0).count() == 1 &&
+            resources.compute_resources(0).profile() == "nvidia-gpu" &&
+            resources.compute_resources(0).minimum_tier() ==
+                api::COMPUTE_TIER_MEDIUM &&
+            resources.compute_resources(0).memory_bytes() == (8ULL << 30U) &&
+            resources.compute_resources(0).compute_units() == 40 &&
+            resources.compute_resources(0).utilization_percent() == 50,
+        "GPU submit should preserve every accelerator constraint");
+
+    FakeControllerClient client;
+    client.submit_result =
+        TaskResult("task-gpu-submit", api::TASK_STATE_ALLOCATED);
+    std::ostringstream output;
+    std::ostringstream error;
+    ok &= Expect(
+        RunClientCommand(client, *parsed.command, output, error) ==
+                ClientExitCode::kSuccess &&
+            client.submit_calls == 1 &&
+            client.submitted.task()
+                    .resources()
+                    .compute_resources(0)
+                    .utilization_percent() == 50,
+        "GPU submit should send the parsed requirement unchanged");
+
+    input = MakeGpuSubmitInput();
+    input.gpu_count = 2;
+    ok &= Expect(!ParseClientCommand(input).ok(),
+                 "GPU submit should reject unsupported multi-GPU execution");
+    input = MakeGpuSubmitInput();
+    input.gpu_share = 0;
+    ok &= Expect(!ParseClientCommand(input).ok(),
+                 "GPU submit should require a scheduling share");
+    input = MakeGpuSubmitInput();
+    input.gpu_share = 101;
+    ok &= Expect(!ParseClientCommand(input).ok(),
+                 "GPU submit should reject an oversized scheduling share");
+    input = MakeGpuSubmitInput();
+    input.gpu_minimum_tier = "ultra";
+    ok &= Expect(!ParseClientCommand(input).ok(),
+                 "GPU submit should reject an unknown minimum tier");
+    input = MakeGpuSubmitInput();
+    input.gpu_compute_units = -1;
+    ok &= Expect(!ParseClientCommand(input).ok(),
+                 "GPU submit should reject negative compute capacity");
+    input = MakeGpuSubmitInput();
+    input.gpu_count = 0;
+    ok &= Expect(!ParseClientCommand(input).ok(),
+                 "GPU constraints should require an explicit GPU count");
+    input = MakeGpuSubmitInput();
+    input.gpu_profile.assign(
+        drex::control_limits::kMaximumStableIdentifierBytes + 1, 'p');
+    ok &= Expect(!ParseClientCommand(input).ok(),
+                 "GPU submit should reject an oversized profile");
+    return ok;
+}
+
 bool TestParsingFailures() {
     bool ok = true;
     ClientCommandInput input;
@@ -557,8 +641,8 @@ bool TestRpcFailure() {
 } // namespace
 
 int main() {
-    if (TestSubmitParsingAndExecution() && TestRuntimeShareCommand() &&
-        TestParsingFailures() &&
+    if (TestSubmitParsingAndExecution() && TestGpuSubmitParsing() &&
+        TestRuntimeShareCommand() && TestParsingFailures() &&
         TestPoolStatusCommands() && TestDiagnosticTextPresentation() &&
         TestWideCharacterTableAlignment() && TestLookupCancelAndWait() &&
         TestRpcFailure()) {
