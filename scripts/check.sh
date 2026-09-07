@@ -3,7 +3,14 @@ set -euo pipefail
 
 DREX_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly DREX_ROOT
-DREX_JOBS="${DREX_JOBS:-$(nproc)}"
+DREX_JOBS="${DREX_JOBS:-}"
+if [[ -z "$DREX_JOBS" ]]; then
+    if command -v nproc >/dev/null 2>&1; then
+        DREX_JOBS="$(nproc)"
+    else
+        DREX_JOBS=1
+    fi
+fi
 readonly DREX_JOBS
 
 # shellcheck source=scripts/lib/console.sh
@@ -17,9 +24,30 @@ fi
 repository_only=0
 commit_message_file=""
 commit_policy_skip_reason=""
+policy_change_base=""
 
 warning() {
     drex_ui_warning "$@"
+}
+
+require_tool() {
+    local tool="$1"
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        drex_ui_error "required tool is not installed: $tool"
+        exit 1
+    fi
+}
+
+initialize_policy_change_base() {
+    policy_change_base="${DREX_COMMIT_BASE:-${DREX_FORMAT_BASE:-}}"
+    if [[ -z "$policy_change_base" || "$policy_change_base" =~ ^0+$ ]]; then
+        policy_change_base=""
+        return
+    fi
+    if ! git cat-file -e "${policy_change_base}^{commit}" 2>/dev/null; then
+        drex_ui_error "repository policy base is not a commit: $policy_change_base"
+        exit 1
+    fi
 }
 
 usage() {
@@ -57,8 +85,15 @@ if [[ -n "$commit_message_file" ]]; then
     exec ./scripts/check_commit_message.sh "$commit_message_file"
 fi
 
+require_tool git
+require_tool cmake
+require_tool python3
+require_tool rg
+require_tool clang-format
+
 drex_ui_enable_error_trap
 drex_ui_banner "DEVELOPMENT GATE" "Heterogeneous Resource Fabric"
+initialize_policy_change_base
 
 run_build_and_tests() {
     local preset="$1"
@@ -108,18 +143,26 @@ check_changed_artifacts() {
     local failed=0
     while IFS= read -r -d '' path; do
         case "$path" in
-        3rdparty/* | build/* | xsched/* | Heterogenous-ResourcePool/*)
+        3rdparty/brpc | 3rdparty/protobuf)
             continue
             ;;
-        */build/* | */models/* | */output/* | */results/* | \
+        build/* | */build/* | */models/* | */output/* | */results/* | \
             */__pycache__/* | *.a | *.cubin | *.engine | *.log | *.o | \
             *.onnx | *.pyc | *.so | .env | */.env | compile_commands.json | \
             */compile_commands.json | CMakeUserPresets.json)
             echo "ERROR: generated or local artifact must not be committed: $path" >&2
             failed=1
             ;;
+        3rdparty/* | xsched/* | Heterogenous-ResourcePool/*)
+            echo "ERROR: unmanaged external source must not be committed: $path" >&2
+            failed=1
+            ;;
         esac
     done < <(
+        if [[ -n "$policy_change_base" ]]; then
+            git diff --name-only --diff-filter=ACMR -z \
+                "${policy_change_base}...HEAD"
+        fi
         git diff --name-only --diff-filter=ACMR -z HEAD
         git ls-files --others --exclude-standard -z
     )
@@ -129,6 +172,9 @@ check_changed_artifacts() {
 }
 
 drex_ui_section "REPOSITORY" "whitespace"
+if [[ -n "$policy_change_base" ]]; then
+    drex_ui_run git diff --check "${policy_change_base}...HEAD"
+fi
 drex_ui_run git diff --check
 drex_ui_pass
 
@@ -163,6 +209,11 @@ if command -v ruby >/dev/null 2>&1; then
         .github/workflows/ci.yml
 else
     warning "YAML syntax check skipped because ruby is not installed"
+fi
+if command -v actionlint >/dev/null 2>&1; then
+    drex_ui_run actionlint
+else
+    warning "GitHub Actions lint skipped because actionlint is not installed"
 fi
 drex_ui_run python3 ./scripts/check_docs.py
 drex_ui_pass
@@ -210,6 +261,20 @@ fi
 
 run_build_and_tests standard "BUILD"
 run_build_and_tests sanitizer "SANITIZER"
+
+case "${DREX_RUN_THREAD_SANITIZER:-0}" in
+0)
+    drex_ui_section "CONCURRENCY" "thread sanitizer"
+    drex_ui_skip "set DREX_RUN_THREAD_SANITIZER=1 to run the ThreadSanitizer suite"
+    ;;
+1)
+    run_build_and_tests thread-sanitizer "CONCURRENCY"
+    ;;
+*)
+    drex_ui_error "DREX_RUN_THREAD_SANITIZER must be 0 or 1"
+    exit 2
+    ;;
+esac
 
 if command -v clang-tidy >/dev/null 2>&1; then
     run_build_and_tests lint "ANALYSIS"

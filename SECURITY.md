@@ -1,21 +1,40 @@
 # Security Policy
 
-DReX is intended to execute submitted workloads on remote nodes. The current
-repository implements the controller and resource-discovery foundation, but it
-does not yet provide authentication, transport encryption, or workload
-sandboxing. Do not expose the controller to an untrusted network or run future
-agents with more operating-system privileges than required.
+## Current security boundary
 
-Security-sensitive changes must consider:
+DReX is a trusted-environment remote-execution system, not a hardened
+multi-tenant service. Its Controller, Agent, and Client bRPC endpoints do not
+yet authenticate peers or encrypt transport. Keep every endpoint on a trusted
+private network or authenticated overlay and do not expose them to the public
+Internet.
 
-- authentication and transport encryption;
-- workspace path and symlink confinement;
-- upload, output, process, and time quotas;
-- command and environment trust boundaries;
-- allocation-token validation and replay prevention;
-- cgroup and device enforcement before process execution;
-- cleanup after cancellation, crashes, and lease expiry.
+The current execution path validates allocation ownership, policy-rooted
+working directories and executables, and uses cgroup v2 for CPU, node-memory,
+and process-count limits. These controls do not provide a complete sandbox:
 
-Do not include vulnerability details in a public issue before a maintainer has
-had an opportunity to assess the report. Contact the repository owner through
-the private contact method associated with the project hosting account.
+- submitted workloads and their environment are trusted;
+- Controller state is in memory and is not highly available;
+- GPU allocation is admission accounting plus optional XSched UP queue control;
+- GPU compute, memory, and device isolation are not enforced in hardware;
+- XSched and its node-local service are external deployment dependencies.
+
+Run Agents with the least operating-system privilege needed for their cgroup
+delegation and configured workspace roots. Treat Agent executable roots,
+Controller addresses, overlay-network membership, XSched configuration, and
+all task submitters as security-sensitive operational configuration.
+
+## Reporting a vulnerability
+
+Do not disclose vulnerability details in a public issue. Use the repository
+host's private security-advisory reporting path, or the private contact method
+associated with the project owner's hosting account. Include affected revision,
+reproduction steps, impact, and any suggested mitigation. A maintainer will
+acknowledge the report, coordinate remediation, and agree on disclosure timing.
+
+## Security review prompts
+
+Security-sensitive changes must consider authentication and transport
+protection, allocation-token replay, policy-root and symlink confinement,
+command and environment trust boundaries, cgroup and device enforcement,
+resource quotas, cancellation and crash cleanup, and the effect of external
+backends on the trusted boundary.

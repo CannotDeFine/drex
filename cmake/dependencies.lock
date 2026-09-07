@@ -1,0 +1,10 @@
+# DReX build dependency revisions.
+#
+# Keep this file synchronized with `git submodule status --recursive
+# 3rdparty/protobuf 3rdparty/brpc`. Updating a dependency requires an atomic
+# commit containing its gitlink change and this lock-file update.
+3rdparty/brpc 9049685d0b98f8f9c399ec625304ef77df30563a
+3rdparty/protobuf fff909ea5104ca2104898516511ee03ee4505078
+3rdparty/protobuf/third_party/abseil-cpp fb3621f4f897824c0dbe0615fa94543df6192f30
+3rdparty/protobuf/third_party/googletest 4c9a3bb62bf3ba1f1010bf96f9c8ed767b363774
+3rdparty/protobuf/third_party/jsoncpp 9059f5cad030ba11d37818847443a53918c327b1

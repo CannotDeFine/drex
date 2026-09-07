@@ -40,6 +40,38 @@ require_dir() {
     fi
 }
 
+verify_dependency_lock() {
+    local lock_file="$DREX_ROOT/cmake/dependencies.lock"
+    if [[ ! -r "$lock_file" ]]; then
+        drex_ui_error "dependency lock file is not readable: $lock_file"
+        exit 1
+    fi
+
+    local expected
+    expected="$(awk '
+        /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+        NF != 2 { exit 1 }
+        { print $1 " " $2 }
+    ' "$lock_file" | sort)"
+    if [[ -z "$expected" ]]; then
+        drex_ui_error "dependency lock file contains no revisions"
+        exit 1
+    fi
+
+    local actual
+    actual="$(
+        git -C "$DREX_ROOT" submodule status --recursive \
+            3rdparty/protobuf 3rdparty/brpc |
+            awk '{ revision = $1; sub(/^[+-]/, "", revision); print $2 " " revision }' |
+            sort
+    )"
+    if [[ "$actual" != "$expected" ]]; then
+        drex_ui_error "dependency revisions differ from cmake/dependencies.lock"
+        diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") >&2 || true
+        exit 1
+    fi
+}
+
 configure_build_install() {
     local name="$1"
     local src_dir="$2"
@@ -64,6 +96,7 @@ require_dir "$DREX_THIRD_PARTY_DIR/protobuf" \
     "Run: git submodule update --init --recursive"
 require_dir "$DREX_THIRD_PARTY_DIR/brpc" \
     "Run: git submodule update --init --recursive"
+verify_dependency_lock
 drex_ui_pass
 
 drex_ui_section "SOURCE" "synchronize pinned submodules"

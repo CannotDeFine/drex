@@ -85,7 +85,8 @@ A change is done only when all applicable statements are true:
 - resource accounting remains atomic and capacity cannot be silently
   overcommitted;
 - hardware-support claims identify simulated, provider-integration, or
-  physical-hardware evidence;
+  physical-hardware evidence; physical claims include the matching labelled
+  hardware suite and, for GPU execution, the GPU acceptance result;
 - user-facing interfaces and operational workflows are documented;
 - no unrelated edit, generated artifact, local path, credential, or external
   source tree is included;

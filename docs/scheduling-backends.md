@@ -163,8 +163,11 @@ remains pending for retry instead of becoming a failed task. Health probes run
 in a background monitor; heartbeat, status, and launch preparation consume one
 cached readiness state and never wait for the XSched HTTP timeout. Once an
 outage snapshot is published, a retryable launch does not prevent later
-commands in the same delivery from being executed. Physical CUDA execution has
-not yet been accepted on hardware.
+commands in the same delivery from being executed. Physical CUDA execution is
+not accepted for a deployment until its operator has run the labelled provider
+hardware suite and the end-to-end procedure in [GPU Acceptance](gpu-acceptance.md).
+Those results are deployment evidence, not a claim made merely by building this
+repository.
 
 XSched UP preempts and schedules GPU command queues, but it does not partition
 GPU memory, enforce an absolute compute limit, or isolate Linux device nodes.

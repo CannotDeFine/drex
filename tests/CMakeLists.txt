@@ -4,7 +4,7 @@ add_test(
         ${CMAKE_CURRENT_SOURCE_DIR}/console_ui_test.sh
         ${PROJECT_SOURCE_DIR}/scripts/lib/console.sh
 )
-set_tests_properties(console_ui_test PROPERTIES TIMEOUT 5)
+set_tests_properties(console_ui_test PROPERTIES TIMEOUT 5 LABELS "unit;repository;tsan")
 
 add_test(
     NAME documentation_check_test
@@ -12,7 +12,32 @@ add_test(
         ${CMAKE_CURRENT_SOURCE_DIR}/documentation_check_test.sh
         ${PROJECT_SOURCE_DIR}/scripts/check_docs.py
 )
-set_tests_properties(documentation_check_test PROPERTIES TIMEOUT 5)
+set_tests_properties(documentation_check_test PROPERTIES TIMEOUT 5 LABELS "unit;repository;tsan")
+
+add_test(
+    NAME repository_policy_test
+    COMMAND
+        ${CMAKE_CURRENT_SOURCE_DIR}/repository_policy_test.sh
+        ${PROJECT_SOURCE_DIR}
+)
+set_tests_properties(repository_policy_test PROPERTIES TIMEOUT 20 LABELS "unit;repository;tsan")
+
+add_test(
+    NAME run_hardware_tests_script_test
+    COMMAND
+        ${CMAKE_CURRENT_SOURCE_DIR}/run_hardware_tests_script_test.sh
+        ${PROJECT_SOURCE_DIR}/scripts/run_hardware_tests.sh
+)
+set_tests_properties(run_hardware_tests_script_test PROPERTIES TIMEOUT 5 LABELS "unit;repository;tsan")
+
+add_test(
+    NAME accept_gpu_script_test
+    COMMAND
+        ${CMAKE_CURRENT_SOURCE_DIR}/accept_gpu_script_test.sh
+        --run-test
+        ${PROJECT_SOURCE_DIR}/scripts/accept_gpu.sh
+)
+set_tests_properties(accept_gpu_script_test PROPERTIES TIMEOUT 5 LABELS "unit;repository;tsan")
 
 add_test(
     NAME command_help_test
@@ -25,7 +50,7 @@ add_test(
         $<TARGET_FILE:drex_client>
         "controls tasks through the bRPC Controller"
 )
-set_tests_properties(command_help_test PROPERTIES TIMEOUT 5)
+set_tests_properties(command_help_test PROPERTIES TIMEOUT 5 LABELS "integration;cli")
 
 add_executable(runtime_log_test
     runtime_log_test.cc
@@ -40,7 +65,7 @@ target_link_libraries(runtime_log_test
 drex_enable_static_analysis(runtime_log_test)
 
 add_test(NAME runtime_log_test COMMAND runtime_log_test)
-set_tests_properties(runtime_log_test PROPERTIES TIMEOUT 5)
+set_tests_properties(runtime_log_test PROPERTIES TIMEOUT 5 LABELS "unit;tsan")
 
 add_executable(diagnostic_text_test
     diagnostic_text_test.cc
@@ -54,7 +79,7 @@ target_link_libraries(diagnostic_text_test
 drex_enable_static_analysis(diagnostic_text_test)
 
 add_test(NAME diagnostic_text_test COMMAND diagnostic_text_test)
-set_tests_properties(diagnostic_text_test PROPERTIES TIMEOUT 5)
+set_tests_properties(diagnostic_text_test PROPERTIES TIMEOUT 5 LABELS "unit;tsan")
 
 add_executable(resource_controller_test
     resource_controller_test.cc
@@ -68,7 +93,7 @@ target_link_libraries(resource_controller_test
 drex_enable_static_analysis(resource_controller_test)
 
 add_test(NAME resource_controller_test COMMAND resource_controller_test)
-set_tests_properties(resource_controller_test PROPERTIES TIMEOUT 15)
+set_tests_properties(resource_controller_test PROPERTIES TIMEOUT 15 LABELS "unit;tsan")
 
 add_test(
     NAME accept_multi_node_script_test
@@ -77,7 +102,7 @@ add_test(
         --run-test
         ${PROJECT_SOURCE_DIR}/scripts/accept_multi_node.sh
 )
-set_tests_properties(accept_multi_node_script_test PROPERTIES TIMEOUT 15)
+set_tests_properties(accept_multi_node_script_test PROPERTIES TIMEOUT 15 LABELS "integration;acceptance")
 
 add_executable(controller_service_test
     controller_service_test.cc
@@ -94,7 +119,7 @@ target_link_libraries(controller_service_test
 drex_enable_static_analysis(controller_service_test)
 
 add_test(NAME controller_service_test COMMAND controller_service_test)
-set_tests_properties(controller_service_test PROPERTIES TIMEOUT 15)
+set_tests_properties(controller_service_test PROPERTIES TIMEOUT 15 LABELS integration)
 
 add_executable(agent_runtime_test
     agent_runtime_test.cc
@@ -113,7 +138,7 @@ target_link_libraries(agent_runtime_test
 drex_enable_static_analysis(agent_runtime_test)
 
 add_test(NAME agent_runtime_test COMMAND agent_runtime_test)
-set_tests_properties(agent_runtime_test PROPERTIES TIMEOUT 15)
+set_tests_properties(agent_runtime_test PROPERTIES TIMEOUT 15 LABELS integration)
 
 add_executable(node_command_runtime_test
     node_command_runtime_test.cc
@@ -131,7 +156,7 @@ target_link_libraries(node_command_runtime_test
 drex_enable_static_analysis(node_command_runtime_test)
 
 add_test(NAME node_command_runtime_test COMMAND node_command_runtime_test)
-set_tests_properties(node_command_runtime_test PROPERTIES TIMEOUT 15)
+set_tests_properties(node_command_runtime_test PROPERTIES TIMEOUT 15 LABELS integration)
 
 add_executable(task_lease_runtime_test
     task_lease_runtime_test.cc
@@ -145,7 +170,7 @@ target_link_libraries(task_lease_runtime_test
 drex_enable_static_analysis(task_lease_runtime_test)
 
 add_test(NAME task_lease_runtime_test COMMAND task_lease_runtime_test)
-set_tests_properties(task_lease_runtime_test PROPERTIES TIMEOUT 15)
+set_tests_properties(task_lease_runtime_test PROPERTIES TIMEOUT 15 LABELS integration)
 
 add_executable(local_process_executor_test
     local_process_executor_test.cc
@@ -159,7 +184,7 @@ target_link_libraries(local_process_executor_test
 drex_enable_static_analysis(local_process_executor_test)
 
 add_test(NAME local_process_executor_test COMMAND local_process_executor_test)
-set_tests_properties(local_process_executor_test PROPERTIES TIMEOUT 15)
+set_tests_properties(local_process_executor_test PROPERTIES TIMEOUT 15 LABELS integration)
 
 add_executable(cgroup_v2_task_isolator_test
     cgroup_v2_task_isolator_test.cc
@@ -173,7 +198,7 @@ target_link_libraries(cgroup_v2_task_isolator_test
 drex_enable_static_analysis(cgroup_v2_task_isolator_test)
 
 add_test(NAME cgroup_v2_task_isolator_test COMMAND cgroup_v2_task_isolator_test)
-set_tests_properties(cgroup_v2_task_isolator_test PROPERTIES TIMEOUT 15)
+set_tests_properties(cgroup_v2_task_isolator_test PROPERTIES TIMEOUT 15 LABELS integration)
 
 add_executable(task_result_outbox_test
     task_result_outbox_test.cc
@@ -187,7 +212,7 @@ target_link_libraries(task_result_outbox_test
 drex_enable_static_analysis(task_result_outbox_test)
 
 add_test(NAME task_result_outbox_test COMMAND task_result_outbox_test)
-set_tests_properties(task_result_outbox_test PROPERTIES TIMEOUT 15)
+set_tests_properties(task_result_outbox_test PROPERTIES TIMEOUT 15 LABELS integration)
 
 add_executable(task_execution_loop_test
     task_execution_loop_test.cc
@@ -205,7 +230,7 @@ target_link_libraries(task_execution_loop_test
 drex_enable_static_analysis(task_execution_loop_test)
 
 add_test(NAME task_execution_loop_test COMMAND task_execution_loop_test)
-set_tests_properties(task_execution_loop_test PROPERTIES TIMEOUT 15)
+set_tests_properties(task_execution_loop_test PROPERTIES TIMEOUT 15 LABELS integration)
 
 add_executable(multi_node_execution_test
     multi_node_execution_test.cc
@@ -222,7 +247,7 @@ target_link_libraries(multi_node_execution_test
 drex_enable_static_analysis(multi_node_execution_test)
 
 add_test(NAME multi_node_execution_test COMMAND multi_node_execution_test)
-set_tests_properties(multi_node_execution_test PROPERTIES TIMEOUT 20)
+set_tests_properties(multi_node_execution_test PROPERTIES TIMEOUT 20 LABELS "integration;acceptance")
 
 add_executable(client_command_test
     client_command_test.cc
@@ -236,7 +261,7 @@ target_link_libraries(client_command_test
 drex_enable_static_analysis(client_command_test)
 
 add_test(NAME client_command_test COMMAND client_command_test)
-set_tests_properties(client_command_test PROPERTIES TIMEOUT 15)
+set_tests_properties(client_command_test PROPERTIES TIMEOUT 15 LABELS "unit;tsan")
 
 add_executable(client_controller_client_test
     client_controller_client_test.cc
@@ -254,7 +279,7 @@ target_link_libraries(client_controller_client_test
 drex_enable_static_analysis(client_controller_client_test)
 
 add_test(NAME client_controller_client_test COMMAND client_controller_client_test)
-set_tests_properties(client_controller_client_test PROPERTIES TIMEOUT 15)
+set_tests_properties(client_controller_client_test PROPERTIES TIMEOUT 15 LABELS integration)
 
 add_executable(execution_inventory_test
     execution_inventory_test.cc
@@ -268,7 +293,7 @@ target_link_libraries(execution_inventory_test
 drex_enable_static_analysis(execution_inventory_test)
 
 add_test(NAME execution_inventory_test COMMAND execution_inventory_test)
-set_tests_properties(execution_inventory_test PROPERTIES TIMEOUT 15)
+set_tests_properties(execution_inventory_test PROPERTIES TIMEOUT 15 LABELS "unit;tsan")
 
 add_executable(xsched_cuda_backend_test
     xsched_cuda_backend_test.cc
@@ -283,7 +308,7 @@ target_link_libraries(xsched_cuda_backend_test
 drex_enable_static_analysis(xsched_cuda_backend_test)
 
 add_test(NAME xsched_cuda_backend_test COMMAND xsched_cuda_backend_test)
-set_tests_properties(xsched_cuda_backend_test PROPERTIES TIMEOUT 15)
+set_tests_properties(xsched_cuda_backend_test PROPERTIES TIMEOUT 15 LABELS "integration;cuda")
 
 add_executable(inventory_collector_test
     inventory_collector_test.cc
@@ -297,7 +322,7 @@ target_link_libraries(inventory_collector_test
 drex_enable_static_analysis(inventory_collector_test)
 
 add_test(NAME inventory_collector_test COMMAND inventory_collector_test)
-set_tests_properties(inventory_collector_test PROPERTIES TIMEOUT 15)
+set_tests_properties(inventory_collector_test PROPERTIES TIMEOUT 15 LABELS "unit;tsan")
 
 add_executable(linux_cpu_provider_test
     linux_cpu_provider_test.cc
@@ -311,7 +336,7 @@ target_link_libraries(linux_cpu_provider_test
 drex_enable_static_analysis(linux_cpu_provider_test)
 
 add_test(NAME linux_cpu_provider_test COMMAND linux_cpu_provider_test)
-set_tests_properties(linux_cpu_provider_test PROPERTIES TIMEOUT 15)
+set_tests_properties(linux_cpu_provider_test PROPERTIES TIMEOUT 15 LABELS "unit;tsan")
 
 add_executable(nvidia_gpu_provider_test
     nvidia_gpu_provider_test.cc
@@ -325,7 +350,7 @@ target_link_libraries(nvidia_gpu_provider_test
 drex_enable_static_analysis(nvidia_gpu_provider_test)
 
 add_test(NAME nvidia_gpu_provider_test COMMAND nvidia_gpu_provider_test)
-set_tests_properties(nvidia_gpu_provider_test PROPERTIES TIMEOUT 15)
+set_tests_properties(nvidia_gpu_provider_test PROPERTIES TIMEOUT 15 LABELS "unit;tsan")
 
 add_executable(nvidia_gpu_provider_hardware_test
     nvidia_gpu_provider_hardware_test.cc
@@ -339,4 +364,10 @@ target_link_libraries(nvidia_gpu_provider_hardware_test
 drex_enable_static_analysis(nvidia_gpu_provider_hardware_test)
 
 add_test(NAME nvidia_gpu_provider_hardware_test COMMAND nvidia_gpu_provider_hardware_test)
-set_tests_properties(nvidia_gpu_provider_hardware_test PROPERTIES TIMEOUT 15 SKIP_RETURN_CODE 77)
+set_tests_properties(
+    nvidia_gpu_provider_hardware_test
+    PROPERTIES
+        TIMEOUT 15
+        SKIP_RETURN_CODE 77
+        LABELS "hardware;cuda"
+)

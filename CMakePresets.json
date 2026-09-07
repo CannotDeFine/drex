@@ -36,6 +36,15 @@
       }
     },
     {
+      "name": "thread-sanitizer",
+      "displayName": "ThreadSanitizer debug build",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "DREX_ENABLE_THREAD_SANITIZER": "ON"
+      }
+    },
+    {
       "name": "lint",
       "displayName": "clang-tidy debug build",
       "inherits": "base",
@@ -53,6 +62,10 @@
     {
       "name": "sanitizer",
       "configurePreset": "sanitizer"
+    },
+    {
+      "name": "thread-sanitizer",
+      "configurePreset": "thread-sanitizer"
     },
     {
       "name": "lint",
@@ -76,6 +89,24 @@
       "environment": {
         "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1",
         "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "thread-sanitizer",
+      "configurePreset": "thread-sanitizer",
+      "environment": {
+        "TSAN_OPTIONS": "halt_on_error=1"
+      },
+      "filter": {
+        "include": {
+          "label": "tsan"
+        }
       },
       "output": {
         "outputOnFailure": true

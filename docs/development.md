@@ -2,15 +2,19 @@
 
 ## Toolchain
 
-DReX requires CMake 3.22 or newer and a C++17 compiler. The dependency
-bootstrap installs pinned Protobuf, bRPC, and Abseil artifacts under
-`3rdparty/install`; OpenSSL, gflags, and LevelDB are system dependencies.
+DReX requires Git, CMake 3.22 or newer, Python 3, ripgrep, clang-format, and a
+C++17 compiler. The dependency bootstrap installs pinned Protobuf, bRPC, and
+Abseil artifacts under `3rdparty/install`; OpenSSL, gflags, and LevelDB are
+system dependencies.
 
 Optional developer tools:
 
-- clang-format 14 or newer;
 - clang-tidy 14 or newer;
+- ShellCheck for shell diagnostics;
+- actionlint for GitHub Actions workflow diagnostics;
+- Ruby for YAML syntax validation;
 - AddressSanitizer and UndefinedBehaviorSanitizer support in the compiler;
+- ThreadSanitizer support in the compiler when changing concurrent code;
 - a CUDA Toolkit when changing CUDA applications.
 
 The NVIDIA resource provider is compiled with NVML when `nvml.h` and
@@ -51,6 +55,21 @@ cmake --preset lint
 cmake --build --preset lint
 ```
 
+`thread-sanitizer` is a separate debug configuration for races in first-party
+concurrent code. It is intentionally incompatible with the ASan/UBSan preset.
+Run it for Controller coordination, Agent command delivery, task execution, or
+resource-accounting changes on a host where ThreadSanitizer is supported. The
+preset runs the explicitly labelled `tsan` suite: deterministic first-party
+tests that do not start the bRPC runtime. bRPC integration tests remain outside
+this suite because the pinned external bRPC/Protobuf binaries are not validated
+as ThreadSanitizer-clean.
+
+```sh
+cmake --preset thread-sanitizer
+cmake --build --preset thread-sanitizer
+ctest --preset thread-sanitizer
+```
+
 Use `CMakeUserPresets.json` for local-only overrides; it is intentionally
 ignored by Git.
 
@@ -81,19 +100,57 @@ An invalid base is an error rather than a reason to silently reduce coverage.
 `scripts/check.sh` is the only supported check orchestrator. Its default mode
 runs:
 
-1. whitespace, conflict-marker, and generated-artifact policy;
-2. CMake preset, CI YAML, and documentation validation;
+1. whitespace, conflict-marker, generated-artifact, and unmanaged-source policy;
+2. CMake preset, CI YAML, actionlint when installed, and documentation validation;
 3. commit-message validation when `DREX_COMMIT_BASE` is set;
 4. Bash syntax and ShellCheck when available;
 5. complete core source formatting and all changed application sources;
 6. standard build and unit tests;
 7. ASan/UBSan build and unit tests;
-8. clang-tidy when available;
-9. formatting and warning-clean compilation of standalone CUDA sources when
+8. ThreadSanitizer build and tests when `DREX_RUN_THREAD_SANITIZER=1`;
+9. clang-tidy when available;
+10. formatting and warning-clean compilation of standalone CUDA sources when
    `nvcc` is available.
 
 `--repository-only` runs items 1–5 for fast CI policy feedback.
 `--commit-message-file <path>` is used by the managed Git hook.
+
+The CI workflow installs a checksum-pinned actionlint binary, so workflow
+syntax errors are never skipped there. Local actionlint, ShellCheck, Ruby,
+clang-tidy, and CUDA checks report a visible skip when their tool is absent.
+
+## Hardware acceptance
+
+CTest labels distinguish deterministic tests from physical hardware checks.
+The labelled hardware wrapper fails when no matching test exists or any test is
+skipped, so it is suitable for an acceptance record on a real device node:
+
+```sh
+./scripts/run_hardware_tests.sh --build-dir build/standard
+```
+
+Run this on each GPU Agent. A successful provider check is necessary but not
+sufficient for GPU execution; use [GPU Acceptance](gpu-acceptance.md) to
+exercise remote task submission and a runtime XSched UP share update.
+
+## Installation
+
+CMake installs the Controller, Agent, Client, and operator documentation. It
+does not bundle bRPC, Protobuf, or system shared libraries. Build the pinned
+third-party prefix for the target host, configure DReX with that same absolute
+prefix, and then install DReX:
+
+```sh
+RPC_THIRD_PARTY_PREFIX=/opt/drex/deps ./scripts/build_deps.sh
+cmake --preset standard -DRPC_THIRD_PARTY_PREFIX=/opt/drex/deps
+cmake --build --preset standard
+cmake --install build/standard --prefix /opt/drex
+```
+
+The installed executables retain the configured third-party runtime-library
+path. Use a stable absolute prefix and install the target host's system
+dependencies before starting any DReX process. Service management remains an
+operator deployment choice; DReX does not install a system service.
 
 ## Script conventions
 

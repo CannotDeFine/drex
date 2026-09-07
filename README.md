@@ -64,8 +64,8 @@ the heterogeneous control-plane model with deterministic tests.
 | --- | --- |
 | Heterogeneous control plane | Implemented for six built-in compute kinds, custom resources, and network channels |
 | Multi-node CPU execution | Implemented with cgroup v2 enforcement and repeatable acceptance coverage |
-| NVIDIA GPU support | Discovery, Client requests, and opt-in XSched CUDA UP execution composition implemented; hardware acceptance remains pending |
-| XSched integration | Launch-time and runtime weighted, work-conserving XQueue control implemented; GPU isolation and hardware validation remain pending |
+| NVIDIA GPU support | Discovery, Client requests, and opt-in XSched CUDA UP execution composition implemented; an operator hardware-acceptance procedure is available, but evidence is pending |
+| XSched integration | Launch-time and runtime weighted, work-conserving XQueue control implemented; GPU isolation remains unavailable and physical validation must be run per deployment |
 | NPU, FPGA, DPU, and ASIC | Control-plane modeling implemented; hardware providers and validation require suitable devices |
 | Persistence, authentication, and high availability | Planned |
 
@@ -85,8 +85,8 @@ untrusted network.
   [Scheduling Backends](docs/scheduling-backends.md), and
   [Task Result Outbox](docs/task-result-outbox.md)
 - **Operations and validation:**
-  [Multi-Node Acceptance](docs/multi-node-acceptance.md) and
-  [Development Guide](docs/development.md)
+  [Multi-Node Acceptance](docs/multi-node-acceptance.md),
+  [GPU Acceptance](docs/gpu-acceptance.md), and [Development Guide](docs/development.md)
 - **Contributing:** [Development Workflow](docs/workflow.md),
   [Git Guidelines](docs/git-guidelines.md), and
   [CONTRIBUTING.md](CONTRIBUTING.md)

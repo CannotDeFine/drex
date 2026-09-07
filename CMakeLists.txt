@@ -2,6 +2,8 @@ cmake_minimum_required(VERSION 3.22)
 
 project(DReX VERSION 0.2.0 LANGUAGES C CXX)
 
+include(GNUInstallDirs)
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -49,3 +51,23 @@ include(CTest)
 if(BUILD_TESTING)
     add_subdirectory(tests)
 endif()
+
+install(
+    TARGETS
+        drex_controller
+        drex_agent
+        drex_client
+    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+)
+install(
+    FILES
+        README.md
+        CONTRIBUTING.md
+        SECURITY.md
+    DESTINATION "${CMAKE_INSTALL_DOCDIR}"
+)
+install(
+    DIRECTORY docs/
+    DESTINATION "${CMAKE_INSTALL_DOCDIR}/docs"
+    FILES_MATCHING PATTERN "*.md"
+)
