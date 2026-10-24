@@ -13,6 +13,9 @@ service ControllerService {
     rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
     rpc ListNodes(ListNodesRequest) returns (ListNodesResponse);
     rpc SubmitTask(SubmitTaskRequest) returns (SubmitTaskResponse);
+    // A distinct method prevents older Controllers from silently dropping the
+    // CPU utilization field and launching an uncapped task.
+    rpc SubmitTaskWithCpuUtilization(SubmitTaskRequest) returns (SubmitTaskResponse);
     rpc GetTask(GetTaskRequest) returns (GetTaskResponse);
     rpc ListTasks(ListTasksRequest) returns (ListTasksResponse);
     rpc CancelTask(CancelTaskRequest) returns (CancelTaskResponse);
@@ -153,6 +156,14 @@ message NodeDescriptor {
     repeated NetworkChannelDescriptor network_channels = 6;
     bool accepts_tasks = 7;
     repeated uint32 cpu_core_ids = 8;
+    // Version 1 requires complete per-device runtime status snapshots.
+    uint32 execution_model_version = 9;
+}
+
+message ComputeResourceStatus {
+    string resource_id = 1;
+    bool accepts_tasks = 2;
+    string health_error = 3;
 }
 
 // Dynamic execution health is separate from the node's resource inventory so
@@ -161,6 +172,7 @@ message NodeRuntimeStatus {
     bool accepts_tasks = 1;
     // Controller validation limits this diagnostic to 16 KiB.
     string health_error = 2;
+    repeated ComputeResourceStatus compute_resources = 3;
 }
 
 message NodeRecord {
@@ -170,6 +182,7 @@ message NodeRecord {
     int64 last_heartbeat_unix_ms = 4;
     string agent_instance_id = 5;
     string workload_health_error = 6;
+    repeated ComputeResourceStatus compute_resources = 7;
 }
 
 message ComputeRequirement {
@@ -200,6 +213,9 @@ message ResourceRequirements {
     uint64 memory_bytes = 2;
     repeated ComputeRequirement compute_resources = 3;
     NetworkRequirement network = 4;
+    // Percentage of the allocated CPU cores' total execution time. Zero
+    // retains legacy full-core behavior. Explicit values are 1 through 100.
+    uint32 cpu_utilization_percent = 5;
 }
 
 message ProcessSpec {
@@ -254,6 +270,7 @@ message Allocation {
     repeated ComputeAllocation compute_resources = 6;
     Lease lease = 7;
     NetworkAllocation network = 8;
+    uint32 cpu_utilization_percent = 9;
 }
 
 // Read-only placement history retained after an active allocation is released.
@@ -265,6 +282,7 @@ message TaskPlacement {
     uint64 memory_bytes = 4;
     repeated ComputeAllocation compute_resources = 5;
     NetworkAllocation network = 6;
+    uint32 cpu_utilization_percent = 7;
 }
 
 message TaskRecord {

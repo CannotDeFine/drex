@@ -112,6 +112,7 @@ add_library(drex_agent_execution
     cgroup_v2_task_isolator.cc
     execution_inventory.cc
     local_process_executor.cc
+    process_group.cc
     task_isolator.cc
     task_result_outbox.cc
 )

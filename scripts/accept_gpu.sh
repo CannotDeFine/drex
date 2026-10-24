@@ -8,8 +8,8 @@ controller_address=""
 working_directory=""
 executable=""
 gpu_profile="nvidia-gpu"
-cpu_core_count=1
-memory_bytes=67108864
+cpu_core_count=0
+memory_bytes=0
 gpu_share=40
 updated_gpu_share=70
 hold_seconds=30
@@ -29,8 +29,8 @@ Required:
 
 Optional:
   --gpu-profile PROFILE          Exact GPU profile (default: nvidia-gpu)
-  --cpu-core-count COUNT         CPU cores reserved by the workload (default: 1)
-  --memory-bytes BYTES           Node memory reserved by the workload (default: 67108864)
+  --cpu-core-count COUNT         Optional CPU cores (default: 0, GPU-only)
+  --memory-bytes BYTES           Optional host memory; pair with CPU cores (default: 0)
   --gpu-share PERCENT            Initial XSched UP share (default: 40)
   --updated-gpu-share PERCENT    Runtime XSched UP share (default: 70)
   --hold-seconds SECONDS         Duration passed as argv[1] to the workload (default: 30)
@@ -125,14 +125,19 @@ fi
 for option in --cpu-core-count --memory-bytes --hold-seconds --lease-duration-ms \
     --poll-interval-ms --wait-timeout-ms; do
     case "$option" in
-    --cpu-core-count) require_positive_integer "$option" "$cpu_core_count" ;;
-    --memory-bytes) require_positive_integer "$option" "$memory_bytes" ;;
+    --cpu-core-count) [[ "$cpu_core_count" == 0 ]] || require_positive_integer "$option" "$cpu_core_count" ;;
+    --memory-bytes) [[ "$memory_bytes" == 0 ]] || require_positive_integer "$option" "$memory_bytes" ;;
     --hold-seconds) require_positive_integer "$option" "$hold_seconds" ;;
     --lease-duration-ms) require_positive_integer "$option" "$lease_duration_ms" ;;
     --poll-interval-ms) require_positive_integer "$option" "$poll_interval_ms" ;;
     --wait-timeout-ms) require_positive_integer "$option" "$wait_timeout_ms" ;;
     esac
 done
+if { [[ "$cpu_core_count" == 0 ]] && [[ "$memory_bytes" != 0 ]]; } ||
+    { [[ "$cpu_core_count" != 0 ]] && [[ "$memory_bytes" == 0 ]]; }; then
+    echo "ERROR: CPU cores and host memory must be requested together" >&2
+    exit 2
+fi
 for share in "$gpu_share" "$updated_gpu_share"; do
     if [[ ! "$share" =~ ^[1-9][0-9]*$ ]] || ((share > 100)); then
         echo "ERROR: GPU shares must be between 1 and 100" >&2
@@ -198,7 +203,7 @@ deadline_seconds=$(( $(date +%s) + (wait_timeout_ms + 999) / 1000 ))
 
 "$client_binary" nodes --controller_address="$controller_address" --output=json \
     >"$run_directory/nodes.json"
-python3 - "$run_directory/nodes.json" "$gpu_profile" <<'PY'
+python3 - "$run_directory/nodes.json" "$gpu_profile" "$cpu_core_count" <<'PY'
 import json
 import pathlib
 import sys
@@ -209,7 +214,14 @@ for record in document.get("nodes", []):
     node = record.get("node", {})
     if record.get("health") != "NODE_HEALTH_HEALTHY" or not node.get("accepts_tasks"):
         continue
+    if sys.argv[3] == "0" and node.get("execution_model_version", 0) != 1:
+        continue
     for resource in node.get("compute_resources", []):
+        if node.get("execution_model_version", 0) == 1:
+            ready = any(status.get("resource_id") == resource.get("resource_id") and
+                        status.get("accepts_tasks") for status in record.get("compute_resources", []))
+            if not ready:
+                continue
         labels = resource.get("labels", {})
         if (resource.get("kind") == "COMPUTE_KIND_GPU" and
                 resource.get("profile") == profile and

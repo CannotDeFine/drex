@@ -1,5 +1,7 @@
 #include "agent/local_process_executor.h"
 
+#include "agent/process_group.h"
+
 #include "agent/scheduling/allocation_validator.h"
 #include "common/control_limits.h"
 
@@ -60,6 +62,7 @@ struct ChildProcess {
     std::uint64_t lease_generation{0};
     std::chrono::steady_clock::time_point lease_expiry;
     std::string process_spec;
+    std::uint32_t cpu_utilization_percent{0};
     std::vector<AssignedComputeResource> compute_resources;
     std::uint64_t scheduling_revision{0};
     bool runtime_tracking_required{false};
@@ -68,6 +71,7 @@ struct ChildProcess {
     bool running{true};
     bool finished{false};
     int wait_status{0};
+    bool leader_waitable{true};
     std::unique_ptr<PreparedTaskIsolation> isolation;
     std::string isolation_error;
     TerminationReason termination_reason{TerminationReason::kNone};
@@ -260,7 +264,7 @@ int AttachCurrentProcess(int descriptor) {
     return 0;
 }
 
-int Spawn(const PreparedProcess &process, int isolation_attach_file, pid_t *pid) {
+int Spawn(const PreparedProcess &process, std::optional<int> isolation_attach_file, pid_t *pid) {
     std::vector<char *> arguments;
     arguments.reserve(process.arguments.size() + 1);
     for (const auto &argument : process.arguments) {
@@ -294,8 +298,8 @@ int Spawn(const PreparedProcess &process, int isolation_attach_file, pid_t *pid)
         if (sigemptyset(&empty_signals) != 0) {
             child_error = errno;
         }
-        if (child_error == 0) {
-            child_error = AttachCurrentProcess(isolation_attach_file);
+        if (child_error == 0 && isolation_attach_file.has_value()) {
+            child_error = AttachCurrentProcess(*isolation_attach_file);
         }
         if (child_error == 0 &&
             sigprocmask(SIG_SETMASK, &empty_signals, nullptr) != 0) {
@@ -408,9 +412,6 @@ class LocalProcessExecutor::Impl {
             options_.max_retained_processes == 0) {
             throw std::invalid_argument("process executor intervals must be positive");
         }
-        if (options_.task_isolator == nullptr) {
-            throw std::invalid_argument("process executor requires a task isolator");
-        }
         if (!options_.unix_now_ms) {
             options_.unix_now_ms = SystemUnixNowMilliseconds;
         }
@@ -429,7 +430,9 @@ class LocalProcessExecutor::Impl {
                 if (process.running) {
                     process.termination_reason = TerminationReason::kAgentShutdown;
                     std::string isolation_error;
-                    (void)process.isolation->Kill(&isolation_error);
+                    if (process.isolation) {
+                        (void)process.isolation->Kill(&isolation_error);
+                    }
                     SignalProcessGroup(process.pid, SIGKILL);
                 }
             }
@@ -447,7 +450,7 @@ class LocalProcessExecutor::Impl {
             if (existing.has_value()) {
                 return *existing;
             }
-            if (isolation_cleanup_blocked_) {
+            if (CleanupBlocks(launch.allocation())) {
                 return CommandExecutionResult::Rejected(
                     "Agent admission is blocked by an unresolved task isolation cleanup failure");
             }
@@ -498,30 +501,48 @@ class LocalProcessExecutor::Impl {
             return *existing;
         }
 
+        if (CleanupBlocks(launch.allocation())) {
+            return CommandExecutionResult::Rejected("device cleanup is blocked");
+        }
+        const bool requires_host_isolation = !launch.allocation().cpu_core_ids().empty();
+        if (requires_host_isolation && options_.task_isolator == nullptr) {
+            return CommandExecutionResult::Rejected("CPU allocation requires a configured cgroup task isolator");
+        }
         TaskIsolationRequest isolation_request;
+        isolation_request.cpu_utilization_percent =
+            launch.allocation().cpu_utilization_percent();
         isolation_request.allocation_id = launch.allocation().allocation_id();
         isolation_request.cpu_core_ids.assign(
             launch.allocation().cpu_core_ids().begin(),
             launch.allocation().cpu_core_ids().end());
         isolation_request.memory_bytes = launch.allocation().memory_bytes();
-        TaskIsolationPrepareResult isolation =
-            options_.task_isolator->Prepare(isolation_request);
-        if (!isolation.ok()) {
+        TaskIsolationPrepareResult isolation;
+        if (requires_host_isolation) {
+            isolation = options_.task_isolator->Prepare(isolation_request);
+        }
+        if (requires_host_isolation && !isolation.ok()) {
             return CommandExecutionResult::Rejected(
                 "failed to prepare task isolation: " + isolation.error);
         }
-        if (isolation.isolation->attach_file_descriptor() < 0) {
+        if (isolation.isolation && isolation.isolation->attach_file_descriptor() < 0) {
             return CommandExecutionResult::Rejected(
                 "task isolator returned an invalid attach file");
         }
 
         pid_t pid = -1;
+        std::optional<int> attach;
+        if (isolation.isolation) {
+            attach = isolation.isolation->attach_file_descriptor();
+        }
         const int spawn_error =
-            Spawn(*prepared, isolation.isolation->attach_file_descriptor(), &pid);
-        isolation.isolation->CloseAttachFile();
+            Spawn(*prepared, attach, &pid);
+        if (isolation.isolation) {
+            isolation.isolation->CloseAttachFile();
+        }
         if (spawn_error != 0) {
             const TaskIsolationCleanupResult cleanup =
-                isolation.isolation->Cleanup();
+                isolation.isolation ? isolation.isolation->Cleanup()
+                                    : TaskIsolationCleanupResult::Complete();
             std::string cleanup_message;
             if (cleanup.state != TaskIsolationCleanupState::kComplete) {
                 cleanup_message = "; task isolation cleanup failed";
@@ -541,6 +562,7 @@ class LocalProcessExecutor::Impl {
         process.lease_generation = launch.allocation().lease().generation();
         process.lease_expiry = local_lease_expiry;
         process.process_spec = ProcessFingerprint(launch.process());
+        process.cpu_utilization_percent = launch.allocation().cpu_utilization_percent();
         process.compute_resources = validation.request->compute_resources();
         process.runtime_tracking_required = requires_scheduling_backend;
         process.runtime_tracking_pending = requires_scheduling_backend;
@@ -590,7 +612,7 @@ class LocalProcessExecutor::Impl {
         if (!exited_.wait_for(lock, options_.termination_grace,
                               [&process]() { return process->second.finished; })) {
             std::string isolation_error;
-            if (!process->second.isolation->Kill(&isolation_error)) {
+            if (process->second.isolation && !process->second.isolation->Kill(&isolation_error)) {
                 return CommandExecutionResult::Rejected(
                     "failed to kill the workload cgroup: " + isolation_error);
             }
@@ -731,7 +753,7 @@ class LocalProcessExecutor::Impl {
                 ++running;
             }
         }
-        return {running, processes_.size(), isolation_cleanup_blocked_};
+        return {running, processes_.size(), isolation_cleanup_blocked_, accelerator_cleanup_blocked_};
     }
 
     std::vector<TrackedTaskLease> ActiveLeases() const {
@@ -778,6 +800,14 @@ class LocalProcessExecutor::Impl {
     }
 
   private:
+    bool CleanupBlocks(const api::Allocation &allocation) const {
+        const bool has_accelerator = std::any_of(
+            allocation.compute_resources().begin(), allocation.compute_resources().end(),
+            [](const auto &device) { return device.kind() != api::COMPUTE_KIND_CPU; });
+        return (!allocation.cpu_core_ids().empty() && isolation_cleanup_blocked_) ||
+               (has_accelerator && accelerator_cleanup_blocked_);
+    }
+
     std::optional<PreparedProcess> Prepare(
         const api::LaunchTaskCommand &launch,
         const ValidatedSchedulingRequest &validated, bool *retryable,
@@ -875,7 +905,8 @@ class LocalProcessExecutor::Impl {
         if (existing->second.task_id != launch.allocation().task_id() ||
             existing->second.lease_generation !=
                 launch.allocation().lease().generation() ||
-            existing->second.process_spec != ProcessFingerprint(launch.process())) {
+            existing->second.process_spec != ProcessFingerprint(launch.process()) ||
+            existing->second.cpu_utilization_percent != launch.allocation().cpu_utilization_percent()) {
             return CommandExecutionResult::Rejected(
                 "allocation ID is already bound to a different process");
         }
@@ -916,7 +947,9 @@ class LocalProcessExecutor::Impl {
                     now >= process.lease_expiry) {
                     process.termination_reason = TerminationReason::kLeaseExpired;
                     std::string isolation_error;
-                    (void)process.isolation->Kill(&isolation_error);
+                    if (process.isolation) {
+                        (void)process.isolation->Kill(&isolation_error);
+                    }
                     SignalProcessGroup(process.pid, SIGKILL);
                 }
                 if (process.running) {
@@ -944,13 +977,16 @@ class LocalProcessExecutor::Impl {
 
             std::vector<std::pair<std::string, int>> exited;
             for (const auto &[allocation_id, pid] : running) {
-                int status = 0;
-                const pid_t result = waitpid(pid, &status, WNOHANG);
-                if (result < 0 && errno == ECHILD) {
-                    status = 1 << 8;
-                }
-                if (result == pid || (result < 0 && errno == ECHILD)) {
+                siginfo_t info{};
+                const int result = waitid(P_PID, static_cast<id_t>(pid), &info,
+                                          WEXITED | WNOHANG | WNOWAIT);
+                if (result == 0 && info.si_pid == pid) {
+                    const int status = info.si_code == CLD_EXITED
+                                           ? info.si_status << 8
+                                           : info.si_status | (info.si_code == CLD_DUMPED ? 0x80 : 0);
                     exited.emplace_back(allocation_id, status);
+                } else if (result < 0 && errno == ECHILD) {
+                    exited.emplace_back(allocation_id, -1);
                 }
             }
 
@@ -969,7 +1005,8 @@ class LocalProcessExecutor::Impl {
                     continue;
                 }
                 process->second.running = false;
-                process->second.wait_status = status;
+                process->second.leader_waitable = status != -1;
+                process->second.wait_status = status == -1 ? 1 << 8 : status;
             }
 
             bool newly_finished = false;
@@ -979,13 +1016,19 @@ class LocalProcessExecutor::Impl {
                     continue;
                 }
                 const TaskIsolationCleanupResult cleanup =
-                    process.isolation->Cleanup();
+                    process.isolation         ? process.isolation->Cleanup()
+                    : process.leader_waitable ? CleanupProcessGroup(process.pid)
+                                              : TaskIsolationCleanupResult::Failed("workload leader was reaped externally; process-group identity is lost");
                 if (cleanup.state == TaskIsolationCleanupState::kRetry) {
                     continue;
                 }
                 if (cleanup.state == TaskIsolationCleanupState::kFailed) {
                     process.isolation_error = cleanup.error;
-                    isolation_cleanup_blocked_ = true;
+                    if (process.isolation) {
+                        isolation_cleanup_blocked_ = true;
+                    } else {
+                        accelerator_cleanup_blocked_ = true;
+                    }
                     continue;
                 }
                 process.isolation_error.clear();
@@ -993,8 +1036,20 @@ class LocalProcessExecutor::Impl {
                     processes_.begin(), processes_.end(),
                     [](const auto &entry) {
                         return !entry.second.finished &&
+                               entry.second.isolation &&
                                !entry.second.isolation_error.empty();
                     });
+                accelerator_cleanup_blocked_ = std::any_of(
+                    processes_.begin(), processes_.end(), [](const auto &entry) {
+                        return !entry.second.finished && !entry.second.isolation &&
+                               !entry.second.isolation_error.empty();
+                    });
+                if (process.leader_waitable) {
+                    int ignored_status = 0;
+                    while (waitpid(process.pid, &ignored_status, 0) < 0 && errno == EINTR) {
+                    }
+                    process.leader_waitable = false;
+                }
                 ProcessExitEvent event =
                     MakeExitEvent(process, process.wait_status);
                 process.finished = true;
@@ -1073,6 +1128,7 @@ class LocalProcessExecutor::Impl {
     std::deque<ProcessExitEvent> pending_exit_events_;
     std::set<std::string> pending_runtime_forgets_;
     bool isolation_cleanup_blocked_{false};
+    bool accelerator_cleanup_blocked_{false};
     bool stop_requested_{false};
     std::thread reaper_;
 };

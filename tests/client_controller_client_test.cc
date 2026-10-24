@@ -33,6 +33,14 @@ bool RegisterTestNode(api::ControllerService_Stub *stub) {
     node->set_accepts_tasks(true);
     node->set_cpu_core_count(4);
     node->set_memory_bytes(1ULL << 30U);
+    auto *cpu = node->add_compute_resources();
+    cpu->set_resource_id("cpu:host");
+    cpu->set_kind(api::COMPUTE_KIND_CPU);
+    cpu->set_profile("linux-cpu");
+    cpu->set_tier(api::COMPUTE_TIER_MEDIUM);
+    cpu->mutable_capacity()->set_compute_units(4);
+    cpu->mutable_capacity()->set_utilization_percent(100);
+    (*cpu->mutable_labels())["drex.control.cpu-utilization"] = "cpu.max";
     auto *gpu = node->add_compute_resources();
     gpu->set_resource_id("gpu:GPU-client-test");
     gpu->set_kind(api::COMPUTE_KIND_GPU);
@@ -173,6 +181,19 @@ bool TestBrpcTaskClient() {
                      missing.call.error_code == api::ERROR_CODE_NOT_FOUND,
                  "Client should preserve stable Controller application errors");
 
+    auto cpu_request = MakeTask();
+    cpu_request.mutable_task()->set_task_id("cpu-utilization-task");
+    cpu_request.mutable_task()->mutable_resources()->set_cpu_utilization_percent(25);
+    const auto cpu_task = client.SubmitTask(cpu_request);
+    ok &= Expect(cpu_task.call.ok() && cpu_task.task.state() == api::TASK_STATE_ALLOCATED &&
+                     cpu_task.task.spec().resources().cpu_utilization_percent() == 25 &&
+                     cpu_task.task.allocation().cpu_utilization_percent() == 25,
+                 "CPU utilization must survive the dedicated bRPC submission method and allocation response");
+    cpu_request.mutable_task()->mutable_resources()->set_cpu_utilization_percent(75);
+    const auto changed_cpu = client.SubmitTask(cpu_request);
+    ok &= Expect(!changed_cpu.call.ok() && changed_cpu.call.error_code == api::ERROR_CODE_ALREADY_EXISTS,
+                 "one task ID must not silently bind to a different CPU utilization on retry");
+
     server.Stop(0);
     server.Join();
     return ok;
@@ -187,10 +208,43 @@ bool TestInvalidOptions() {
                   "invalid bRPC options should fail before making a call");
 }
 
+class LegacySubmitService final : public api::ControllerService {
+  public:
+    void SubmitTask(google::protobuf::RpcController *, const api::SubmitTaskRequest *,
+                    api::SubmitTaskResponse *, google::protobuf::Closure *done) override {
+        ++legacy_submit_calls;
+        if (done != nullptr) {
+            done->Run();
+        }
+    }
+    int legacy_submit_calls{0};
+};
+
+bool TestCpuUtilizationNeverFallsBackToLegacySubmission() {
+    LegacySubmitService service;
+    brpc::Server server;
+    if (!Expect(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE) == 0 &&
+                    server.Start("127.0.0.1", brpc::PortRange(55'001, 60'000), nullptr) == 0,
+                "legacy service fixture must start")) {
+        return false;
+    }
+    BrpcControllerClientOptions options;
+    options.controller_address = "127.0.0.1:" + std::to_string(server.listen_address().port);
+    BrpcControllerClient client(options);
+    auto request = MakeTask();
+    request.mutable_task()->mutable_resources()->set_cpu_utilization_percent(25);
+    const auto result = client.SubmitTask(request);
+    const bool ok = Expect(!result.call.ok() && service.legacy_submit_calls == 0,
+                           "unsupported CPU utilization must never fall back to an uncapped legacy launch");
+    server.Stop(0);
+    server.Join();
+    return ok;
+}
+
 } // namespace
 
 int main() {
-    if (TestInvalidOptions() && TestBrpcTaskClient()) {
+    if (TestInvalidOptions() && TestBrpcTaskClient() && TestCpuUtilizationNeverFallsBackToLegacySubmission()) {
         std::cout << "client_controller_client_test: PASS\n";
         return 0;
     }

@@ -83,7 +83,11 @@ TaskCallResult BrpcControllerClient::SubmitTask(
     api::SubmitTaskResponse response;
     brpc::Controller rpc;
     api::ControllerService_Stub stub(&channel_);
-    stub.SubmitTask(&rpc, &request, &response, nullptr);
+    if (request.task().resources().cpu_utilization_percent() != 0) {
+        stub.SubmitTaskWithCpuUtilization(&rpc, &request, &response, nullptr);
+    } else {
+        stub.SubmitTask(&rpc, &request, &response, nullptr);
+    }
     ControllerCallStatus call = RpcStatus(rpc);
     if (!call.ok()) {
         return {std::move(call), {}};

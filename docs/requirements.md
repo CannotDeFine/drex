@@ -1,5 +1,15 @@
 # Heterogeneous Resource Requirements
 
+## CPU utilization control and physical evidence
+
+CPU tasks may specify a launch-time utilization percentage for their exclusive
+allocated CPU cores. The Controller preserves it in allocation and terminal
+placement records, and schedules fractional requests only onto Agents with a
+probed cgroup v2 CPU-bandwidth capability. The Agent applies `cpu.max` before
+starting user code; unsupported or invalid quotas must not be ignored.
+Zero preserves legacy full-core execution. Accelerator weights continue to use
+their independent scheduling backend.
+
 ## Target capability
 
 DReX must abstract, pool, and schedule at least these six compute kinds:
@@ -93,11 +103,12 @@ accelerator kinds or three physical models for three kinds. Therefore:
   node memory through normal Linux facilities;
 - NVIDIA GPU provider discovery publishes stable GPU identity and capacity
   through optional NVML and CUDA Driver APIs;
-- the production executor enforces CPU, memory, descendant, and PID
-  allocations and can apply the opt-in XSched CUDA UP backend; UP supplies
+- CPU allocations enforce host cores, memory, descendants, and PID limits
+  through cgroup v2. Independently requested GPU allocations use the opt-in
+  XSched CUDA UP backend without mandatory host limits or cgroup delegation; UP supplies
   launch-time and runtime work-conserving command-queue weights rather than GPU
-  compute or memory isolation, and physical GPU execution acceptance remains
-  pending;
+  compute or memory isolation. Physical evidence is deployment-specific and
+  must record the workload, configuration, and measured result;
 - the NVIDIA discovery smoke test passes only when it can access a real driver
   and device; it is not full GPU execution hardware validation, and an explicit
   skip is not a validation claim;
@@ -106,7 +117,7 @@ accelerator kinds or three physical models for three kinds. Therefore:
 - non-Ethernet channel enforcement remains pending until a corresponding
   fabric or a controlled emulator is available;
 - cgroup v2 file operations and failure paths are validated with an
-  unprivileged adapter test; each execution-enabled deployment performs a real
+  unprivileged adapter test; each CPU-enabled deployment performs a real
   create/configure/attach/remove kernel probe at Agent startup.
 
 This boundary is part of the acceptance report and must not be hidden by mock

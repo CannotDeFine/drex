@@ -53,6 +53,12 @@ void AgentServiceImpl::GetStatus(google::protobuf::RpcController *rpc_controller
         response->set_pending_task_results(workload.pending_task_results);
         response->set_rejected_task_results(workload.rejected_task_results);
         response->set_active_task_leases(workload.active_task_leases);
+        for (const auto &status : workload.device_status) {
+            auto *device = response->add_compute_resources();
+            device->set_resource_id(status.resource_id);
+            device->set_accepts_tasks(status.accepts_tasks);
+            device->set_health_error(status.health_error);
+        }
     }
 }
 

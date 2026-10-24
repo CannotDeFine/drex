@@ -92,6 +92,10 @@ class FakeCgroupFileSystem final : public CgroupV2FileSystem {
 
     bool WriteFile(const fs::path &path, std::string_view contents,
                    std::string *error) const override {
+        if (path.filename() == failing_write) {
+            *error = "injected cgroup write failure";
+            return false;
+        }
         if (!WriteText(path, contents)) {
             *error = "write failed: " + path.string();
             return false;
@@ -110,7 +114,7 @@ class FakeCgroupFileSystem final : public CgroupV2FileSystem {
             "cpuset.mems", "cpuset.cpus", "memory.max",
             "memory.swap.max", "memory.oom.group", "pids.max",
             "cgroup.procs", "cgroup.kill", "cgroup.max.depth",
-            "cgroup.max.descendants"};
+            "cgroup.max.descendants", "cpu.max"};
         for (const auto &file : files) {
             if (!WriteText(path / file, "")) {
                 *error = "fixture creation failed";
@@ -157,6 +161,7 @@ class FakeCgroupFileSystem final : public CgroupV2FileSystem {
     }
 
     bool is_cgroup_v2{true};
+    std::string failing_write;
 
   private:
     fs::path root_;
@@ -192,7 +197,7 @@ bool TestConfiguresAndCleansTaskCgroup() {
     ok &= Expect(created.isolator->delegated_memory_bytes() == 8'192,
                  "delegated cgroup memory limit should be discovered");
     ok &= Expect(ReadText(temporary.path() / "cgroup.subtree_control") ==
-                     "+cpuset +memory +pids",
+                     "+cpuset +memory +pids +cpu",
                  "required controllers should be enabled for task children");
     ok &= Expect(!fs::exists(temporary.path() / "drex-task-stale"),
                  "Agent startup should kill and remove stale task cgroups");
@@ -273,6 +278,76 @@ bool TestFailsClosedWithoutCgroupV2() {
                   "task execution must fail closed without cgroup v2");
 }
 
+bool TestCpuUtilizationBudgets() {
+    TemporaryDirectory temporary;
+    FakeCgroupFileSystem file_system(temporary.path());
+    CgroupV2TaskIsolatorOptions options;
+    options.root = temporary.path();
+    options.file_system = &file_system;
+    auto created = CgroupV2TaskIsolator::Create(options);
+    if (!Expect(created.ok() && created.isolator->supports_cpu_utilization(),
+                "delegated cpu controller must be probed before advertising quotas")) {
+        return false;
+    }
+    bool ok = true;
+    for (const auto percent : {0U, 1U, 25U, 75U, 100U}) {
+        TaskIsolationRequest request;
+        request.allocation_id = "cpu-quota";
+        request.cpu_core_ids = {2, 3};
+        request.memory_bytes = 4096;
+        request.cpu_utilization_percent = percent;
+        auto prepared = created.isolator->Prepare(request);
+        if (!Expect(prepared.ok(), "valid CPU utilization must prepare")) {
+            return false;
+        }
+        std::vector<fs::path> groups;
+        std::string error;
+        ok &= Expect(file_system.ListChildCgroups(temporary.path(), &groups, &error) && groups.size() == 1,
+                     "exactly one task cgroup should exist");
+        if (groups.size() == 1) {
+            const auto quota = percent == 0 ? std::string("max") : std::to_string(2000ULL * percent);
+            ok &= Expect(ReadText(groups.front() / "cpu.max") == quota + " 100000",
+                         "quota must scale by allocated CPU count, not the node's total CPU count");
+        }
+        ok &= Expect(prepared.isolation->Cleanup().state == TaskIsolationCleanupState::kComplete,
+                     "CPU quota cgroups must clean normally");
+    }
+    TaskIsolationRequest request{"bad-quota", {2}, 4096, 101};
+    ok &= Expect(!created.isolator->Prepare(request).ok(), "CPU utilization above 100 must be rejected");
+    request.cpu_utilization_percent = 25;
+    file_system.failing_write = "cpu.max";
+    ok &= Expect(!created.isolator->Prepare(request).ok(), "failed cpu.max writes must reject launch");
+    std::vector<fs::path> groups;
+    std::string error;
+    ok &= Expect(file_system.ListChildCgroups(temporary.path(), &groups, &error) && groups.empty(),
+                 "failed quota setup must not leave a task cgroup");
+    return ok;
+}
+
+bool TestLegacyDelegationWithoutCpuController() {
+    TemporaryDirectory temporary;
+    FakeCgroupFileSystem file_system(temporary.path());
+    WriteText(temporary.path() / "cgroup.controllers", "cpuset memory pids\n");
+    CgroupV2TaskIsolatorOptions options;
+    options.root = temporary.path();
+    options.file_system = &file_system;
+    auto created = CgroupV2TaskIsolator::Create(options);
+    if (!Expect(created.ok() && !created.isolator->supports_cpu_utilization(),
+                "legacy CPU execution must remain available without the cpu controller")) {
+        return false;
+    }
+    TaskIsolationRequest request{"legacy", {2}, 4096, 25};
+    bool ok = Expect(!created.isolator->Prepare(request).ok(), "fractional quotas must not be silently ignored");
+    request.cpu_utilization_percent = 0;
+    auto prepared = created.isolator->Prepare(request);
+    ok &= Expect(prepared.ok(), "legacy full-core requests must still work");
+    if (prepared.ok()) {
+        ok &= Expect(prepared.isolation->Cleanup().state == TaskIsolationCleanupState::kComplete,
+                     "legacy task should clean normally");
+    }
+    return ok;
+}
+
 bool TestRejectsSharedCgroupRoot() {
     TemporaryDirectory temporary;
     FakeCgroupFileSystem file_system(temporary.path());
@@ -295,6 +370,7 @@ bool TestRejectsSharedCgroupRoot() {
 
 int main() {
     if (TestConfiguresAndCleansTaskCgroup() &&
+        TestCpuUtilizationBudgets() && TestLegacyDelegationWithoutCpuController() &&
         TestFailsClosedWithoutCgroupV2() && TestRejectsSharedCgroupRoot()) {
         std::cout << "cgroup_v2_task_isolator_test: PASS\n";
         return 0;

@@ -154,6 +154,7 @@ bool NetworkDescriptorEqual(const NetworkChannelDescriptor &left, const NetworkC
 
 bool NodeInventoryEqual(const NodeDescriptor &left, const NodeDescriptor &right) {
     if (left.node_id != right.node_id || left.endpoint != right.endpoint ||
+        left.execution_model_version != right.execution_model_version ||
         left.cpu_core_count != right.cpu_core_count ||
         left.cpu_core_ids != right.cpu_core_ids ||
         left.memory_bytes != right.memory_bytes ||
@@ -180,6 +181,46 @@ bool NodeInventoryEqual(const NodeDescriptor &left, const NodeDescriptor &right)
         }
     }
     return true;
+}
+
+Status ValidateDeviceStatus(
+    const NodeDescriptor &node,
+    const std::vector<resource::ComputeResourceStatus> &statuses) {
+    if (node.execution_model_version == 0 && statuses.empty()) {
+        return Status::Ok();
+    }
+    if (node.execution_model_version != 1 ||
+        statuses.size() != node.compute_resources.size()) {
+        return Status::Error(StatusCode::kInvalidArgument,
+                             "device admission requires a complete version 1 status snapshot");
+    }
+    std::set<std::string> seen;
+    std::size_t bytes = 0;
+    for (const auto &status : statuses) {
+        if (!seen.insert(status.resource_id).second ||
+            !IsBoundedDiagnostic(status.health_error) ||
+            !ConsumeBytes(status.health_error.size(),
+                          control_limits::kMaximumNodeDescriptorBytes, &bytes) ||
+            std::none_of(node.compute_resources.begin(), node.compute_resources.end(),
+                         [&status](const auto &device) {
+                             return device.resource_id == status.resource_id;
+                         })) {
+            return Status::Error(StatusCode::kInvalidArgument,
+                                 "invalid, duplicate, or oversized device status");
+        }
+    }
+    return Status::Ok();
+}
+
+bool DeviceAcceptsTasks(
+    const NodeDescriptor &node,
+    const std::vector<resource::ComputeResourceStatus> &statuses,
+    const std::string &resource_id) {
+    return node.execution_model_version == 0 ||
+           std::any_of(statuses.begin(), statuses.end(),
+                       [&resource_id](const auto &status) {
+                           return status.resource_id == resource_id && status.accepts_tasks;
+                       });
 }
 
 } // namespace
@@ -220,6 +261,14 @@ Status ResourceController::ValidateNode(const NodeDescriptor &node, const std::s
     }
     if (heartbeat_generation == 0) {
         return Status::Error(StatusCode::kInvalidArgument, "heartbeat generation must be positive");
+    }
+    if (node.execution_model_version == 1 &&
+        (node.cpu_core_count != 0 || node.memory_bytes != 0) &&
+        ((node.cpu_core_count == 0) != (node.memory_bytes == 0) ||
+         std::count_if(node.compute_resources.begin(), node.compute_resources.end(),
+                       [](const auto &device) { return device.kind == ComputeKind::kCpu; }) != 1)) {
+        return Status::Error(StatusCode::kInvalidArgument,
+                             "device-aware host capacity requires one aggregate CPU resource and paired CPU/memory capacity");
     }
     if (node.cpu_core_count == 0 && node.memory_bytes == 0 && node.compute_resources.empty() && node.network_channels.empty()) {
         return Status::Error(StatusCode::kInvalidArgument, "node must advertise at least one resource");
@@ -393,12 +442,23 @@ Status ResourceController::ValidateTask(const TaskSpec &task) {
         return Status::Error(StatusCode::kInvalidArgument,
                              "process specification exceeds 65536 bytes");
     }
-    if (task.cpu_core_count == 0 ||
+    const bool has_accelerator = std::any_of(
+        task.compute_resources.begin(), task.compute_resources.end(),
+        [](const auto &request) { return request.kind != ComputeKind::kCpu; });
+    if (task.cpu_utilization_percent > 100 ||
+        (task.cpu_core_count == 0 && task.cpu_utilization_percent != 0)) {
+        return Status::Error(StatusCode::kInvalidArgument,
+                             "CPU utilization requires allocated CPU cores and a percentage from 1 through 100");
+    }
+    const bool has_cpu_device = std::any_of(
+        task.compute_resources.begin(), task.compute_resources.end(),
+        [](const auto &request) { return request.kind == ComputeKind::kCpu; });
+    if ((task.cpu_core_count == 0) != (task.memory_bytes == 0) ||
         task.cpu_core_count > control_limits::kMaximumCpuCoreIds ||
-        task.memory_bytes == 0) {
+        (task.cpu_core_count == 0 && (!has_accelerator || has_cpu_device))) {
         return Status::Error(
             StatusCode::kInvalidArgument,
-            "executable tasks require bounded positive host CPU and memory resources");
+            "request CPU and host memory together, or accelerator resources without host limits");
     }
 
     if (task.compute_resources.size() >
@@ -521,9 +581,14 @@ bool ResourceController::CanReportTransition(TaskStateTransition transition) {
 Status ResourceController::RegisterNode(
     const NodeDescriptor &node, const std::string &agent_instance_id,
     std::uint64_t heartbeat_generation, TimePoint now,
-    std::string workload_health_error) {
+    std::string workload_health_error,
+    std::vector<resource::ComputeResourceStatus> device_status) {
     Status validation =
         ValidateNode(node, agent_instance_id, heartbeat_generation);
+    if (!validation.ok()) {
+        return validation;
+    }
+    validation = ValidateDeviceStatus(node, device_status);
     if (!validation.ok()) {
         return validation;
     }
@@ -567,6 +632,7 @@ Status ResourceController::RegisterNode(
         record.last_heartbeat = now;
         record.health = NodeHealth::kHealthy;
         record.workload_health_error = std::move(workload_health_error);
+        record.device_status = std::move(device_status);
         return Status::Ok();
     }
 
@@ -576,6 +642,7 @@ Status ResourceController::RegisterNode(
     record.heartbeat_generation = heartbeat_generation;
     record.last_heartbeat = now;
     record.workload_health_error = std::move(workload_health_error);
+    record.device_status = std::move(device_status);
     for (const auto &resource : node.compute_resources) {
         record.compute_resources.emplace(resource.resource_id, ComputeResourceRecord{resource, {}});
     }
@@ -589,7 +656,8 @@ Status ResourceController::RegisterNode(
 Status ResourceController::Heartbeat(
     const std::string &node_id, const std::string &agent_instance_id,
     std::uint64_t heartbeat_generation, TimePoint now,
-    std::optional<bool> accepts_tasks, std::string workload_health_error) {
+    std::optional<bool> accepts_tasks, std::string workload_health_error,
+    std::vector<resource::ComputeResourceStatus> device_status) {
     if (!IsBoundedIdentifier(node_id) ||
         !IsBoundedIdentifier(agent_instance_id) ||
         heartbeat_generation == 0) {
@@ -614,9 +682,15 @@ Status ResourceController::Heartbeat(
         return Status::Error(StatusCode::kFailedPrecondition, "heartbeat generation moved backwards");
     }
 
+    Status validation = ValidateDeviceStatus(node->second.descriptor, device_status);
+    if (!validation.ok()) {
+        return validation;
+    }
+
     node->second.heartbeat_generation = heartbeat_generation;
     node->second.last_heartbeat = now;
     node->second.health = NodeHealth::kHealthy;
+    node->second.device_status = std::move(device_status);
     if (accepts_tasks.has_value()) {
         node->second.descriptor.accepts_tasks = *accepts_tasks;
         node->second.workload_health_error = std::move(workload_health_error);
@@ -693,6 +767,18 @@ bool ResourceController::TryCreateAllocation(const NodeRecord &node, const TaskS
         allocation == nullptr) {
         return false;
     }
+    if (task.cpu_core_count == 0 && node.descriptor.execution_model_version == 0) {
+        return false;
+    }
+    if (task.cpu_core_count != 0 && node.descriptor.execution_model_version == 1 &&
+        !std::any_of(node.descriptor.compute_resources.begin(),
+                     node.descriptor.compute_resources.end(), [&node](const auto &device) {
+                         return device.kind == ComputeKind::kCpu &&
+                                DeviceAcceptsTasks(node.descriptor, node.device_status,
+                                                   device.resource_id);
+                     })) {
+        return false;
+    }
     if (node.allocated_cpu_cores.size() > node.descriptor.cpu_core_count ||
         task.cpu_core_count > node.descriptor.cpu_core_count - static_cast<std::uint32_t>(node.allocated_cpu_cores.size())) {
         return false;
@@ -705,6 +791,19 @@ bool ResourceController::TryCreateAllocation(const NodeRecord &node, const TaskS
     candidate.task_id = task.task_id;
     candidate.node_id = node.descriptor.node_id;
     candidate.memory_bytes = task.memory_bytes;
+    candidate.cpu_utilization_percent = task.cpu_utilization_percent;
+    if (task.cpu_utilization_percent > 0 && task.cpu_utilization_percent < 100) {
+        const bool supported = std::any_of(
+            node.descriptor.compute_resources.begin(), node.descriptor.compute_resources.end(),
+            [](const auto &device) {
+                const auto label = device.labels.find("drex.control.cpu-utilization");
+                return device.kind == ComputeKind::kCpu && label != device.labels.end() &&
+                       label->second == "cpu.max";
+            });
+        if (!supported) {
+            return false;
+        }
+    }
 
     candidate.cpu_core_ids.reserve(task.cpu_core_count);
     const auto select_core = [&candidate, &node, &task](std::uint32_t core) {
@@ -737,6 +836,7 @@ bool ResourceController::TryCreateAllocation(const NodeRecord &node, const TaskS
         std::uint32_t selected_count = 0;
         for (const auto &[resource_id, resource] : node.compute_resources) {
             if (selected_resources.find(resource_id) != selected_resources.end() ||
+                !DeviceAcceptsTasks(node.descriptor, node.device_status, resource_id) ||
                 !MatchesComputeResource(resource.descriptor, resource.used, requirement)) {
                 continue;
             }
@@ -1461,6 +1561,7 @@ NodeSnapshot ResourceController::MakeNodeSnapshot(const NodeRecord &node) {
     snapshot.used_cpu_core_count = static_cast<std::uint32_t>(node.allocated_cpu_cores.size());
     snapshot.used_memory_bytes = node.used_memory_bytes;
     snapshot.workload_health_error = node.workload_health_error;
+    snapshot.device_status = node.device_status;
     for (const auto &[resource_id, resource] : node.compute_resources) {
         (void)resource_id;
         snapshot.compute_resources.push_back(ComputeResourceSnapshot{resource.descriptor, resource.used});

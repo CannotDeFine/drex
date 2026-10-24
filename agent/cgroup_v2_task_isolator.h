@@ -63,6 +63,7 @@ class CgroupV2TaskIsolator final : public TaskIsolator {
     [[nodiscard]] const std::vector<std::uint32_t> &available_cpu_ids() const;
     [[nodiscard]] std::uint64_t delegated_memory_bytes() const;
     [[nodiscard]] const std::filesystem::path &root() const;
+    [[nodiscard]] bool supports_cpu_utilization() const;
 
   private:
     class Impl;

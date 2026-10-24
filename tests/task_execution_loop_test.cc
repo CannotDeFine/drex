@@ -49,26 +49,68 @@ bool Expect(bool condition, const std::string &message) {
     return condition;
 }
 
-NodeDescriptor MakeCpuNode() {
+class TestDeviceBackend final : public drex::agent::SchedulingBackend {
+  public:
+    std::string_view Name() const override { return "test-device"; }
+    drex::agent::SchedulingPreparationResult Prepare(
+        const drex::agent::ValidatedSchedulingRequest &) const override {
+        return drex::agent::SchedulingPreparationResult::Success({});
+    }
+
+  protected:
+    std::string ProbeReadiness() override { return {}; }
+};
+
+NodeDescriptor MakeExecutionNode(bool accelerator_only) {
     NodeDescriptor node;
     node.node_id = "loop-node";
     node.endpoint = "127.0.0.1:8063";
     node.accepts_tasks = true;
     node.cpu_core_count = 4;
     node.memory_bytes = 64ULL * 1'024ULL;
+    if (!accelerator_only) {
+        drex::resource::ComputeResourceDescriptor cpu;
+        cpu.resource_id = "cpu:host";
+        cpu.kind = drex::resource::ComputeKind::kCpu;
+        cpu.profile = "linux-cpu";
+        cpu.capacity.compute_units = node.cpu_core_count;
+        cpu.labels["drex.control.cpu-utilization"] = "cpu.max";
+        node.compute_resources.push_back(cpu);
+    }
+    if (accelerator_only) {
+        node.cpu_core_count = 0;
+        node.memory_bytes = 0;
+        node.execution_model_version = 1;
+        drex::resource::ComputeResourceDescriptor gpu;
+        gpu.resource_id = "test-gpu";
+        gpu.kind = drex::resource::ComputeKind::kGpu;
+        gpu.profile = "test-gpu";
+        node.compute_resources.push_back(gpu);
+    }
     return node;
 }
 
 api::SubmitTaskRequest MakeTask(const std::string &task_id,
                                 const std::filesystem::path &executable,
                                 const std::filesystem::path &workspace,
-                                std::string child_mode) {
+                                std::string child_mode, bool accelerator_only) {
     api::SubmitTaskRequest request;
     request.set_lease_duration_ms(10'000);
     auto *task = request.mutable_task();
     task->set_task_id(task_id);
     task->mutable_resources()->set_cpu_core_count(1);
     task->mutable_resources()->set_memory_bytes(1'024);
+    if (!accelerator_only) {
+        task->mutable_resources()->set_cpu_utilization_percent(25);
+    }
+    if (accelerator_only) {
+        task->mutable_resources()->set_cpu_core_count(0);
+        task->mutable_resources()->set_memory_bytes(0);
+        auto *gpu = task->mutable_resources()->add_compute_resources();
+        gpu->set_kind(api::COMPUTE_KIND_GPU);
+        gpu->set_count(1);
+        gpu->set_utilization_percent(50);
+    }
     task->mutable_process()->add_argv(executable.string());
     task->mutable_process()->add_argv(std::move(child_mode));
     task->mutable_process()->set_working_directory(workspace.string());
@@ -117,7 +159,7 @@ bool Cancel(api::ControllerService_Stub *stub, const std::string &task_id) {
     return !rpc.Failed() && response.task().state() == api::TASK_STATE_CANCELING;
 }
 
-bool TestCpuTaskExecutionLoop(const std::filesystem::path &self) {
+bool TestTaskExecutionLoop(const std::filesystem::path &self, bool accelerator_only) {
     char directory_template[] = "/tmp/drex-execution-loop.XXXXXX";
     char *created_directory = mkdtemp(directory_template);
     if (!Expect(created_directory != nullptr,
@@ -150,9 +192,17 @@ bool TestCpuTaskExecutionLoop(const std::filesystem::path &self) {
         "127.0.0.1:" + std::to_string(server.listen_address().port);
     client_options.timeout_ms = 2'000;
     BrpcControllerClient client(client_options);
-    AgentSession session(MakeCpuNode(), "loop-agent", client);
+    const auto inventory = MakeExecutionNode(accelerator_only);
+    AgentSession session(inventory, "loop-agent", client, [accelerator_only]() {
+        drex::agent::AgentAdmissionStatus status{true, {}};
+        if (accelerator_only) {
+            status.device_status.push_back({"test-gpu", true, {}});
+        }
+        return status;
+    });
     ok &= Expect(client.ready() &&
-                     session.Step().kind == AgentStepKind::kRegistered,
+                     session.Step().kind == AgentStepKind::kRegistered &&
+                     session.Step().kind == AgentStepKind::kHeartbeatSent,
                  "CPU Agent should register before executing tasks");
 
     brpc::ChannelOptions channel_options;
@@ -169,6 +219,7 @@ bool TestCpuTaskExecutionLoop(const std::filesystem::path &self) {
     outbox_options.retry_interval = 10ms;
     DurableTaskResultOutbox outbox(client, std::move(outbox_options));
     drex::test::TestTaskIsolator task_isolator;
+    TestDeviceBackend device_backend;
     ok &= Expect(outbox.Start(), "execution-loop result outbox should start");
     if (ok) {
         LocalProcessExecutorOptions executor_options;
@@ -176,7 +227,8 @@ bool TestCpuTaskExecutionLoop(const std::filesystem::path &self) {
         executor_options.executable_roots.push_back(self.parent_path());
         executor_options.termination_grace = 100ms;
         executor_options.reap_interval = 5ms;
-        executor_options.task_isolator = &task_isolator;
+        executor_options.task_isolator = accelerator_only ? nullptr : &task_isolator;
+        executor_options.scheduling_backend = accelerator_only ? &device_backend : nullptr;
         executor_options.exit_observer =
             [&outbox](const drex::agent::ProcessExitEvent &event) {
                 std::string error;
@@ -186,7 +238,7 @@ bool TestCpuTaskExecutionLoop(const std::filesystem::path &self) {
                 }
                 return persisted;
             };
-        LocalProcessExecutor executor(MakeCpuNode(), std::move(executor_options));
+        LocalProcessExecutor executor(inventory, std::move(executor_options));
 
         NodeCommandProcessorOptions processor_options;
         processor_options.node_id = "loop-node";
@@ -196,7 +248,7 @@ bool TestCpuTaskExecutionLoop(const std::filesystem::path &self) {
                                        executor);
 
         ok &= Expect(Submit(&stub, MakeTask("loop-success", self, workspace,
-                                            "--child-success")),
+                                            "--child-success", accelerator_only)),
                      "remote CPU success task should allocate");
         const auto success_step = processor.Step();
         ok &= Expect(success_step.kind == NodeCommandStepKind::kProcessed &&
@@ -205,9 +257,15 @@ bool TestCpuTaskExecutionLoop(const std::filesystem::path &self) {
         ok &= Expect(WaitForTaskState(&controller, "loop-success",
                                       TaskState::kSucceeded),
                      "CPU process exit should reach Controller and release allocation");
+        if (!accelerator_only) {
+            ok &= Expect(!task_isolator.requests.empty() &&
+                             task_isolator.requests.front().cpu_utilization_percent == 25 &&
+                             controller.GetTask("loop-success")->last_allocation->cpu_utilization_percent == 25,
+                         "CPU utilization must reach task isolation and remain queryable after completion");
+        }
 
         ok &= Expect(Submit(&stub, MakeTask("loop-cancel", self, workspace,
-                                            "--child-wait")),
+                                            "--child-wait", accelerator_only)),
                      "remote cancelable CPU task should allocate");
         ok &= Expect(processor.Step().kind == NodeCommandStepKind::kProcessed,
                      "Agent should launch the cancelable CPU task");
@@ -226,8 +284,8 @@ bool TestCpuTaskExecutionLoop(const std::filesystem::path &self) {
     }
     ok &= Expect(WaitForEmptyOutbox(&outbox),
                  "Controller should acknowledge every durable process result");
-    ok &= Expect(task_isolator.requests.size() == 2,
-                 "every remotely launched CPU task should cross the isolation boundary");
+    ok &= Expect(task_isolator.requests.size() == (accelerator_only ? 0U : 2U),
+                 "CPU tasks require isolation; accelerator-only tasks must bypass cgroups");
     outbox.Stop();
 
     server.Stop(0);
@@ -261,7 +319,7 @@ int main(int argc, char **argv) {
     const std::filesystem::path self =
         std::filesystem::canonical("/proc/self/exe", error);
     if (Expect(!error, "execution-loop test executable should resolve") &&
-        TestCpuTaskExecutionLoop(self)) {
+        TestTaskExecutionLoop(self, false) && TestTaskExecutionLoop(self, true)) {
         std::cout << "task_execution_loop_test: PASS\n";
         return 0;
     }

@@ -67,12 +67,14 @@ registration and heartbeat process, a command-pull runtime, and a local process
 executor. Its Controller client reports task states and renews active leases;
 its durable outbox retains terminal results until those reports reconcile. Its
 advertised bRPC endpoint exposes live runtime status. The executable composes
-these components only behind an explicit CPU execution flag and a successfully
-probed, delegated cgroup v2 subtree. Production authentication, workload
+these components behind an explicit execution flag. CPU execution additionally
+requires a successfully probed, delegated cgroup v2 subtree; GPU execution uses
+the optional XSched adapter independently. Production authentication, workload
 credentials, namespaces, and device enforcement remain later runtime slices.
 Retryable Controller responses retain a pending result, a superseded terminal
-race is acknowledged, and a stable rejection is quarantined durably. Lease,
-outbox, and isolation failures drain new admission through the next heartbeat
+race is acknowledged, and a stable rejection is quarantined durably. Lease
+and outbox failures drain node admission through the next heartbeat; backend
+or CPU isolation failures drain the affected device path
 without mutating node inventory. Agent-produced health, command, and terminal
 task diagnostics are bounded before they cross or enter a durable RPC boundary.
 The Agent layer owns the following node-local responsibilities. The current
@@ -233,9 +235,15 @@ Controller-provided remaining durations are applied to the Agent's monotonic
 clock and extended only after a renewal is acknowledged, avoiding dependence
 on synchronized host wall clocks. A separate lease runtime renews active work
 before that local deadline and drains admission while renewal is failing.
-Before `execve`, the child joins an allocation cgroup that enforces the assigned
-cpuset, memory and swap policy, and PID limit. Terminal reporting waits until
-the complete descendant cgroup is empty and removed.
+When CPU resources are explicitly requested, the child joins an allocation
+cgroup before `execve`, enforcing cpuset, memory/swap policy, and PID limits.
+Terminal reporting waits until the descendant cgroup is empty and removed.
+GPU-only allocations omit host CPU and memory reservations and cgroups. Their
+host overhead remains unrestricted. On leader exit, the executor kills remaining
+process-group members and waits for them to stop before reporting completion.
+The leader is retained as a waitable zombie until cleanup completes to prevent
+PID/group reuse. Trusted workloads must not escape their group with `setsid` or
+`setpgid`; GPU-only execution is not descendant or hardware isolation.
 The bRPC Controller client can report those task states and preserves stable
 Controller error codes. `DurableTaskResultOutbox` persists each terminal event
 before returning to the executor, reloads pending records after restart, and

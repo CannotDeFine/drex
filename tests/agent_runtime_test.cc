@@ -12,6 +12,7 @@
 
 #include <brpc/channel.h>
 #include <brpc/controller.h>
+#include <brpc/closure_guard.h>
 #include <brpc/server.h>
 
 #include <chrono>
@@ -478,6 +479,42 @@ ControllerServiceClock MakeClock(TimePoint *monotonic_now, std::int64_t *unix_no
     return clock;
 }
 
+class LegacyRegistrationService final : public api::ControllerService {
+  public:
+    bool saw_drained_registration{false};
+
+    void RegisterNode(google::protobuf::RpcController *, const api::RegisterNodeRequest *request,
+                      api::RegisterNodeResponse *response, google::protobuf::Closure *done) override {
+        brpc::ClosureGuard guard(done);
+        saw_drained_registration = !request->node().accepts_tasks() &&
+                                   !request->runtime_status().accepts_tasks();
+        response->mutable_node()->mutable_node()->set_node_id(request->node().node_id());
+        // Simulates a legacy Controller's domain conversion discarding new fields.
+    }
+};
+
+bool TestLegacyControllerRejectsDeviceModel() {
+    LegacyRegistrationService service;
+    brpc::Server server;
+    if (server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE) != 0 ||
+        server.Start("127.0.0.1", brpc::PortRange(30'001, 40'000), nullptr) != 0) {
+        return Expect(false, "legacy Controller fixture should start");
+    }
+    BrpcControllerClientOptions options;
+    options.controller_address = "127.0.0.1:" + std::to_string(server.listen_address().port);
+    BrpcControllerClient client(options);
+    auto node = MakeNode("new-agent", "127.0.0.1:8063", "gpu-0");
+    node.execution_model_version = 1;
+    const auto result = client.RegisterNode(node, "new-agent-instance", 1,
+                                            {true, {}, {{"gpu-0", true, {}}}});
+    const bool ok = Expect(!result.ok() && result.error_code == api::ERROR_CODE_FAILED_PRECONDITION &&
+                               service.saw_drained_registration,
+                           "old Controllers must not receive work-admitting registration from device-aware Agents");
+    server.Stop(0);
+    server.Join();
+    return ok;
+}
+
 bool TestTwoDeviceAgentsUseOneController() {
     ResourceController controller;
     TimePoint monotonic_now{};
@@ -503,6 +540,24 @@ bool TestTwoDeviceAgentsUseOneController() {
     bool ok = Expect(first_client.ready() && second_client.ready(),
                      "both device Agents should connect to the same Controller address");
     if (ok) {
+        auto independent = MakeNode("independent", "10.0.0.13:8063", "gpu-c");
+        independent.execution_model_version = 1;
+        independent.cpu_core_count = 0;
+        independent.memory_bytes = 0;
+        drex::agent::AgentAdmissionStatus admission{true, {}, {{"gpu-c", true, {}}}};
+        AgentSession device_session(independent, "independent-agent", first_client,
+                                    [&admission]() { return admission; });
+        ok &= Expect(device_session.Step().kind == AgentStepKind::kRegistered &&
+                         !controller.GetNode("independent")->descriptor.accepts_tasks,
+                     "device model registration remains drained until compatibility handshake completes");
+        ok &= Expect(device_session.Step().kind == AgentStepKind::kHeartbeatSent &&
+                         controller.GetNode("independent")->descriptor.accepts_tasks &&
+                         controller.GetNode("independent")->device_status.front().accepts_tasks,
+                     "device status should round-trip over bRPC after handshake");
+        admission.device_status.front() = {"gpu-c", false, "backend unavailable"};
+        ok &= Expect(device_session.Step().kind == AgentStepKind::kHeartbeatSent &&
+                         !controller.GetNode("independent")->device_status.front().accepts_tasks,
+                     "device heartbeat updates must reach Controller without changing inventory");
         AgentSession first(MakeNode("device-node-a", "10.0.0.11:8063", "gpu-a"),
                            "device-agent-a", first_client);
         AgentSession second(MakeNode("device-node-b", "10.0.0.12:8063", "gpu-b"),
@@ -522,7 +577,7 @@ bool TestTwoDeviceAgentsUseOneController() {
         unix_now_ms += 100;
         ok &= Expect(first.Step().kind == AgentStepKind::kHeartbeatSent,
                      "first device Agent should heartbeat independently");
-        ok &= Expect(controller.MarkStaleNodes(monotonic_now, 50ms) == 1,
+        ok &= Expect(controller.MarkStaleNodes(monotonic_now, 50ms) == 2,
                      "only the silent device node should become stale");
         const auto healthy = controller.GetNode("device-node-a");
         const auto stale = controller.GetNode("device-node-b");
@@ -643,6 +698,7 @@ int main() {
         TestSchedulingHealthControlsAgentAdmission() &&
         TestRuntimePreservesMutableObserverState() &&
         TestRuntimeStatusAndReachableAgentService() &&
+        TestLegacyControllerRejectsDeviceModel() &&
         TestTwoDeviceAgentsUseOneController() && TestTaskStateReportingOverBrpc();
     if (ok) {
         std::cout << "agent_runtime_test: PASS\n";

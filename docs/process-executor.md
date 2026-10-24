@@ -19,8 +19,8 @@ Before launch it:
    executable outside every configured executable root;
 5. asks the optional DReX scheduling backend for its launch environment and
    prepended library paths;
-6. asks the required task isolator to create CPU, memory, and process limits
-   for the concrete allocation.
+6. for CPU or explicitly combined allocations, asks the required task isolator
+   to create CPU, memory, and process limits for the concrete allocation.
 
 The child environment starts from the Agent environment. Task values override
 inherited values, and scheduling-backend values override task values so a task
@@ -46,6 +46,7 @@ shell expansion. Each allocation starts in a separate process group. Launch is
 idempotent by allocation ID, lease generation, task ID, and a canonical process
 fingerprint. A duplicate delivery returns the original applied result and does
 not fork another child, including after the original lease deadline.
+The launch-time CPU-utilization setting is also part of duplicate detection.
 
 The production CPU composition requires `CgroupV2TaskIsolator`. It creates one
 encoded, non-traversable child name per allocation beneath an exclusively
@@ -53,6 +54,15 @@ delegated root. The group receives the allocation's concrete CPU IDs through
 `cpuset.cpus`, the delegated NUMA memory set, `memory.max`, `memory.swap.max=0`,
 `memory.oom.group=1`, and the Agent's `pids.max` policy. A CPU task without both
 an assigned CPU and positive memory reservation is rejected.
+
+When the delegated root additionally exposes the `cpu` controller, startup
+enables and probes `cpu.max` and publishes the CPU-utilization capability.
+Explicit percentages use `cpu.max = allocated_cpu_count * percent * 1000`
+with a 100,000-microsecond period. The limit is written before `fork` and
+applies to the task's aggregate CPU time. Zero preserves the previous uncapped
+quota within the allocated CPU set. Roots without the `cpu` controller still
+support legacy full-core tasks; fractional utilization fails closed. A failed
+quota write rejects launch and cleans the incomplete cgroup.
 
 The cgroup is completely configured before `fork`. The child writes itself to a
 pre-opened `cgroup.procs` descriptor before changing directory or calling
@@ -68,14 +78,23 @@ renewal. At the exact local lease deadline the executor uses `SIGKILL`,
 classifies the exit as lease expiry, and prevents work from continuing under an
 expired allocation.
 
-Process-group signals provide graceful cancellation. Final cleanup additionally
-uses `cgroup.kill`, covering descendants that changed process group or session.
+Process-group signals provide graceful cancellation. For CPU allocations, final
+cleanup additionally uses `cgroup.kill`, covering descendants that changed process group or session.
 The task terminal event is withheld while `cgroup.events` remains populated;
 the task group must become empty and be removed first. Any cleanup failure
-withholds the terminal event and blocks later local launches, so Controller
+withholds the terminal event and blocks later CPU-path launches, so Controller
 capacity is not released as though cleanup succeeded. Cleanup is retried until
 it succeeds. Startup removes stale DReX task groups left by an earlier Agent
 process.
+
+GPU-only allocations reserve no host CPU or memory and do not require a task
+isolator. They still use a distinct process group. The executor observes leader
+exit with `waitid(..., WNOWAIT)`, kills remaining group members, and withholds
+the terminal event until no live member remains. It reaps the leader only
+after cleanup, preventing PID/process-group reuse. Cleanup failures drain the
+accelerator path independently. This is not cgroup-equivalent containment:
+trusted workloads must not escape their group with `setsid` or `setpgid`, and
+incidental host CPU, memory, and process counts are not capped.
 
 ## Current boundary
 
@@ -93,10 +112,11 @@ always rejected.
 
 The cgroup v2 implementation is covered by an unprivileged filesystem-adapter
 test; deployment startup performs the real kernel capability probe. Physical
-GPU acceptance testing remains pending. XSched UP supplies work-conserving
+GPU evidence must be collected through the documented acceptance procedure and
+independent experiments on each deployment. XSched UP supplies work-conserving
 command-queue weights, not GPU compute or memory isolation. Process credential
 separation, filesystem namespaces, seccomp, device-node isolation, output
 capture, workspace provisioning, and authentication are not implemented. A
-workload running with the Agent's own
+workload maliciously exercising the Agent's own
 privileges is therefore outside the threat model; this resource boundary must
 not yet be presented as an untrusted multi-tenant sandbox.

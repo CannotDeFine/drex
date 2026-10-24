@@ -410,6 +410,21 @@ bool CleanupGroupSynchronously(CgroupTaskIsolation *group,
     }
 }
 
+bool ConfigureCpuBudget(const std::filesystem::path &path,
+                        std::uint32_t utilization_percent, std::size_t cpu_count,
+                        bool supported, CgroupV2FileSystem &file_system,
+                        std::string *error) {
+    if (!supported) {
+        return true;
+    }
+    constexpr std::uint64_t kCpuPeriodMicroseconds = 100'000;
+    const std::string quota = utilization_percent == 0
+                                  ? "max"
+                                  : std::to_string(kCpuPeriodMicroseconds * cpu_count * utilization_percent / 100);
+    return file_system.WriteFile(path / "cpu.max",
+                                 quota + " " + std::to_string(kCpuPeriodMicroseconds), error);
+}
+
 bool ProbeAttachFile(int attach_file, std::string *error) {
     const pid_t child = fork();
     if (child < 0) {
@@ -469,8 +484,13 @@ class CgroupV2TaskIsolator::Impl {
             }
             return false;
         }
+        cpu_controller_enabled_ = ContainsWords(controllers.contents, {"cpu"});
+        std::string enabled_controllers(kRequiredControllers);
+        if (cpu_controller_enabled_) {
+            enabled_controllers += " +cpu";
+        }
         if (!file_system_.WriteFile(options_.root / "cgroup.subtree_control",
-                                    kRequiredControllers, error)) {
+                                    enabled_controllers, error)) {
             return false;
         }
 
@@ -513,6 +533,11 @@ class CgroupV2TaskIsolator::Impl {
     }
 
     TaskIsolationPrepareResult Prepare(const TaskIsolationRequest &request) {
+        if (request.cpu_utilization_percent > 100 ||
+            (request.cpu_utilization_percent > 0 && request.cpu_utilization_percent < 100 && !cpu_controller_enabled_)) {
+            return TaskIsolationPrepareResult::Failure(
+                "fractional CPU utilization requires a delegated cpu controller and a percentage from 1 through 100");
+        }
         if (request.allocation_id.empty() ||
             request.allocation_id.size() > kMaximumAllocationIdBytes) {
             return TaskIsolationPrepareResult::Failure(
@@ -556,7 +581,9 @@ class CgroupV2TaskIsolator::Impl {
         }
         if (!ConfigureGroup(path, FormatCpuSet(request.cpu_core_ids),
                             effective_memory_nodes_, request.memory_bytes,
-                            options_.pids_limit, file_system_, &error)) {
+                            options_.pids_limit, file_system_, &error) ||
+            !ConfigureCpuBudget(path, request.cpu_utilization_percent,
+                                request.cpu_core_ids.size(), cpu_controller_enabled_, file_system_, &error)) {
             CgroupTaskIsolation incomplete(path, file_system_, -1);
             std::string cleanup_error;
             (void)CleanupGroupSynchronously(&incomplete, &cleanup_error);
@@ -583,6 +610,8 @@ class CgroupV2TaskIsolator::Impl {
     std::uint64_t delegated_memory_bytes() const {
         return delegated_memory_bytes_;
     }
+
+    bool supports_cpu_utilization() const { return cpu_controller_enabled_; }
 
   private:
     bool CleanupStaleGroups(std::string *error) {
@@ -616,7 +645,8 @@ class CgroupV2TaskIsolator::Impl {
         }
         CgroupTaskIsolation probe(path, file_system_, -1);
         if (!ConfigureGroup(path, effective_cpu_set_, effective_memory_nodes_,
-                            1'048'576, 1, file_system_, error)) {
+                            1'048'576, 1, file_system_, error) ||
+            !ConfigureCpuBudget(path, 0, available_cpu_ids_.size(), cpu_controller_enabled_, file_system_, error)) {
             std::string cleanup_error;
             (void)CleanupGroupSynchronously(&probe, &cleanup_error);
             return false;
@@ -644,6 +674,7 @@ class CgroupV2TaskIsolator::Impl {
     std::string effective_cpu_set_;
     std::string effective_memory_nodes_;
     std::uint64_t delegated_memory_bytes_{0};
+    bool cpu_controller_enabled_{false};
     std::mutex mutex_;
 };
 
@@ -679,6 +710,10 @@ std::uint64_t CgroupV2TaskIsolator::delegated_memory_bytes() const {
 
 const std::filesystem::path &CgroupV2TaskIsolator::root() const {
     return impl_->root();
+}
+
+bool CgroupV2TaskIsolator::supports_cpu_utilization() const {
+    return impl_->supports_cpu_utilization();
 }
 
 bool CgroupV2TaskIsolatorCreateResult::ok() const {

@@ -119,12 +119,32 @@ AllocationValidationResult NodeAllocationValidator::Validate(const api::Allocati
         allocation.lease().expires_at_unix_ms() <= current_unix_ms) {
         return AllocationValidationResult::Failure("allocation lease has expired");
     }
-    if (allocation.cpu_core_ids().empty() || allocation.memory_bytes() == 0) {
+    const bool accelerator_only = allocation.cpu_core_ids().empty() &&
+                                  allocation.memory_bytes() == 0 && !allocation.compute_resources().empty() &&
+                                  std::all_of(allocation.compute_resources().begin(), allocation.compute_resources().end(),
+                                              [](const auto &device) { return device.kind() != api::COMPUTE_KIND_CPU; });
+    if (!accelerator_only &&
+        (allocation.cpu_core_ids().empty() || allocation.memory_bytes() == 0)) {
         return AllocationValidationResult::Failure(
             "executable allocation requires host CPU and memory resources");
     }
     if (allocation.memory_bytes() > inventory_.memory_bytes) {
         return AllocationValidationResult::Failure("allocated node memory exceeds local inventory");
+    }
+    if (allocation.cpu_utilization_percent() > 100 ||
+        (allocation.cpu_core_ids().empty() && allocation.cpu_utilization_percent() != 0)) {
+        return AllocationValidationResult::Failure("CPU utilization requires host CPU resources and a percentage from 1 through 100");
+    }
+    if (allocation.cpu_utilization_percent() > 0 && allocation.cpu_utilization_percent() < 100) {
+        const bool supported = std::any_of(
+            inventory_.compute_resources.begin(), inventory_.compute_resources.end(),
+            [](const auto &device) {
+                const auto label = device.labels.find("drex.control.cpu-utilization");
+                return device.kind == resource::ComputeKind::kCpu && label != device.labels.end() && label->second == "cpu.max";
+            });
+        if (!supported) {
+            return AllocationValidationResult::Failure("CPU utilization is not supported by the local execution inventory");
+        }
     }
 
     std::set<std::uint32_t> cpu_core_ids;

@@ -107,6 +107,7 @@ struct TaskSpec {
     std::uint64_t memory_bytes{0};
     std::vector<ComputeRequirement> compute_resources;
     std::optional<NetworkRequirement> network;
+    std::uint32_t cpu_utilization_percent{0};
 };
 
 struct ComputeAllocation {
@@ -143,6 +144,7 @@ struct Allocation {
     std::vector<ComputeAllocation> compute_resources;
     std::optional<NetworkAllocation> network;
     Lease lease;
+    std::uint32_t cpu_utilization_percent{0};
 };
 
 struct ComputeUsage {
@@ -170,6 +172,7 @@ struct NodeSnapshot {
     std::uint32_t used_cpu_core_count{0};
     std::uint64_t used_memory_bytes{0};
     std::string workload_health_error;
+    std::vector<resource::ComputeResourceStatus> device_status;
     std::vector<ComputeResourceSnapshot> compute_resources;
     std::vector<NetworkChannelSnapshot> network_channels;
 };
@@ -249,11 +252,13 @@ class ResourceController {
 
     Status RegisterNode(const NodeDescriptor &node, const std::string &agent_instance_id,
                         std::uint64_t heartbeat_generation, TimePoint now,
-                        std::string workload_health_error = {});
+                        std::string workload_health_error = {},
+                        std::vector<resource::ComputeResourceStatus> device_status = {});
     Status Heartbeat(const std::string &node_id, const std::string &agent_instance_id,
                      std::uint64_t heartbeat_generation, TimePoint now,
                      std::optional<bool> accepts_tasks = std::nullopt,
-                     std::string workload_health_error = {});
+                     std::string workload_health_error = {},
+                     std::vector<resource::ComputeResourceStatus> device_status = {});
     [[nodiscard]] Status ValidateAgentSession(const std::string &node_id,
                                               const std::string &agent_instance_id) const;
     std::size_t MarkStaleNodes(TimePoint now, std::chrono::milliseconds heartbeat_timeout);
@@ -301,6 +306,7 @@ class ResourceController {
         std::set<std::uint32_t> allocated_cpu_cores;
         std::uint64_t used_memory_bytes{0};
         std::string workload_health_error;
+        std::vector<resource::ComputeResourceStatus> device_status;
         std::map<std::string, ComputeResourceRecord> compute_resources;
         std::map<std::string, NetworkChannelRecord> network_channels;
     };

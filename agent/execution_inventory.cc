@@ -56,6 +56,7 @@ void PublishControlCapabilities(
 resource::NodeDescriptor ConfigureExecutionInventory(
     resource::NodeDescriptor inventory,
     const ExecutionInventoryOptions &options) {
+    inventory.execution_model_version = 1;
     inventory.accepts_tasks = options.execution_enabled;
     if (!options.execution_enabled) {
         return inventory;
@@ -74,16 +75,17 @@ resource::NodeDescriptor ConfigureExecutionInventory(
             inventory.compute_resources.end(), [](const auto &descriptor) {
                 return descriptor.kind == resource::ComputeKind::kGpu;
             }));
-        inventory.accepts_tasks = gpu_count != 0;
         const std::size_t maximum =
             options.accelerator_control->maximum_accelerators_per_node;
-        if (maximum != 0 && gpu_count > maximum) {
-            inventory.accepts_tasks = false;
-        }
         for (auto &descriptor : inventory.compute_resources) {
             if (descriptor.kind == resource::ComputeKind::kGpu) {
                 PublishControlCapabilities(*options.accelerator_control,
                                            &descriptor);
+                if (maximum != 0 && gpu_count > maximum) {
+                    descriptor.labels.insert_or_assign(
+                        "drex.control.unavailable",
+                        "backend supports only one visible GPU per scheduling domain");
+                }
             }
         }
     }
@@ -106,20 +108,64 @@ resource::NodeDescriptor ConfigureExecutionInventory(
         std::back_inserter(inventory.cpu_core_ids));
     inventory.cpu_core_count =
         static_cast<std::uint32_t>(inventory.cpu_core_ids.size());
-    inventory.accepts_tasks =
-        inventory.accepts_tasks && inventory.cpu_core_count != 0;
     for (auto &descriptor : inventory.compute_resources) {
         if (descriptor.kind == resource::ComputeKind::kCpu) {
             descriptor.capacity.compute_units = inventory.cpu_core_count;
+            descriptor.labels.insert_or_assign("drex.control.backend",
+                                               inventory.cpu_core_count != 0 ? "cgroup-v2" : "none");
+            descriptor.labels.erase("drex.control.cpu-utilization");
+            if (inventory.cpu_core_count != 0 && options.cpu_utilization_supported) {
+                descriptor.labels.emplace("drex.control.cpu-utilization", "cpu.max");
+            }
         }
     }
     if (options.delegated_memory_bytes != 0) {
         inventory.memory_bytes =
             std::min(inventory.memory_bytes, options.delegated_memory_bytes);
-        inventory.accepts_tasks =
-            inventory.accepts_tasks && inventory.memory_bytes != 0;
     }
+    if (inventory.cpu_core_count == 0) {
+        inventory.memory_bytes = 0;
+    }
+    for (auto &descriptor : inventory.compute_resources) {
+        if (descriptor.kind == resource::ComputeKind::kCpu) {
+            descriptor.capacity.memory_bytes = inventory.memory_bytes;
+        }
+    }
+    const auto statuses = ComputeExecutionStatus(inventory, true, false, {});
+    inventory.accepts_tasks = std::any_of(statuses.begin(), statuses.end(),
+                                          [](const auto &status) { return status.accepts_tasks; });
     return inventory;
+}
+
+std::vector<resource::ComputeResourceStatus> ComputeExecutionStatus(
+    const resource::NodeDescriptor &inventory, bool execution_enabled,
+    bool cpu_cleanup_blocked, const std::string &accelerator_error) {
+    std::vector<resource::ComputeResourceStatus> result;
+    for (const auto &device : inventory.compute_resources) {
+        resource::ComputeResourceStatus status{device.resource_id, false, {}};
+        if (!execution_enabled) {
+            status.health_error = "task execution is disabled";
+        } else if (device.kind == resource::ComputeKind::kCpu) {
+            if (inventory.cpu_core_count == 0 || inventory.memory_bytes == 0) {
+                status.health_error = "CPU cgroup execution is not configured";
+            } else if (cpu_cleanup_blocked) {
+                status.health_error = "CPU cgroup cleanup is blocked";
+            } else {
+                status.accepts_tasks = true;
+            }
+        } else if (device.kind == resource::ComputeKind::kGpu &&
+                   device.labels.count("drex.control.backend") != 0) {
+            const auto unavailable = device.labels.find("drex.control.unavailable");
+            status.health_error = unavailable != device.labels.end()
+                                      ? unavailable->second
+                                      : accelerator_error;
+            status.accepts_tasks = status.health_error.empty();
+        } else {
+            status.health_error = "device execution backend is not configured";
+        }
+        result.push_back(std::move(status));
+    }
+    return result;
 }
 
 } // namespace drex::agent

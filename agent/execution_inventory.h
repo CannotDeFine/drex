@@ -14,6 +14,7 @@ struct ExecutionInventoryOptions {
     std::optional<SchedulingBackendCapabilities> accelerator_control;
     std::vector<std::uint32_t> delegated_cpu_ids;
     std::uint64_t delegated_memory_bytes{0};
+    bool cpu_utilization_supported{false};
 };
 
 // Restricts discovered inventory to resources enforced by the active Agent
@@ -21,5 +22,11 @@ struct ExecutionInventoryOptions {
 [[nodiscard]] resource::NodeDescriptor ConfigureExecutionInventory(
     resource::NodeDescriptor inventory,
     const ExecutionInventoryOptions &options);
+
+// Backend failures affect only devices served by that backend. Shared failures
+// (result delivery, leases, shutdown) remain a separate node admission gate.
+[[nodiscard]] std::vector<resource::ComputeResourceStatus> ComputeExecutionStatus(
+    const resource::NodeDescriptor &inventory, bool execution_enabled,
+    bool cpu_cleanup_blocked, const std::string &accelerator_error);
 
 } // namespace drex::agent

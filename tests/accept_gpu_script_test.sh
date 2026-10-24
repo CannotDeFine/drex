@@ -8,7 +8,7 @@ fake_client() {
     case "$command" in
     nodes)
         printf '%s\n' \
-            '{"nodes":[{"node":{"accepts_tasks":true,"compute_resources":[{"kind":"COMPUTE_KIND_GPU","profile":"nvidia-gpu","labels":{"drex.control.backend":"xsched-cuda-up","drex.control.share":"weighted"}}]},"health":"NODE_HEALTH_HEALTHY"}]}'
+            '{"nodes":[{"node":{"accepts_tasks":true,"execution_model_version":1,"compute_resources":[{"resource_id":"gpu-0","kind":"COMPUTE_KIND_GPU","profile":"nvidia-gpu","labels":{"drex.control.backend":"xsched-cuda-up","drex.control.share":"weighted"}}]},"compute_resources":[{"resource_id":"gpu-0","accepts_tasks":true}],"health":"NODE_HEALTH_HEALTHY"}]}'
         ;;
     submit)
         printf '%s\0' "$@" >"${DREX_FAKE_CLIENT_STATE}/submit-arguments"
@@ -86,6 +86,12 @@ if [[ "$output" != *'PASS: GPU task '*' ran with XSched UP share 40 -> 70'* ]]; 
     printf '%s\n' "$output" >&2
     exit 1
 fi
+for expected in --cpu_core_count=0 --memory_bytes=0; do
+    if ! tr '\0' '\n' <"${DREX_FAKE_CLIENT_STATE}/submit-arguments" | grep -qx -- "$expected"; then
+        echo "GPU-only acceptance must not implicitly reserve host resources" >&2
+        exit 1
+    fi
+done
 if ! tr '\0' '\n' <"${DREX_FAKE_CLIENT_STATE}/submit-arguments" |
     grep -qx -- '--gpu_share=40'; then
     echo "GPU acceptance script did not submit its initial share" >&2

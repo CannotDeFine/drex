@@ -428,8 +428,25 @@ bool EndpointToProto(const std::string &input, api::AgentEndpoint *output) {
     return true;
 }
 
+bool ValidRuntimeStatus(const api::NodeRuntimeStatus &input) {
+    return control_limits::IsDiagnostic(input.health_error()) &&
+           static_cast<std::size_t>(input.compute_resources_size()) <=
+               control_limits::kMaximumComputeResourcesPerNode &&
+           input.ByteSizeLong() <= control_limits::kMaximumNodeDescriptorWireBytes;
+}
+
+std::vector<resource::ComputeResourceStatus> DeviceStatusFromProto(
+    const api::NodeRuntimeStatus &input) {
+    std::vector<resource::ComputeResourceStatus> result;
+    for (const auto &status : input.compute_resources()) {
+        result.push_back({status.resource_id(), status.accepts_tasks(), status.health_error()});
+    }
+    return result;
+}
+
 Status NodeFromProto(const api::NodeDescriptor &input, NodeDescriptor *output) {
     output->node_id = input.node_id();
+    output->execution_model_version = input.execution_model_version();
     Status status = EndpointFromProto(input.endpoint(), &output->endpoint);
     if (!status.ok()) {
         return status;
@@ -485,6 +502,7 @@ Status TaskFromProto(const api::TaskSpec &input, TaskSpec *output) {
                                        input.process().environment().end());
     output->process.working_directory = input.process().working_directory();
     output->cpu_core_count = input.resources().cpu_core_count();
+    output->cpu_utilization_percent = input.resources().cpu_utilization_percent();
     output->memory_bytes = input.resources().memory_bytes();
     for (const auto &input_resource : input.resources().compute_resources()) {
         ComputeRequirement resource;
@@ -556,6 +574,7 @@ bool TaskSpecEqual(const TaskSpec &left, const TaskSpec &right) {
         left.process.environment != right.process.environment ||
         left.process.working_directory != right.process.working_directory ||
         left.cpu_core_count != right.cpu_core_count || left.memory_bytes != right.memory_bytes ||
+        left.cpu_utilization_percent != right.cpu_utilization_percent ||
         left.compute_resources.size() != right.compute_resources.size() || left.network.has_value() != right.network.has_value()) {
         return false;
     }
@@ -609,6 +628,7 @@ void NetworkDescriptorToProto(const NetworkChannelDescriptor &input, api::Networ
 bool NodeToProto(const NodeSnapshot &input, TimePoint monotonic_now, std::int64_t unix_now_ms, api::NodeRecord *output) {
     auto *node = output->mutable_node();
     node->set_node_id(input.descriptor.node_id);
+    node->set_execution_model_version(input.descriptor.execution_model_version);
     if (!EndpointToProto(input.descriptor.endpoint, node->mutable_endpoint())) {
         return false;
     }
@@ -629,6 +649,12 @@ bool NodeToProto(const NodeSnapshot &input, TimePoint monotonic_now, std::int64_
     output->set_last_heartbeat_unix_ms(ToUnixMillis(input.last_heartbeat, monotonic_now, unix_now_ms));
     output->set_agent_instance_id(input.agent_instance_id);
     output->set_workload_health_error(input.workload_health_error);
+    for (const auto &status : input.device_status) {
+        auto *device = output->add_compute_resources();
+        device->set_resource_id(status.resource_id);
+        device->set_accepts_tasks(status.accepts_tasks);
+        device->set_health_error(status.health_error);
+    }
     return true;
 }
 
@@ -643,6 +669,7 @@ void TaskSpecToProto(const TaskSpec &input, api::TaskSpec *output) {
     process->set_working_directory(input.process.working_directory);
     auto *resources = output->mutable_resources();
     resources->set_cpu_core_count(input.cpu_core_count);
+    resources->set_cpu_utilization_percent(input.cpu_utilization_percent);
     resources->set_memory_bytes(input.memory_bytes);
     for (const auto &resource : input.compute_resources) {
         auto *proto_resource = resources->add_compute_resources();
@@ -691,6 +718,7 @@ void AllocationToProto(const Allocation &input, TimePoint monotonic_now, std::in
     output->set_allocation_id(input.allocation_id);
     output->set_task_id(input.task_id);
     output->set_node_id(input.node_id);
+    output->set_cpu_utilization_percent(input.cpu_utilization_percent);
     for (std::uint32_t core : input.cpu_core_ids) {
         output->add_cpu_core_ids(core);
     }
@@ -720,6 +748,7 @@ void AllocationToProto(const Allocation &input, TimePoint monotonic_now, std::in
 void PlacementToProto(const Allocation &input, api::TaskPlacement *output) {
     output->set_allocation_id(input.allocation_id);
     output->set_node_id(input.node_id);
+    output->set_cpu_utilization_percent(input.cpu_utilization_percent);
     for (std::uint32_t core : input.cpu_core_ids) {
         output->add_cpu_core_ids(core);
     }
@@ -869,8 +898,7 @@ void ControllerServiceImpl::RegisterNode(google::protobuf::RpcController *rpc_co
             request->agent_instance_id()) ||
         request->heartbeat_generation() == 0 ||
         (request->has_runtime_status() &&
-         !control_limits::IsDiagnostic(
-             request->runtime_status().health_error()))) {
+         !ValidRuntimeStatus(request->runtime_status()))) {
         FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT,
                 "registration identity, generation, or health diagnostic is invalid");
         return;
@@ -894,7 +922,8 @@ void ControllerServiceImpl::RegisterNode(google::protobuf::RpcController *rpc_co
     const CurrentTime now = Now();
     status = controller_.RegisterNode(
         node, request->agent_instance_id(), request->heartbeat_generation(),
-        now.monotonic, std::move(workload_health_error));
+        now.monotonic, std::move(workload_health_error),
+        DeviceStatusFromProto(request->runtime_status()));
     if (!status.ok()) {
         FailRpc(rpc_controller, status);
         return;
@@ -929,8 +958,7 @@ void ControllerServiceImpl::Heartbeat(google::protobuf::RpcController *rpc_contr
             request->agent_instance_id()) ||
         request->heartbeat_generation() == 0 ||
         (request->has_runtime_status() &&
-         !control_limits::IsDiagnostic(
-             request->runtime_status().health_error()))) {
+         !ValidRuntimeStatus(request->runtime_status()))) {
         FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT,
                 "heartbeat identity, generation, or health diagnostic is invalid");
         return;
@@ -946,7 +974,8 @@ void ControllerServiceImpl::Heartbeat(google::protobuf::RpcController *rpc_contr
     const Status status = controller_.Heartbeat(
         request->node_id(), request->agent_instance_id(),
         request->heartbeat_generation(), now.monotonic, accepts_tasks,
-        std::move(workload_health_error));
+        std::move(workload_health_error),
+        DeviceStatusFromProto(request->runtime_status()));
     if (!status.ok()) {
         FailRpc(rpc_controller, status);
         return;
@@ -1017,6 +1046,19 @@ void ControllerServiceImpl::ListNodes(
     if (byte_limited || page.next_node_id.has_value()) {
         response->set_next_page_token(last_node_id);
     }
+}
+
+void ControllerServiceImpl::SubmitTaskWithCpuUtilization(google::protobuf::RpcController *rpc_controller,
+                                                         const api::SubmitTaskRequest *request,
+                                                         api::SubmitTaskResponse *response,
+                                                         google::protobuf::Closure *done) {
+    if (request == nullptr || request->task().resources().cpu_utilization_percent() == 0) {
+        brpc::ClosureGuard done_guard(done);
+        FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT,
+                "explicit CPU utilization is required by this submission method");
+        return;
+    }
+    SubmitTask(rpc_controller, request, response, done);
 }
 
 void ControllerServiceImpl::SubmitTask(google::protobuf::RpcController *rpc_controller,

@@ -52,6 +52,7 @@ bool TestExecutionAdmissionInventory() {
     cpu_options.execution_enabled = true;
     cpu_options.delegated_cpu_ids = {2, 3, 4, 8};
     cpu_options.delegated_memory_bytes = 16'384;
+    cpu_options.cpu_utilization_supported = true;
     const auto cpu_execution = drex::agent::ConfigureExecutionInventory(
         MakeInventory(), cpu_options);
     ok &= Expect(cpu_execution.accepts_tasks &&
@@ -66,6 +67,13 @@ bool TestExecutionAdmissionInventory() {
                  "CPU execution inventory must not advertise unenforced resources");
 
     drex::agent::ExecutionInventoryOptions gpu_options = cpu_options;
+    ok &= Expect(cpu_execution.compute_resources.front().labels.at("drex.control.cpu-utilization") == "cpu.max",
+                 "quota capability must be advertised only after a successful cgroup probe");
+    auto no_quota_options = cpu_options;
+    no_quota_options.cpu_utilization_supported = false;
+    const auto no_quota = drex::agent::ConfigureExecutionInventory(MakeInventory(), no_quota_options);
+    ok &= Expect(no_quota.compute_resources.front().labels.count("drex.control.cpu-utilization") == 0,
+                 "unavailable quota enforcement must not be advertised");
     drex::agent::SchedulingBackendCapabilities up_control;
     up_control.backend = "xsched-cuda-up";
     up_control.policy = "up";
@@ -107,15 +115,33 @@ bool TestExecutionAdmissionInventory() {
     const auto unsupported_domain =
         drex::agent::ConfigureExecutionInventory(
             std::move(multi_gpu_inventory), gpu_options);
-    ok &= Expect(!unsupported_domain.accepts_tasks,
-                 "node-global UP should fail closed when a node publishes multiple GPUs");
+    const auto unsupported_status = drex::agent::ComputeExecutionStatus(
+        unsupported_domain, true, false, {});
+    ok &= Expect(unsupported_domain.accepts_tasks && unsupported_status[0].accepts_tasks &&
+                     !unsupported_status[1].accepts_tasks && !unsupported_status[2].accepts_tasks,
+                 "unsupported GPU domain must not disable independent CPU execution");
 
     auto inventory_without_gpu = MakeInventory();
     inventory_without_gpu.compute_resources.pop_back();
     const auto missing_gpu = drex::agent::ConfigureExecutionInventory(
         std::move(inventory_without_gpu), gpu_options);
-    ok &= Expect(!missing_gpu.accepts_tasks,
-                 "GPU execution should fail closed without a discovered GPU");
+    ok &= Expect(missing_gpu.accepts_tasks,
+                 "missing GPU must not disable configured CPU execution");
+
+    gpu_options.delegated_cpu_ids.clear();
+    const auto gpu_only = drex::agent::ConfigureExecutionInventory(MakeInventory(), gpu_options);
+    const auto gpu_status = drex::agent::ComputeExecutionStatus(gpu_only, true, false, {});
+    ok &= Expect(gpu_only.accepts_tasks && gpu_only.cpu_core_count == 0 &&
+                     gpu_only.memory_bytes == 0 && !gpu_status[0].accepts_tasks &&
+                     gpu_status[1].accepts_tasks,
+                 "GPU-only execution must not require cgroup CPU or memory allocation");
+    const auto gpu_unhealthy = drex::agent::ComputeExecutionStatus(
+        gpu_execution, true, false, "xserver unavailable");
+    const auto cpu_unhealthy = drex::agent::ComputeExecutionStatus(
+        gpu_execution, true, true, {});
+    ok &= Expect(gpu_unhealthy[0].accepts_tasks && !gpu_unhealthy[1].accepts_tasks &&
+                     !cpu_unhealthy[0].accepts_tasks && cpu_unhealthy[1].accepts_tasks,
+                 "CPU and GPU runtime failures must have independent admission");
 
     drex::agent::ExecutionInventoryOptions missing_cpu_options;
     missing_cpu_options.execution_enabled = true;

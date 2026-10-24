@@ -49,6 +49,10 @@ DReX follows a Controller-Agent-Client architecture:
   nodes to run at separate network locations.
 - A trusted-environment CPU execution path with constrained process lifecycle,
   resource enforcement, lease renewal, and restart-safe terminal reporting.
+- Independent CPU and GPU requests on the same node, with per-device admission;
+  GPU-only execution does not require CPU reservations or cgroup delegation.
+- Optional per-task CPU-utilization limits enforced by cgroup v2 bandwidth
+  control.
 - Linux CPU and NVIDIA GPU discovery, plus a DReX-owned adapter boundary for
   optional node schedulers such as XSched.
 - A unified development gate covering formatting, tests, sanitizers, static

@@ -42,7 +42,7 @@ add_custom_command(
     ARGS --cpp_out "${CMAKE_CURRENT_BINARY_DIR}"
          -I "${CMAKE_CURRENT_SOURCE_DIR}"
          "${agent_v1_proto}"
-    DEPENDS "${agent_v1_proto}"
+    DEPENDS "${agent_v1_proto}" "${controller_v1_proto}"
 )
 
 add_library(drex_agent_v1_proto
@@ -55,6 +55,7 @@ target_include_directories(drex_agent_v1_proto
 )
 target_link_libraries(drex_agent_v1_proto
     PUBLIC
+        drex_control_v1_proto
         project_options
         project_paths
         ${PROTOBUF_LIB_TARGET}

@@ -26,9 +26,11 @@ Agent's outbound Controller connection.
 
 ## Opt-in execution
 
-Task execution remains disabled by default. A trusted deployment enables the
-complete outbound command loop only after its service manager delegates an
-empty cgroup v2 subtree with `cpuset`, `memory`, and `pids` controllers:
+Task execution remains disabled by default. CPU execution requires an empty,
+exclusively delegated cgroup v2 subtree with `cpuset`, `memory`, and `pids`
+controllers. Delegating `cpu` additionally enables CPU-time utilization caps.
+GPU-only execution uses XSched independently and does not require a cgroup.
+For example, enable the CPU path with:
 
 ```sh
 ./build/standard/agent/drex-agent \
@@ -57,7 +59,8 @@ unrelated child cgroups, and allow the Agent to enable controllers, create task
 children, configure their control files, and attach processes. Startup creates
 and removes a probe cgroup and fails closed if any operation is unavailable.
 Stale `drex-task-*` groups from a previous Agent process are killed and removed
-before the node registers.
+before the node registers. With a configured GPU backend, a failed CPU probe
+disables CPU admission without disabling an otherwise usable GPU path.
 
 Without an explicit scheduling backend the Agent advertises only the discovered
 online CPU IDs that also belong to the delegated cpuset, plus node memory.
@@ -67,8 +70,8 @@ executor.
 
 ### Opt-in XSched CUDA UP backend
 
-A GPU node can additionally enable the DReX-owned XSched CUDA UP adapter. XSched
-is installed and operated separately; it is not a DReX build dependency.
+A GPU node can independently enable the DReX-owned XSched CUDA UP adapter. XSched
+remains an optional external runtime and is not linked into first-party code.
 The backend name is deliberately policy-specific; the former ambiguous
 `xsched-cuda` configuration is rejected instead of silently selecting a policy.
 
@@ -82,7 +85,6 @@ The backend name is deliberately policy-specific; the former ambiguous
   --workspace_root=/srv/drex/workspaces \
   --executable_root=/srv/drex/bin \
   --state_directory=/var/lib/drex \
-  --cgroup_root=/sys/fs/cgroup/drex-agent \
   --scheduling_backend=xsched-cuda-up \
   --xsched_library_directory=/opt/xsched/lib \
   --xsched_server_address=127.0.0.1:50000 \
@@ -99,11 +101,12 @@ preparation, status, and heartbeat paths read cached readiness and never wait
 for the XSched HTTP timeout. DReX requires the endpoint to report policy `4`,
 XSched UP. Another policy would give the Controller's scheduling-share field
 different or no enforcement semantics and is rejected. Invalid static
-configuration, missing libraries, no GPU, or more than one discovered GPU
-prevents execution admission. An unavailable service, policy change, or invalid
-runtime response registers or drains the node with
-`accepts_tasks=false`; the background monitor restores admission after XSched
-recovers.
+configuration or missing libraries prevents startup. No discovered GPU or more
+than one visible GPU prevents GPU admission, while independently configured CPU
+execution can remain available. An unavailable service, policy change, or
+invalid runtime response drains GPU admission; the background monitor restores
+it after XSched recovers. Add `--cgroup_root` to the GPU example only when also
+offering CPU or explicitly combined allocations.
 
 DReX requires node-server mode because Controller scheduling-share accounting
 may share one GPU between multiple workload processes. Process-local XSched
@@ -141,14 +144,15 @@ acknowledged as complete. A share command at or after the local lease deadline
 is rejected without calling XSched.
 
 If XSched becomes unavailable after registration, or queue reconciliation
-fails, the next health update drains the node. Once that outage is published, a
-launch or runtime-share command is left unacknowledged and retried after the
+fails, the next health update drains GPU admission. A GPU launch or
+runtime-share command is left unacknowledged and retried after the
 configured retry interval; it does not move the task to a terminal failed state
 or block later independent commands, including task cancellation. Admission
 recovers automatically after the policy and queue endpoints become healthy
 again.
 
-The task cgroup applies assigned CPUs through `cpuset.cpus`, copies the delegated
+For CPU or explicitly combined allocations, the task cgroup applies assigned
+CPUs through `cpuset.cpus`, copies the delegated
 NUMA memory-node set, writes `memory.max`, disables task swap, enables group OOM
 handling, and applies the configured `pids.max`. The direct child joins through
 a pre-opened `cgroup.procs` file before `execve`, closing the launch-time race.
@@ -156,11 +160,19 @@ On normal exit, cancellation, lease expiry, or Agent shutdown, the Agent kills
 remaining descendants and does not report a terminal result until the cgroup is
 empty and removed.
 If cgroup cleanup fails, the executor withholds its terminal report and blocks
-new task admission. The aggregated health state is published in the next
-heartbeat without changing inventory, so the Controller immediately drains the
-node while existing allocations remain accounted. Cleanup is retried;
+new CPU-path admission. The device health state is published in the next
+heartbeat without changing inventory; GPU-only admission remains independent
+while existing allocations remain accounted. Cleanup is retried;
 successful removal restores admission and publishes the original process
 result.
+
+GPU-only allocations reserve no host CPU or host memory and do not create a
+task cgroup. The executor retains the exited leader as a waitable zombie,
+terminates remaining members of its process group, and waits for them to stop
+before releasing the allocation. This prevents process-group ID reuse during
+cleanup, but trusted workloads must not escape the group with `setsid` or
+`setpgid`. A failed process-group cleanup withholds terminal reporting and
+drains GPU admission. GPU-only host overhead remains unrestricted.
 
 The task lease runtime observes running allocations independently of command
 polling. It renews leases before their deadline through the Controller client
@@ -219,10 +231,13 @@ connection state:
 - `STOPPED`: the runtime has stopped.
 
 The response also reports `accepts_tasks`, `workload_health_error`, active task
-leases, and pending and rejected task-result counts. Scheduling-backend outage,
-outbox rejection, lease renewal failure, or unresolved isolation cleanup makes
-`accepts_tasks=false` locally and publishes the same state to the Controller
-heartbeat. Stable node and Agent-instance identifiers are limited to 255
+leases, pending and rejected task-result counts, and per-device
+`compute_resources` status entries (`resource_id`, `accepts_tasks`, and
+`health_error`). Scheduling-backend outages and cleanup failures drain only
+their device path. Outbox rejection and lease renewal failures drain the shared
+node admission gate. If no device remains usable, node admission is also false.
+The Agent publishes a complete device snapshot on every registration and
+heartbeat using execution-model version 1. Stable node and Agent-instance identifiers are limited to 255
 encoded bytes, and a published workload-health diagnostic is limited to 16 KiB
 by both the Agent producer and Controller boundary. When several local health
 sources are combined, the Agent truncates the final diagnostic with an explicit
@@ -243,7 +258,12 @@ enum values are never reused; an incompatible redesign requires a new package
 version. `GetStatusResponse` fields 7 through 11 (`accepts_tasks`, workload
 health, pending and rejected result counts, and active task leases) are
 additive. Older readers ignore them, and older Agent responses leave their
-protobuf defaults. Generated protobuf files remain build artifacts and are not
+protobuf defaults. Field 12 (`compute_resources`) is also additive and uses
+`drex.control.v1.ComputeResourceStatus`. Upgrade the Controller first: a new
+Agent registers drained and requires the Controller to acknowledge execution
+model 1 before enabling admission. A version 0 Agent retains legacy node-wide
+admission; the Controller does not place device-only tasks on it.
+Generated protobuf files remain build artifacts and are not
 committed.
 
 The current service has no authentication or authorization. `GetStatus` also

@@ -1,5 +1,31 @@
 # Controller API
 
+## CPU utilization budgets
+
+`ResourceRequirements.cpu_utilization_percent = 5`,
+`Allocation.cpu_utilization_percent = 9`, and
+`TaskPlacement.cpu_utilization_percent = 7` are additive v1 fields. Values
+1..100 cap aggregate CPU time as a percentage of the allocated CPU IDs; zero
+retains the previous full-core behavior. CPU cores and positive host memory
+are required. Core reservation remains exclusive and is not reduced by this
+percentage. For two allocated cores at 25%, the aggregate CPU-time budget is
+0.5 core. The Agent uses a 100,000-microsecond `cpu.max` period.
+
+Explicit CPU utilization submissions use the new bRPC method
+`SubmitTaskWithCpuUtilization(SubmitTaskRequest) -> SubmitTaskResponse`, whose
+lifecycle and idempotency are identical to `SubmitTask`. The production Client
+never falls back to `SubmitTask` if the method is unavailable. This prevents
+an old Controller from dropping an unknown field and launching uncapped work.
+Existing Clients and full-core tasks continue to use the existing method.
+Older Agents remain eligible for legacy full-core requests. Fractional CPU
+requests are placed only when the CPU descriptor advertises
+`drex.control.cpu-utilization=cpu.max`; updated Agents independently validate
+that capability and reject unsupported quota allocations. No field numbers
+were removed or reused. Terminal placement records retain the CPU percentage.
+
+CPU utilization is a launch-time setting. `UpdateTaskComputeShare` continues
+to update accelerator scheduling weights, not CPU quotas.
+
 ## Scope
 
 The first DReX controller runtime defines four layers:
@@ -108,7 +134,7 @@ bRPC warnings and errors remain visible by default.
 
 ## Process specification
 
-Every submitted task includes a `ProcessSpec` and positive host CPU and memory
+Every submitted task includes a `ProcessSpec`. Explicit CPU requests use positive host CPU and memory
 requirements. `argv` is passed as an argument
 vector and is never parsed by a shell; its first element must be an absolute
 executable path. `working_directory` must also be absolute. `environment` is an
@@ -172,14 +198,16 @@ The queue currently lives in Controller memory. The Agent command runtime can
 poll and acknowledge it through a replaceable executor boundary; an Ack retry
 reuses the cached execution result rather than launching twice. The production
 `drex-agent` process enables command handling only after its process executor,
-durable result outbox, and delegated cgroup v2 isolation have initialized.
+durable result outbox, and requested device backends have initialized. Cgroup
+v2 delegation is required only for the CPU execution path.
 Authentication must be added before exposure to an untrusted network; node and
 instance IDs provide fencing, not identity proof.
 
 ## Compute resource semantics
 
-A task requests node memory, a number of CPU cores, and zero or more compute
-resource groups. Built-in kinds are CPU, GPU, NPU, FPGA, DPU, and ASIC; a named
+A task requests CPU cores with host memory, non-CPU compute resource groups, or
+both explicitly. Devices share a node for deployment but are requested,
+accounted, and admitted independently. Built-in kinds are CPU, GPU, NPU, FPGA, DPU, and ASIC; a named
 custom kind is available for future accelerators. Every group contains a kind,
 a count of distinct physical resources, optional profile and minimum-tier
 selectors, required capability labels, and per-resource memory, compute-unit,
@@ -424,6 +452,32 @@ renumbered or reused.
 changes. Older peers ignore the new message fields. Updated Agents use the
 relative duration and dynamic heartbeat status; updated result producers treat
 `RETRY_LATER` as retryable and successful `SUPERSEDED` reports as reconciled.
+
+Device-independent execution adds `NodeDescriptor.execution_model_version = 9`,
+`ComputeResourceStatus`, `NodeRuntimeStatus.compute_resources = 3`,
+`NodeRecord.compute_resources = 7`, and Agent `GetStatusResponse.compute_resources = 12`.
+Version 0 retains legacy node-wide admission and requires host CPU/memory for
+placement. Version 1 requires a complete, unique status entry for every compute
+resource on registration and every heartbeat. Unknown versions, missing entries,
+and duplicate or unknown resource IDs are rejected without updating admission.
+Runtime device status never changes inventory or existing allocation accounting.
+Version 1 represents host CPU capacity with one aggregate CPU resource; nonzero
+host CPU and memory capacity must be paired with that resource's status.
+Node `accepts_tasks` remains a shared admission gate; placement additionally
+requires each requested device to accept work.
+
+**Upgrade the Controller first.** New Agents register drained, verify that the
+Controller echoes version 1, and only then advertise admission on a heartbeat.
+An old Controller discarding the field cannot activate the new Agent. New
+Controllers continue accepting version 0 Agents but never place device-only
+requests on them. All additions use new field numbers; no field is reused.
+
+Host CPU cores and memory are now either both positive (CPU or explicitly
+combined requests) or both zero with at least one non-CPU compute requirement.
+Zero-host requests cannot include a CPU compute requirement. Empty and partial
+host requests remain invalid. Existing explicit CPU-plus-GPU requests retain
+their semantics. Old Clients can query new tasks but should not interpret zero
+host limits as zero incidental host resource use.
 
 `UpdateTaskComputeShare`, `TaskComputeShareUpdate`, its state enum, the update
 request/response and Agent command messages, `TaskRecord.compute_share_update =

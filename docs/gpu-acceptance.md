@@ -14,6 +14,12 @@ authenticated overlay.
 
 ## Prerequisites
 
+GPU-only acceptance does not require CPU allocation or cgroup preparation.
+The script defaults to zero host CPU cores and memory; for an explicit combined
+test, supply both `--cpu-core-count` and `--memory-bytes` and configure CPU
+cgroup delegation on the Agent. Host overhead of a GPU-only workload is not
+reserved or limited by DReX.
+
 Before running the procedure, ensure that:
 
 - the GPU Agent has a functional NVIDIA driver and CUDA runtime;

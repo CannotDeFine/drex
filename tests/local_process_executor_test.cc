@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <mutex>
 #include <stdexcept>
@@ -19,6 +20,8 @@
 #include <vector>
 
 #include <unistd.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
 
 namespace {
 
@@ -271,6 +274,11 @@ NodeDescriptor MakeInventory() {
     node.endpoint = "127.0.0.1:8063";
     node.cpu_core_count = 4;
     node.memory_bytes = 64ULL * 1'024ULL;
+    drex::resource::ComputeResourceDescriptor cpu;
+    cpu.resource_id = "cpu:host";
+    cpu.kind = drex::resource::ComputeKind::kCpu;
+    cpu.labels["drex.control.cpu-utilization"] = "cpu.max";
+    node.compute_resources.push_back(std::move(cpu));
 
     drex::resource::ComputeResourceDescriptor accelerator;
     accelerator.resource_id = "test-accelerator-0";
@@ -352,6 +360,38 @@ struct ChildInvocation {
 };
 
 int RunChild(const ChildInvocation &child) {
+    if (child.mode == "--child-group") {
+        int ready[2]{};
+        if (pipe(ready) != 0) {
+            return 22;
+        }
+        const pid_t descendant = fork();
+        if (descendant < 0) {
+            close(ready[0]);
+            close(ready[1]);
+            return 23;
+        }
+        if (descendant == 0) {
+            close(ready[0]);
+            {
+                std::ofstream output(std::filesystem::path(child.expected_directory) / "descendant.pid");
+                output << getpid();
+            }
+            const char byte = '1';
+            if (write(ready[1], &byte, 1) != 1) {
+                _exit(24);
+            }
+            close(ready[1]);
+            while (true) {
+                pause();
+            }
+        }
+        close(ready[1]);
+        char byte = 0;
+        const auto received = read(ready[0], &byte, 1);
+        close(ready[0]);
+        return received == 1 ? 0 : 25;
+    }
     if (child.mode == "--child-check" ||
         child.mode == "--child-check-scheduler") {
         std::error_code error;
@@ -392,17 +432,6 @@ bool TestLocalProcessLifecycle(const std::filesystem::path &self) {
     ExitRecorder exits;
     drex::test::TestTaskIsolator task_isolator;
 
-    bool missing_isolation_rejected = false;
-    try {
-        LocalProcessExecutorOptions unsafe_options;
-        unsafe_options.workspace_root = workspace;
-        unsafe_options.executable_roots.push_back(self.parent_path());
-        LocalProcessExecutor unsafe_executor(MakeInventory(),
-                                             std::move(unsafe_options));
-    } catch (const std::invalid_argument &) {
-        missing_isolation_rejected = true;
-    }
-
     LocalProcessExecutorOptions options;
     options.workspace_root = workspace;
     options.executable_roots.push_back(self.parent_path());
@@ -421,15 +450,19 @@ bool TestLocalProcessLifecycle(const std::filesystem::path &self) {
         return true;
     };
 
-    bool ok = Expect(missing_isolation_rejected,
-                     "process executor must fail closed without task isolation");
+    bool ok = true;
     {
         LocalProcessExecutor executor(MakeInventory(), std::move(options));
-        const api::LaunchTaskCommand successful = MakeLaunch(
+        api::LaunchTaskCommand successful = MakeLaunch(
             {"allocation-success", "task-success", 1,
              now_ms.load() + 10'000, self, workspace, "--child-check"});
+        successful.mutable_allocation()->set_cpu_utilization_percent(25);
         const auto first_launch = executor.Launch(successful);
         const auto duplicate_launch = executor.Launch(successful);
+        auto changed_utilization = successful;
+        changed_utilization.mutable_allocation()->set_cpu_utilization_percent(75);
+        ok &= Expect(!executor.Launch(changed_utilization).applied(),
+                     "redelivery cannot silently bind an allocation to another CPU utilization");
         ok &= Expect(first_launch.applied() && duplicate_launch.applied(),
                      "launch should start once and accept an idempotent retry");
         ok &= Expect(exits.WaitFor(ProcessExitKind::kSucceeded, 1),
@@ -569,6 +602,7 @@ bool TestLocalProcessLifecycle(const std::filesystem::path &self) {
     ok &= Expect(task_isolator.requests.size() == 5 &&
                      task_isolator.requests.front().cpu_core_ids ==
                          std::vector<std::uint32_t>({0}) &&
+                     task_isolator.requests.front().cpu_utilization_percent == 25 &&
                      task_isolator.requests.front().memory_bytes == 1'024,
                  "executor should isolate each launched allocation with assigned CPU and memory");
 
@@ -631,6 +665,81 @@ bool TestLocalProcessLifecycle(const std::filesystem::path &self) {
     std::error_code cleanup_error;
     std::filesystem::remove_all(workspace, cleanup_error);
     ok &= Expect(!cleanup_error, "test workspace should be removable");
+    return ok;
+}
+
+bool TestAcceleratorWithoutCgroup(const std::filesystem::path &self) {
+    char directory_template[] = "/tmp/drex-device-process.XXXXXX";
+    char *created = mkdtemp(directory_template);
+    if (!Expect(created != nullptr, "device test workspace should be created")) {
+        return false;
+    }
+    const std::filesystem::path workspace(created);
+    std::atomic<std::int64_t> now_ms{1'700'000'000'000};
+    TestSchedulingBackend backend;
+    ExitRecorder exits;
+    LocalProcessExecutorOptions options;
+    options.workspace_root = workspace;
+    options.executable_roots.push_back(self.parent_path());
+    options.scheduling_backend = &backend;
+    options.reap_interval = 5ms;
+    options.termination_grace = 500ms;
+    options.unix_now_ms = [&now_ms]() { return now_ms.load(); };
+    options.monotonic_now = [&now_ms]() {
+        return std::chrono::steady_clock::time_point(std::chrono::milliseconds(now_ms.load()));
+    };
+    options.exit_observer = [&exits](const auto &event) { exits.Record(event); return true; };
+    int original_subreaper = 0;
+    if (!Expect(prctl(PR_GET_CHILD_SUBREAPER, &original_subreaper) == 0 &&
+                    prctl(PR_SET_CHILD_SUBREAPER, 1) == 0,
+                "test process should reap its fixture descendants")) {
+        std::filesystem::remove_all(workspace);
+        return false;
+    }
+    bool ok = true;
+    {
+        LocalProcessExecutor executor(MakeInventory(), std::move(options));
+        auto launch = MakeLaunch({"device-1", "device-task-1", 1, now_ms.load() + 10'000,
+                                  self, workspace, "--child-check-scheduler"});
+        ok &= Expect(!executor.Launch(launch).applied(), "CPU work must still require a task isolator");
+        launch.mutable_allocation()->clear_cpu_core_ids();
+        launch.mutable_allocation()->set_memory_bytes(0);
+        ok &= Expect(!executor.Launch(launch).applied(), "empty resource request must not execute");
+        AddTestAccelerator(&launch);
+        ok &= Expect(executor.Launch(launch).applied() && exits.WaitFor(ProcessExitKind::kSucceeded, 1),
+                     "accelerator-only work must launch and complete without a cgroup");
+        launch.mutable_allocation()->set_allocation_id("device-group");
+        launch.mutable_allocation()->set_task_id("device-task-group");
+        launch.mutable_process()->set_argv(1, "--child-group");
+        ok &= Expect(executor.Launch(launch).applied() && exits.WaitFor(ProcessExitKind::kSucceeded, 2),
+                     "completion must terminate remaining accelerator process-group members");
+        pid_t descendant = -1;
+        std::ifstream pid_file(workspace / "descendant.pid");
+        pid_file >> descendant;
+        int descendant_status = 0;
+        ok &= Expect(descendant > 1 && waitpid(descendant, &descendant_status, WNOHANG) == descendant &&
+                         WIFSIGNALED(descendant_status) && WTERMSIG(descendant_status) == SIGKILL,
+                     "descendant must already be dead when the allocation terminal event is reported");
+        launch.mutable_allocation()->set_allocation_id("device-2");
+        launch.mutable_allocation()->set_task_id("device-task-2");
+        launch.mutable_process()->set_argv(1, "--child-wait");
+        ok &= Expect(executor.Launch(launch).applied() && executor.Cancel(MakeCancellation(launch)).applied() &&
+                         exits.WaitFor(ProcessExitKind::kCanceled, 1),
+                     "accelerator-only cancellation must reap the process group");
+        launch.mutable_allocation()->set_allocation_id("device-3");
+        launch.mutable_allocation()->set_task_id("device-task-3");
+        ok &= Expect(executor.Launch(launch).applied(), "accelerator lease fixture should launch");
+        now_ms.fetch_add(10'000);
+        ok &= Expect(exits.WaitFor(ProcessExitKind::kLeaseExpired, 1), "accelerator-only lease expiry must kill the workload");
+        launch.mutable_allocation()->set_allocation_id("device-4");
+        launch.mutable_allocation()->set_task_id("device-task-4");
+        launch.mutable_allocation()->mutable_lease()->set_expires_at_unix_ms(now_ms.load() + 10'000);
+        ok &= Expect(executor.Launch(launch).applied(), "accelerator shutdown fixture should launch");
+    }
+    ok &= Expect(exits.WaitFor(ProcessExitKind::kAgentShutdown, 1), "Agent shutdown must reap accelerator-only work");
+    ok &= Expect(prctl(PR_SET_CHILD_SUBREAPER, original_subreaper) == 0,
+                 "test subreaper setting should be restored");
+    std::filesystem::remove_all(workspace);
     return ok;
 }
 
@@ -702,7 +811,8 @@ bool TestCleanupFailureBlocksAdmission(const std::filesystem::path &self) {
 } // namespace
 
 int main(int argc, char **argv) {
-    if (argc == 3 && (std::string_view(argv[1]) == "--child-check" ||
+    if (argc == 3 && (std::string_view(argv[1]) == "--child-group" ||
+                      std::string_view(argv[1]) == "--child-check" ||
                       std::string_view(argv[1]) ==
                           "--child-check-scheduler" ||
                       std::string_view(argv[1]) == "--child-wait")) {
@@ -713,6 +823,7 @@ int main(int argc, char **argv) {
         std::filesystem::canonical("/proc/self/exe", error);
     const bool ok = Expect(!error, "test executable path should resolve") &&
                     TestLocalProcessLifecycle(self) &&
+                    TestAcceleratorWithoutCgroup(self) &&
                     TestCleanupFailureBlocksAdmission(self);
     if (ok) {
         std::cout << "local_process_executor_test: PASS\n";

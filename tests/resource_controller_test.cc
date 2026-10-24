@@ -106,6 +106,109 @@ TaskSpec MakeGpuTask(std::string task_id, std::uint32_t utilization_percent) {
     return task;
 }
 
+bool TestIndependentDeviceAdmission() {
+    ResourceController controller;
+    const auto now = MonotonicClock::time_point{};
+    auto node = MakeGpuNode();
+    node.execution_model_version = 1;
+    node.compute_resources.push_back(MakeComputeResource(
+        "cpu:host", ComputeKind::kCpu, "cpu-medium", ComputeTier::kMedium));
+    std::vector<drex::resource::ComputeResourceStatus> statuses{
+        {"gpu-0", true, {}}, {"cpu:host", true, {}}};
+    bool ok = Expect(controller.RegisterNode(node, kAgentInstance, 1, now, {}, statuses).ok(),
+                     "independent node requires and accepts complete device status");
+    auto gpu = MakeGpuTask("gpu-only", 40);
+    gpu.cpu_core_count = 0;
+    gpu.memory_bytes = 0;
+    ok &= Expect(controller.SubmitTask(gpu).ok(), "GPU-only request needs no host reservation");
+    const auto allocated = controller.Allocate(gpu.task_id, 30s, now);
+    ok &= Expect(allocated.status.ok() && allocated.allocation &&
+                     allocated.allocation->cpu_core_ids.empty() && allocated.allocation->memory_bytes == 0,
+                 "GPU-only allocation must not reserve implicit host resources");
+    const auto usage = controller.GetNode(node.node_id);
+    ok &= Expect(usage && usage->used_cpu_core_count == 0 && usage->used_memory_bytes == 0,
+                 "GPU accounting must be independent of host CPU and memory");
+    statuses[0] = {"gpu-0", false, "backend unavailable"};
+    ok &= Expect(controller.Heartbeat(node.node_id, kAgentInstance, 2, now, true, {}, statuses).ok(),
+                 "GPU outage can be reported while allocations remain active");
+    auto cpu = MakeGpuTask("cpu-only", 1);
+    cpu.compute_resources.clear();
+    ok &= Expect(controller.SubmitTask(cpu).ok() && controller.Allocate(cpu.task_id, 30s, now).status.ok(),
+                 "GPU outage must not block CPU placement");
+    gpu.task_id = "gpu-wait";
+    gpu.compute_resources[0].memory_bytes = 0;
+    ok &= Expect(controller.SubmitTask(gpu).ok() && !controller.Allocate(gpu.task_id, 30s, now).status.ok(),
+                 "unavailable GPU must reject new placement");
+    auto invalid = statuses;
+    invalid[1].resource_id = "gpu-0";
+    ok &= Expect(!controller.Heartbeat(node.node_id, kAgentInstance, 3, now, true, {}, invalid).ok(),
+                 "duplicate device status must not partially mutate admission");
+    statuses[0] = {"gpu-0", true, {}};
+    statuses[1] = {"cpu:host", false, "CPU cleanup blocked"};
+    ok &= Expect(controller.Heartbeat(node.node_id, kAgentInstance, 3, now, true, {}, statuses).ok() &&
+                     controller.Allocate(gpu.task_id, 30s, now).status.ok(),
+                 "GPU recovers independently while CPU is unavailable");
+    auto combined = MakeGpuTask("combined", 10);
+    ok &= Expect(controller.SubmitTask(combined).ok() &&
+                     !controller.Allocate(combined.task_id, 30s, now).status.ok(),
+                 "combined request must require both devices to be available");
+    statuses[1] = {"cpu:host", true, {}};
+    ok &= Expect(controller.Heartbeat(node.node_id, kAgentInstance, 4, now, true, {}, statuses).ok(),
+                 "CPU admission can recover without replacing GPU inventory");
+    const auto combination = controller.Allocate(combined.task_id, 30s, now);
+    ok &= Expect(combination.status.ok() && combination.allocation &&
+                     combination.allocation->cpu_core_ids.size() == 2 &&
+                     combination.allocation->compute_resources.size() == 1,
+                 "explicit combined requests must atomically reserve both device paths");
+    ok &= Expect(!controller.Heartbeat(node.node_id, kAgentInstance, 5, now, true).ok(),
+                 "device-aware heartbeat cannot silently fall back to node-wide admission");
+    ResourceController legacy;
+    ok &= Expect(legacy.RegisterNode(MakeGpuNode(), kAgentInstance, 1, now).ok() &&
+                     legacy.SubmitTask(gpu).ok() && !legacy.Allocate(gpu.task_id, 30s, now).status.ok(),
+                 "device-only work must not be placed on legacy Agents");
+    return ok;
+}
+
+bool TestCpuUtilizationPlacementAndAccounting() {
+    ResourceController controller;
+    const auto now = MonotonicClock::time_point{};
+    auto node = MakeGpuNode();
+    auto task = MakeGpuTask("cpu-low", 0);
+    task.compute_resources.clear();
+    task.cpu_core_count = 1;
+    task.cpu_utilization_percent = 25;
+    bool ok = Expect(controller.RegisterNode(node, kAgentInstance, 1, now).ok(), "CPU fixture should register");
+    ok &= Expect(controller.SubmitTask(task).ok() && !controller.Allocate(task.task_id, 30s, now).status.ok(),
+                 "CPU quota requests must not land on Agents without enforcement capability");
+    auto cpu = MakeComputeResource("cpu:host", ComputeKind::kCpu, "linux-cpu", ComputeTier::kMedium);
+    cpu.capacity.compute_units = node.cpu_core_count;
+    cpu.labels["drex.control.cpu-utilization"] = "cpu.max";
+    node.compute_resources.push_back(std::move(cpu));
+    ok &= Expect(controller.RegisterNode(node, kAgentInstance, 2, now).ok(), "quota-capable node should register");
+    const auto low = controller.Allocate(task.task_id, 30s, now);
+    ok &= Expect(low.status.ok() && low.allocation && low.allocation->cpu_utilization_percent == 25,
+                 "concrete allocation must preserve CPU utilization");
+    task.task_id = "cpu-high";
+    task.cpu_utilization_percent = 75;
+    ok &= Expect(controller.SubmitTask(task).ok(), "high CPU task should submit");
+    const auto high = controller.Allocate(task.task_id, 30s, now);
+    ok &= Expect(high.status.ok() && high.allocation && high.allocation->cpu_utilization_percent == 75,
+                 "second CPU utilization must remain independent");
+    if (low.allocation && high.allocation) {
+        ok &= Expect(low.allocation->cpu_core_ids != high.allocation->cpu_core_ids &&
+                         controller.GetNode(node.node_id)->used_cpu_core_count == 2,
+                     "fractional utilization must not change exclusive-core reservation or overcommit CPUs");
+    }
+    task.task_id = "invalid-cpu-util";
+    task.cpu_utilization_percent = 101;
+    ok &= Expect(!controller.SubmitTask(task).ok(), "utilization beyond 100 must fail admission");
+    task.cpu_utilization_percent = 25;
+    task.cpu_core_count = 0;
+    task.memory_bytes = 0;
+    ok &= Expect(!controller.SubmitTask(task).ok(), "CPU utilization without a CPU allocation must fail admission");
+    return ok;
+}
+
 bool TestAllocationAccountingAndIdempotentRelease() {
     ResourceController controller;
     const auto now = MonotonicClock::time_point{};
@@ -1305,7 +1408,10 @@ bool TestReplaceablePlacementPolicy() {
 } // namespace
 
 int main() {
-    const bool ok = TestAllocationAccountingAndIdempotentRelease() &&
+    if (!TestCpuUtilizationPlacementAndAccounting()) {
+        return 1;
+    }
+    const bool ok = TestIndependentDeviceAdmission() && TestAllocationAccountingAndIdempotentRelease() &&
                     TestRuntimeComputeShareAccounting() &&
                     TestRuntimeComputeShareAcknowledgementAtLeaseDeadline() &&
                     TestRuntimeComputeShareRequiresUnambiguousResource() &&

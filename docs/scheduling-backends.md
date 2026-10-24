@@ -23,7 +23,7 @@ Agent's local inventory and is the only component that can construct its
 preparation request. It checks the complete Controller allocation for the local
 node ID, required task/allocation/lease identities, a positive lease generation,
 a positive Controller-provided remaining lease duration, valid CPU cores and
-node memory, compute-resource identity/specification/capacity, and
+host memory when explicitly requested, compute-resource identity/specification/capacity, and
 network-channel identity and capacity. For compatibility with an older
 Controller that omits the relative duration, it falls back to the Unix deadline.
 The production executor applies the relative duration to its local monotonic
@@ -116,7 +116,7 @@ behavior, and explicitly set compute, memory, and device isolation to `false`.
 
 ## Dependency and deployment model
 
-XSched remains an external runtime, not a DReX source or build dependency. The
+XSched remains an external runtime, not a mandatory DReX compile/link dependency. The
 adapter uses DReX types and the stable environment contract, so standard DReX
 builds do not need XSched headers or libraries. A CUDA device node that enables
 this backend must separately provide:
@@ -124,7 +124,11 @@ this backend must separately provide:
 1. an installed `libshimcuda.so` with both `libcuda.so` and `libcuda.so.1`
    resolving to that shim;
 2. an absolute library-directory setting in Agent configuration;
-3. a running node-local `xserver` exposed through a loopback HTTP address.
+3. a running node-local `xserver` reachable through a loopback HTTP address.
+
+The pinned upstream server binds to all IPv4 interfaces even when DReX connects
+through loopback. Restrict its unauthenticated HTTP endpoints with deployment
+network policy; a loopback client address does not constrain server exposure.
 
 The path is deployment configuration and is never hard-coded in DReX. The
 adapter verifies the directory, shim and interception alias instead of trusting
@@ -155,10 +159,10 @@ The command channel carries a shell-free task specification, and the local
 process executor applies validated scheduling preparation. The adapter,
 validator, bRPC readiness probe, executor integration, and production Agent
 composition are implemented and covered by CPU-side tests. The backend is
-disabled by default. Enabling it makes NVIDIA discovery required and advertises
-CPU and GPU inventory after static configuration checks pass. Runtime readiness
-participates in Agent admission: an unavailable backend starts or drains the
-node with `accepts_tasks=false`, and a launch racing with that transition
+disabled by default. GPU-only mode requires NVIDIA discovery but no CPU cgroup.
+When CPU execution is also configured, a GPU discovery or backend failure does
+not disable the CPU path. Runtime readiness participates in device admission:
+an unavailable backend drains GPU resources, and a launch racing with that transition
 remains pending for retry instead of becoming a failed task. Health probes run
 in a background monitor; heartbeat, status, and launch preparation consume one
 cached readiness state and never wait for the XSched HTTP timeout. Once an
@@ -171,7 +175,11 @@ repository.
 
 XSched UP preempts and schedules GPU command queues, but it does not partition
 GPU memory, enforce an absolute compute limit, or isolate Linux device nodes.
-CPU, node memory, and process-count limits remain cgroup-enforced; GPU capacity
+Explicit CPU, host memory, and process-count limits remain cgroup-enforced;
+GPU-only tasks have no DReX host-resource limits and use a managed process group
+for cancellation, lease expiry, and normal shutdown. Trusted workloads must not
+escape this group with `setsid` or `setpgid`. This is lifecycle control, not a
+security boundary. GPU capacity
 is Controller admission accounting plus soft queue scheduling. Device isolation
 and authentication remain outside the current trusted-environment boundary.
 A future process-granularity policy such as PUP must use a separate DReX-owned

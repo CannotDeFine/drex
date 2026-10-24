@@ -27,6 +27,9 @@ AgentStepResult AgentSession::Step() {
         admission_ = admission_source_();
         admission_.health_error =
             control_limits::BoundDiagnostic(admission_.health_error);
+        for (auto &device : admission_.device_status) {
+            device.health_error = control_limits::BoundDiagnostic(device.health_error);
+        }
         inventory_.accepts_tasks = admission_.accepts_tasks;
     }
     if (!registered_) {

@@ -40,6 +40,10 @@ class ControllerServiceImpl final : public ::drex::control::v1::ControllerServic
                     const ::drex::control::v1::SubmitTaskRequest *request,
                     ::drex::control::v1::SubmitTaskResponse *response,
                     google::protobuf::Closure *done) override;
+    void SubmitTaskWithCpuUtilization(google::protobuf::RpcController *rpc_controller,
+                                      const ::drex::control::v1::SubmitTaskRequest *request,
+                                      ::drex::control::v1::SubmitTaskResponse *response,
+                                      google::protobuf::Closure *done) override;
     void GetTask(google::protobuf::RpcController *rpc_controller,
                  const ::drex::control::v1::GetTaskRequest *request,
                  ::drex::control::v1::GetTaskResponse *response,

@@ -15,6 +15,7 @@ struct AgentWorkloadStatus {
     std::size_t pending_task_results{0};
     std::size_t rejected_task_results{0};
     std::size_t active_task_leases{0};
+    std::vector<resource::ComputeResourceStatus> device_status{};
 };
 
 using AgentWorkloadStatusSource = std::function<AgentWorkloadStatus()>;

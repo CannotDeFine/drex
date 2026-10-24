@@ -101,6 +101,7 @@ bool EndpointToProto(const std::string &input, api::AgentEndpoint *output) {
 
 bool NodeToProto(const resource::NodeDescriptor &input, api::NodeDescriptor *output) {
     output->set_node_id(input.node_id);
+    output->set_execution_model_version(input.execution_model_version);
     if (!EndpointToProto(input.endpoint, output->mutable_endpoint())) {
         return false;
     }
@@ -194,14 +195,30 @@ ControllerCallResult BrpcControllerClient::RegisterNode(const resource::NodeDesc
     }
     request.set_agent_instance_id(agent_instance_id);
     request.set_heartbeat_generation(heartbeat_generation);
+    // Remain drained until the Controller acknowledges the execution model.
+    // Legacy controllers discard the version field; they must never allocate
+    // work to an Agent whose device admission they cannot interpret.
+    request.mutable_node()->set_accepts_tasks(
+        node.execution_model_version == 0 && admission.accepts_tasks);
     request.mutable_runtime_status()->set_accepts_tasks(
-        admission.accepts_tasks);
+        node.execution_model_version == 0 && admission.accepts_tasks);
     request.mutable_runtime_status()->set_health_error(admission.health_error);
+    for (const auto &status : admission.device_status) {
+        auto *device = request.mutable_runtime_status()->add_compute_resources();
+        device->set_resource_id(status.resource_id);
+        device->set_accepts_tasks(status.accepts_tasks);
+        device->set_health_error(status.health_error);
+    }
 
     api::RegisterNodeResponse response;
     brpc::Controller rpc;
     api::ControllerService_Stub stub(&channel_);
     stub.RegisterNode(&rpc, &request, &response, nullptr);
+    if (!rpc.Failed() && response.node().node().execution_model_version() !=
+                             node.execution_model_version) {
+        return ControllerCallResult::Failure(api::ERROR_CODE_FAILED_PRECONDITION,
+                                             "Controller does not support this Agent execution model; upgrade Controller first");
+    }
     return RpcResult(rpc);
 }
 
@@ -219,6 +236,12 @@ ControllerCallResult BrpcControllerClient::Heartbeat(
         heartbeat.admission.accepts_tasks);
     request.mutable_runtime_status()->set_health_error(
         heartbeat.admission.health_error);
+    for (const auto &status : heartbeat.admission.device_status) {
+        auto *device = request.mutable_runtime_status()->add_compute_resources();
+        device->set_resource_id(status.resource_id);
+        device->set_accepts_tasks(status.accepts_tasks);
+        device->set_health_error(status.health_error);
+    }
 
     api::HeartbeatResponse response;
     brpc::Controller rpc;

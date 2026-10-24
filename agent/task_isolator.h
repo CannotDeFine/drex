@@ -11,6 +11,7 @@ struct TaskIsolationRequest {
     std::string allocation_id;
     std::vector<std::uint32_t> cpu_core_ids;
     std::uint64_t memory_bytes{0};
+    std::uint32_t cpu_utilization_percent{0};
 };
 
 enum class TaskIsolationCleanupState {

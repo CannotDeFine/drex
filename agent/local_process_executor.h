@@ -59,6 +59,7 @@ struct LocalProcessExecutorSnapshot {
     std::size_t running_processes{0};
     std::size_t retained_processes{0};
     bool isolation_cleanup_blocked{false};
+    bool accelerator_cleanup_blocked{false};
 };
 
 class LocalProcessExecutor final : public NodeCommandExecutor,

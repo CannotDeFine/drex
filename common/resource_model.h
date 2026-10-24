@@ -71,6 +71,14 @@ struct NodeDescriptor {
     std::uint64_t memory_bytes{0};
     std::vector<ComputeResourceDescriptor> compute_resources;
     std::vector<NetworkChannelDescriptor> network_channels;
+    // 0: legacy node-wide admission; 1: independent device admission.
+    std::uint32_t execution_model_version{0};
+};
+
+struct ComputeResourceStatus {
+    std::string resource_id;
+    bool accepts_tasks{false};
+    std::string health_error;
 };
 
 } // namespace drex::resource

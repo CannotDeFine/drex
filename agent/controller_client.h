@@ -47,6 +47,7 @@ struct NodeCommandAcknowledgement {
 struct AgentAdmissionStatus {
     bool accepts_tasks{false};
     std::string health_error;
+    std::vector<resource::ComputeResourceStatus> device_status{};
 };
 
 struct LeaseRenewalRequest {

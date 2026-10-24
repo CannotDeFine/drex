@@ -70,7 +70,7 @@ ABSL_FLAG(std::string, executable_root, "",
 ABSL_FLAG(std::string, state_directory, "",
           "Absolute directory for durable Agent task results.");
 ABSL_FLAG(std::string, cgroup_root, "",
-          "Existing delegated cgroup v2 root used for task isolation.");
+          "Delegated cgroup v2 root enabling CPU execution; omit for GPU-only execution.");
 ABSL_FLAG(std::int64_t, task_pids_limit, 256,
           "Maximum processes allowed in each task cgroup.");
 ABSL_FLAG(std::int64_t, command_poll_timeout_ms, 1'000,
@@ -137,7 +137,8 @@ bool RunAgent(const sigset_t &signals) {
     }
 
     std::unique_ptr<drex::agent::CgroupV2TaskIsolator> task_isolator;
-    if (absl::GetFlag(FLAGS_enable_task_execution)) {
+    if (absl::GetFlag(FLAGS_enable_task_execution) &&
+        !absl::GetFlag(FLAGS_cgroup_root).empty()) {
         drex::agent::CgroupV2TaskIsolatorOptions isolation_options;
         isolation_options.root = absl::GetFlag(FLAGS_cgroup_root);
         isolation_options.pids_limit = static_cast<std::uint32_t>(
@@ -147,7 +148,9 @@ bool RunAgent(const sigset_t &signals) {
         if (!isolation.ok()) {
             std::cerr << "failed to initialize cgroup v2 task isolation: "
                       << isolation.error << '\n';
-            return false;
+            if (!scheduling.enables_gpu_execution) {
+                return false;
+            }
         }
         task_isolator = std::move(isolation.isolator);
     }
@@ -162,7 +165,7 @@ bool RunAgent(const sigset_t &signals) {
         drex::agent::NvidiaGpuProviderOptions gpu_options;
         gpu_options.profile = absl::GetFlag(FLAGS_gpu_profile);
         collector.AddProvider(std::make_unique<drex::agent::NvidiaGpuProvider>(std::move(gpu_options)),
-                              scheduling.enables_gpu_execution
+                              scheduling.enables_gpu_execution && !task_isolator
                                   ? drex::agent::ProviderFailurePolicy::kRequired
                                   : drex::agent::ProviderFailurePolicy::kOptional);
     }
@@ -197,6 +200,8 @@ bool RunAgent(const sigset_t &signals) {
             task_isolator->available_cpu_ids();
         execution_inventory_options.delegated_memory_bytes =
             task_isolator->delegated_memory_bytes();
+        execution_inventory_options.cpu_utilization_supported =
+            task_isolator->supports_cpu_utilization();
     }
     drex::resource::NodeDescriptor node_inventory =
         drex::agent::ConfigureExecutionInventory(
@@ -236,7 +241,7 @@ bool RunAgent(const sigset_t &signals) {
     }
     const bool configured_accepts_tasks = node_inventory.accepts_tasks;
     drex::agent::AgentWorkloadStatusSource workload_status =
-        [configured_accepts_tasks,
+        [configured_accepts_tasks, &node_inventory,
          scheduling_health_monitor = scheduling_health_monitor.get(),
          &result_outbox, &process_executor, &lease_runtime]() {
             drex::agent::AgentWorkloadStatus status;
@@ -245,15 +250,17 @@ bool RunAgent(const sigset_t &signals) {
                 AppendHealthError("task execution is disabled",
                                   &status.health_error);
             }
+            std::string accelerator_error;
             if (scheduling_health_monitor != nullptr) {
                 const auto scheduling =
                     scheduling_health_monitor->Snapshot();
-                status.accepts_tasks = status.accepts_tasks && scheduling.ready;
                 if (!scheduling.ready) {
-                    AppendHealthError(scheduling.error,
-                                      &status.health_error);
+                    accelerator_error = scheduling.error.empty()
+                                            ? "accelerator backend is unavailable"
+                                            : scheduling.error;
                 }
             }
+            bool cpu_cleanup_blocked = false;
             if (result_outbox) {
                 const auto outbox = result_outbox->Snapshot();
                 status.accepts_tasks = status.accepts_tasks && outbox.healthy;
@@ -266,11 +273,10 @@ bool RunAgent(const sigset_t &signals) {
             if (process_executor) {
                 const auto executor = process_executor->Snapshot();
                 status.active_task_leases = executor.running_processes;
-                if (executor.isolation_cleanup_blocked) {
-                    status.accepts_tasks = false;
-                    AppendHealthError(
-                        "task isolation cleanup is blocked",
-                        &status.health_error);
+                cpu_cleanup_blocked = executor.isolation_cleanup_blocked;
+                if (executor.accelerator_cleanup_blocked) {
+                    AppendHealthError("accelerator process-group cleanup is blocked",
+                                      &accelerator_error);
                 }
             }
             if (lease_runtime) {
@@ -282,6 +288,12 @@ bool RunAgent(const sigset_t &signals) {
                                       &status.health_error);
                 }
             }
+            status.device_status = drex::agent::ComputeExecutionStatus(
+                node_inventory, configured_accepts_tasks, cpu_cleanup_blocked,
+                accelerator_error);
+            status.accepts_tasks = status.accepts_tasks &&
+                                   std::any_of(status.device_status.begin(), status.device_status.end(),
+                                               [](const auto &device) { return device.accepts_tasks; });
             return status;
         };
     const std::string instance_id = drex::agent::GenerateAgentInstanceId();
@@ -290,7 +302,8 @@ bool RunAgent(const sigset_t &signals) {
         [&workload_status]() {
             const auto status = workload_status();
             return drex::agent::AgentAdmissionStatus{status.accepts_tasks,
-                                                     status.health_error};
+                                                     status.health_error,
+                                                     status.device_status};
         });
     drex::agent::AgentRuntimeOptions runtime_options;
     runtime_options.heartbeat_interval = std::chrono::milliseconds(absl::GetFlag(FLAGS_heartbeat_interval_ms));
@@ -573,10 +586,10 @@ int main(int argc, char **argv) {
         const std::filesystem::path cgroup =
             absl::GetFlag(FLAGS_cgroup_root);
         if (!workspace.is_absolute() || !executable.is_absolute() ||
-            !state.is_absolute() || !cgroup.is_absolute()) {
+            !state.is_absolute() || (!cgroup.empty() && !cgroup.is_absolute())) {
             std::cerr << "task execution requires absolute --workspace_root, "
                          "--executable_root, --state_directory, and "
-                         "--cgroup_root paths\n";
+                         "optional --cgroup_root paths\n";
             return 1;
         }
         std::error_code filesystem_error;
@@ -587,10 +600,14 @@ int main(int argc, char **argv) {
             std::filesystem::is_directory(executable, filesystem_error);
         filesystem_error.clear();
         const bool cgroup_exists =
-            std::filesystem::is_directory(cgroup, filesystem_error);
+            cgroup.empty() || std::filesystem::is_directory(cgroup, filesystem_error);
         if (!workspace_exists || !executable_exists || !cgroup_exists) {
             std::cerr << "--workspace_root, --executable_root, and --cgroup_root "
                          "must be existing directories\n";
+            return 1;
+        }
+        if (cgroup.empty() && absl::GetFlag(FLAGS_scheduling_backend) == "none") {
+            std::cerr << "CPU execution requires --cgroup_root; accelerator-only execution requires a scheduling backend\n";
             return 1;
         }
         if (absl::GetFlag(FLAGS_task_pids_limit) <= 0 ||

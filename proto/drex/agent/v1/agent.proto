@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package drex.agent.v1;
 
+import "drex/control/v1/controller.proto";
+
 option cc_enable_arenas = true;
 option cc_generic_services = true;
 
@@ -33,4 +35,5 @@ message GetStatusResponse {
     uint64 pending_task_results = 9;
     uint64 rejected_task_results = 10;
     uint64 active_task_leases = 11;
+    repeated drex.control.v1.ComputeResourceStatus compute_resources = 12;
 }
