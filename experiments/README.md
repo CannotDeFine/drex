@@ -31,11 +31,13 @@ exchange). All support the actions below. For example:
 | Show a stored result as tables | `./experiments/run.sh cpu show RUN_DIRECTORY` | `./experiments/run.sh gpu show RUN_DIRECTORY` |
 | Recompute analysis as JSON | `./experiments/run.sh cpu analyze RUN_DIRECTORY` | `./experiments/run.sh gpu analyze RUN_DIRECTORY` |
 
-Run as the ordinary checkout owner. CPU `run` requests sudo only to create its
-temporary delegated scope, then drops privileges before executing workloads.
-GPU `run` retains its unprivileged namespace and managed XSched setup. A check
-or stored-result display never prepares a scope or starts a workload. Each
-device still needs its documented toolchain and prerequisites.
+Run as the ordinary checkout owner. Every `run` now separates control and device
+roles; see [Two-node execution](#two-node-execution). Local CPU runs request sudo
+only to create a temporary delegated scope, then drop privileges. A check or
+stored-result display never prepares a scope or starts a workload.
+`check` validates control-side files and experiment settings; device prerequisites
+are validated on the device at launch. The control host needs neither CUDA nor
+the workload binary. Build workloads separately on the device.
 
 Pass the same recorded duration option to either run:
 
@@ -80,24 +82,153 @@ Historical result files and acceptance thresholds are unchanged.
 ./experiments/run.sh gpu-switch analyze RUN_DIRECTORY --strict
 ```
 
+## Two-node execution
+
+Every experiment has two roles, even when running on one physical machine:
+
+| Role | GPU / GPU switch | CPU |
+| --- | --- | --- |
+| Control | Controller, public DReX Client, orchestration, collected results | Orchestration and collected results; no DReX execution claim |
+| Device | Agent, managed XSched, CUDA workload, sampling, queue/process inspection | Delegated cgroups, CPU workloads, kernel readback and sampling |
+
+The device never invokes the DReX Client or starts a Controller. It requests
+public Client operations through the auxiliary role channel; the control role
+executes the Client locally and returns its response. Actual task submission,
+state queries and GPU share changes still use bRPC between Client/Controller
+and Controller/Agent. The auxiliary pipe/SSH stream only coordinates test
+setup and copies evidence; it is not a new production RPC or file-upload API.
+CPU experiment 02 remains cgroup-backend-only in both modes.
+
+### Local simulation
+
+The existing commands now create two private network namespaces joined by a
+temporary veth pair: control `10.203.0.1`, device `10.203.0.2`. These addresses
+exist only inside the new namespaces; no host interface, route, firewall rule,
+system service or external XSched instance is modified. This requires Linux
+unprivileged user/network/IPC/PID/mount namespaces, `unshare`, `nsenter`, `ip`,
+and `mount`, including for CPU runs. No SSH server or root network setup is
+required locally. CPU delegation is the sole sudo step.
+
+```sh
+./experiments/run.sh gpu run
+./experiments/run.sh cpu run
+./experiments/run.sh gpu-switch run
+```
+
+Each role has a different result/workspace tree. Local mount namespaces hide
+the other role's result tree: the control role cannot inspect device CSVs or
+readiness markers directly. Only the device reads `/proc`, cgroups, GPU state,
+or XSched queues. Device clocks define start barriers, sample windows and GPU
+share-switch observation times. No control-host monotonic timestamp is compared
+with a device-host timestamp.
+
+### Two physical machines
+
+Prepare matching experiment sources on both machines. Build Controller and
+Client on the control host, and Agent, XSched and the selected CUDA workload on
+the GPU device. CPU devices need only their standalone workload, toolchain and
+cgroup support. Do not copy a CMake build tree between hosts. Configure trusted
+SSH access and verify host keys beforehand; the runner uses noninteractive SSH
+and never disables host-key verification or installs an SSH server. Source
+hash disagreement fails before measurement.
+
+For GPU experiments, supply a control interface reachable from the device and
+the device's interface address. The addresses below are examples to replace
+with your own private or Tailscale addresses; the checkout paths may differ:
+
+```sh
+./experiments/run.sh gpu run \
+  --device-host=gpu-node \
+  --device-root=/opt/drex \
+  --controller-address=100.64.0.10:18070 \
+  --device-address=100.64.0.20 \
+  --allow-device-listener
+```
+
+Use the same options with selector `gpu-switch`. `--drex-build-dir` selects
+the control build; `--device-build-dir` selects the independently built device
+runtime (default: DEVICE_ROOT/build/standard). The Controller binds the supplied
+control address, and the Agent binds the supplied device address on port 18063.
+The managed XServer uses port 50000. SSH GPU workers retain the host network;
+XSched's unauthenticated listener must be restricted by existing network or
+firewall policy. `--allow-device-listener` explicitly acknowledges this exposure;
+do not use it on an unrestricted public interface. No firewall is changed and
+no existing service is stopped. Occupied ports or a busy GPU fail the run.
+
+For a remote CPU run, first hold a new scope in a device-side terminal:
+
+```sh
+sudo systemd-run --scope --quiet \
+  --unit="drex-cpu-experiment-$(date +%s)-$$" \
+  --property='Delegate=cpu cpuset memory pids' \
+  /usr/bin/python3 -B "$PWD/experiments/02-cpu-utilization/delegate.py" \
+  --uid="$(id -u)" --gid="$(id -g)" --prepare-only
+```
+
+Keep that terminal open, copy its printed task-root path, then run on control:
+
+```sh
+./experiments/run.sh cpu run \
+  --device-host=cpu-node \
+  --device-root=/opt/drex \
+  --cgroup-root=/sys/fs/cgroup/system.slice/drex-cpu-experiment-EXAMPLE.scope/tasks
+```
+
+After the run has stopped and task groups have been removed, Ctrl+C the device
+preparation terminal. No persistent service or passwordless sudo is required.
+Never supply a live Agent's cgroup root.
+
+### Evidence and validation
+
+Console tables and 5% acceptance formulas are unchanged. A control-side run
+directory contains copied device evidence plus `topology.json` and
+`control/metadata.json`; GPU runs also contain `control/controller.log`.
+Each transferred regular file has a size and SHA-256 check, bounded file/count
+limits, and a path confined to the new run directory. Symlinks, duplicate paths,
+incomplete transfers and disconnected peers fail explicitly. Original device
+evidence is retained; no old result is overwritten or automatically deleted.
+
+The control role independently recomputes analysis from the collected files.
+`control/analysis.json` stores this recomputation. `topology.json` records both
+roles, network identity, transport, transfer checksums and completion. `show`
+and `analyze` refuse incomplete or modified transported evidence. Historical
+local records without topology metadata remain readable, but do not prove role
+separation. An error record is still retained for diagnosis even if startup or
+collection fails. A successful local simulation is not a substitute for final
+two-machine acceptance with actual routing, firewall and runtime differences.
+
+Deterministic transport tests run in the development gate. An additional
+hardware-free check exercises actual namespaces, TCP and separate evidence:
+
+```sh
+DREX_EXPERIMENT_NETWORK_TESTS=1 python3 -B experiments/test_topology.py
+```
+
+The production-startup fixtures require the standard Controller/Client/Agent
+binaries. They supply simulated busy-GPU metadata and stop before Agent, XSched
+or GPU workload startup. Temporary Controllers run only inside private test
+networks; no existing host service or host networking is changed.
+
 ## Independence rules
 
 - Name directories `NN-short-description` and keep their implementation local.
 - Do not import another experiment's scripts, configuration, binaries, or data.
-- Only command dispatch and stateless presentation are shared in `cli.py` and
-  `experiment_output.py`. They do not own measurement, acceptance, device
-  setup, or cleanup. Each experiment remains independently runnable and
-  analyzable through its per-directory entrypoints without another experiment.
+- Command dispatch, presentation, role transport, and topology setup are shared.
+  `topology.py`, `device_worker.py`, and `role_transport.py` do not implement
+  workloads, sampling, device-specific controls, or acceptance formulas.
+  Each numbered experiment owns those behaviors and imports no other experiment.
 - Use the public DReX Client and the supported Agent launcher to exercise DReX.
   The built runtime and pinned scheduling backend are shared prerequisites.
   A backend-only experiment may omit them, but must explicitly label its
   limited scope in documentation, console output, and machine-readable results.
-- Keep experiment builds under that experiment's `build/` directory. Every run
-  creates a new directory under its own `results/`, with fresh workspace,
-  configuration snapshots, logs, and raw data. End-to-end runs additionally
-  use fresh Controller and Agent state.
-- Use private network, IPC, PID, and mount namespaces for local GPU runs.
-  Supervise only processes started by that run and stop them before exiting.
+- Keep builds under each experiment's `build/`. Control results go under its
+  `results/`; device originals go under `.cache/experiment-devices/`.
+  Runs own fresh workspace, snapshots, logs, and raw data; GPU runs additionally
+  own fresh Controller and Agent state.
+- Use two private network namespaces for local runs and a device-private IPC,
+  PID, and mount namespace. SSH GPU runs use the device host network with an
+  explicit unauthenticated-listener acknowledgement. Supervise only owned
+  processes and stop the device before the Controller.
 - Physical GPUs remain shared hardware. Acquire the repository's per-GPU lock
   under `.cache/experiments/` and reject an already busy GPU. Do not run other
   GPU workloads during a measurement. Namespaces do not partition the GPU.

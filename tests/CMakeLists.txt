@@ -26,6 +26,10 @@ add_test(NAME experiment_interface_test
     COMMAND python3 -B ${PROJECT_SOURCE_DIR}/experiments/test_interface.py)
 set_tests_properties(experiment_interface_test PROPERTIES TIMEOUT 10 LABELS "unit;experiment;tsan")
 
+add_test(NAME experiment_topology_test
+    COMMAND python3 -B ${PROJECT_SOURCE_DIR}/experiments/test_topology.py)
+set_tests_properties(experiment_topology_test PROPERTIES TIMEOUT 15 LABELS "integration;experiment;tsan")
+
 add_test(
     NAME console_ui_test
     COMMAND

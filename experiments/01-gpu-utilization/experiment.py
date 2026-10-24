@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import argparse
 from contextlib import ExitStack
 import csv
 import fcntl
@@ -24,7 +23,7 @@ import traceback
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import experiment_output as output
 
-from analyze import analyze_directory, load_config, validate_config
+from analyze import analyze_directory, validate_config
 
 
 def write_json(path: Path, value: dict) -> None:
@@ -38,11 +37,10 @@ def command(*args: str) -> str:
     return result.stdout
 
 
-def client(build: Path, action: str, *args: str, table: bool = False):
-    output = command(str(build / "client/drex"), action,
-                     "--controller_address=127.0.0.1:18070", "--rpc_timeout_ms=5000",
-                     "--output=table" if table else "--output=json", *args)
-    return output if table else json.loads(output)
+def client(build: Path, action: str, *args: str, table: bool = False, session=None):
+    if session is None:
+        raise ValueError("GPU execution requires a separate control-side Client session")
+    return session.client(action, args, table)
 
 
 def until(description: str, predicate, timeout: float):
@@ -90,22 +88,10 @@ def check_files(root: Path, build: Path, workload: Path) -> None:
     for tool in ("unshare", "ip", "mount", "nvidia-smi"):
         if shutil.which(tool) is None:
             raise ValueError(f"required tool is unavailable: {tool}")
-    for path in (build / "controller/drex-controller", build / "client/drex",
-                 build / "agent/drex-agent", workload, root / "scripts/run_node.sh"):
+    paths = [build / "agent/drex-agent", workload, root / "scripts/run_node.sh"]
+    for path in paths:
         if not path.is_file() or not os.access(path, os.X_OK):
             raise ValueError(f"required executable is unavailable: {path}")
-
-
-def prepare_namespace() -> None:
-    if os.getpid() != 1:
-        raise ValueError("experiment must be PID 1 in the supplied private namespace")
-    links = json.loads(command("ip", "-json", "link"))
-    if [link["ifname"] for link in links] != ["lo"]:
-        raise ValueError("experiment network must contain only loopback")
-    if len(Path("/proc/sysvipc/msg").read_text().splitlines()) != 1:
-        raise ValueError("experiment IPC namespace must be empty")
-    command("ip", "link", "set", "lo", "up")
-    command("mount", "-t", "tmpfs", "-o", "mode=1777", "tmpfs", "/dev/shm")
 
 
 def gpu_inventory() -> dict:
@@ -132,8 +118,8 @@ def lock_gpu(stack: ExitStack, root: Path, gpu: dict) -> None:
         raise ValueError(f"GPU compute processes already exist:\n{applications}")
 
 
-def node_config(run: Path, build: Path, workload: Path, config: dict) -> dict:
-    return {
+def node_config(run: Path, build: Path, workload: Path, config: dict, session=None) -> dict:
+    result = {
         "agent_binary": str(build / "agent/drex-agent"),
         "agent": {
             "controller_address": "127.0.0.1:18070", "node_id": "gpu-utilization-01",
@@ -145,12 +131,17 @@ def node_config(run: Path, build: Path, workload: Path, config: dict) -> dict:
         "xsched": {"mode": "managed", "port": 50000, "startup_timeout_seconds": 20,
                    "allow_remote_listener": True},
     }
+    if session is not None:
+        result["agent"].update(
+            controller_address=session.plan["controller_address"],
+            listen_address=session.plan["device_address"] + ":18063",
+            advertise_address=session.plan["device_address"] + ":18063")
+    return result
 
 
-def snapshot(root: Path, experiment: Path, build: Path, workload: Path, gpu: dict) -> dict:
+def snapshot(root: Path, experiment: Path, build: Path, workload: Path, gpu: dict, session=None) -> dict:
     sources = ["workload.cu", "completion_pipeline.h", "experiment.py", "analyze.py", "CMakeLists.txt", "build.sh", "run.sh"]
-    binaries = [build / "controller/drex-controller", build / "agent/drex-agent",
-                build / "client/drex", workload]
+    binaries = [build / "agent/drex-agent", workload]
     cache = workload.parent / "CMakeCache.txt"
     metadata = {
         "gpu": gpu, "platform": platform.platform(), "python": sys.version,
@@ -181,8 +172,8 @@ def capture_queues(run: Path) -> None:
         connection.close()
 
 
-def task_records(build: Path, run: Path) -> list[dict]:
-    records = [client(build, "get", name) for name in ("low", "high")]
+def task_records(build: Path, run: Path, session=None) -> list[dict]:
+    records = [client(build, "get", name, session=session) for name in ("low", "high")]
     for name, record in zip(("low", "high"), records):
         write_json(run / (name + "-latest.json"), record)
         if record.get("state") in ("TASK_STATE_FAILED", "TASK_STATE_EXPIRED", "TASK_STATE_CANCELED"):
@@ -204,14 +195,10 @@ def live_window(path: Path) -> tuple[int, float] | None:
 
 
 def measure(stack: ExitStack, root: Path, build: Path, workload: Path,
-            run: Path, config: dict) -> dict:
-    controller = start(stack, [str(build / "controller/drex-controller"),
-                               "--listen_address=127.0.0.1:18070"], run / "controller.log")
-
+            run: Path, config: dict, session=None) -> dict:
     def controller_ready():
-        require_alive(controller, "Controller")
         try:
-            return client(build, "nodes") is not None
+            return client(build, "nodes", session=session) is not None
         except RuntimeError:
             return False
 
@@ -221,7 +208,7 @@ def measure(stack: ExitStack, root: Path, build: Path, workload: Path,
 
     def agent_ready():
         require_alive(node, "Node launcher")
-        nodes = client(build, "nodes").get("nodes", [])
+        nodes = client(build, "nodes", session=session).get("nodes", [])
         return nodes[0] if nodes and nodes[0].get("node", {}).get("accepts_tasks") else None
 
     inventory = until("GPU Agent startup", agent_ready, 40)
@@ -238,7 +225,7 @@ def measure(stack: ExitStack, root: Path, build: Path, workload: Path,
             f"--lease_duration_ms={(config['duration_seconds'] + 90) * 1000}", "--", str(workload),
             name + ".csv", str(config["duration_seconds"]), str(config["window_seconds"]),
             str(config["vector_size"]), str(config["kernels_per_iteration"]),
-            str(config["warmup_iterations"]), "start.ns", name + ".ready", str(config["in_flight_iterations"]))
+            str(config["warmup_iterations"]), "start.ns", name + ".ready", str(config["in_flight_iterations"]), session=session)
         write_json(run / (name + "-submitted.json"), record)
         resources = record["spec"]["resources"]
         if int(resources.get("cpu_core_count", 0)) or int(resources.get("memory_bytes", 0)):
@@ -246,7 +233,7 @@ def measure(stack: ExitStack, root: Path, build: Path, workload: Path,
 
     def warmed_up():
         require_alive(node, "Node launcher")
-        records = task_records(build, run)
+        records = task_records(build, run, session=session)
         return (all(record.get("state") == "TASK_STATE_RUNNING" for record in records) and
                 all((run / "workspace" / (name + ".ready")).is_file() for name in ("low", "high")))
 
@@ -260,29 +247,30 @@ def measure(stack: ExitStack, root: Path, build: Path, workload: Path,
     deadline = time.monotonic() + config["duration_seconds"] + 20
     displayed = 0
     while time.monotonic() < deadline:
-        require_alive(controller, "Controller")
         require_alive(node, "Node launcher")
-        records = task_records(build, run)
+        records = task_records(build, run, session=session)
         latest = [live_window(run / "workspace" / (name + ".csv")) for name in ("low", "high")]
         if all(latest) and latest[0][0] == latest[1][0] and latest[0][0] > displayed:
             displayed = latest[0][0]
             output.window(displayed, config["duration_seconds"] // config["window_seconds"], latest[0][1], latest[1][1])
         if all(record.get("state") == "TASK_STATE_SUCCEEDED" for record in records):
-            (run / "tasks-final.txt").write_text(client(build, "tasks", table=True))
+            (run / "tasks-final.txt").write_text(client(build, "tasks", table=True, session=session))
             return analyze_directory(run)
         time.sleep(.5)
     raise RuntimeError("workloads did not finish within the measurement time limit")
 
 
 def run_experiment(config: dict, experiment: Path, root: Path,
-                   build: Path, workload: Path, strict=False) -> int:
-    results = experiment / "results"
+                   build: Path, workload: Path, strict=False, session=None) -> int:
+    results = session.results if session is not None else experiment / "results"
     results.mkdir(exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=results))
+    if session is not None:
+        session.record_run(run)
     (run / "workspace").mkdir()
     (run / "state").mkdir()
     write_json(run / "config.json", config)
-    write_json(run / "node.json", node_config(run, build, workload, config))
+    write_json(run / "node.json", node_config(run, build, workload, config, session=session))
     result = {"schema_version": 1, "experiment": "01-gpu-utilization",
               "workload_mode": config["workload_mode"],
               "validation_scope": "drex-end-to-end", "drex_end_to_end": True,
@@ -294,10 +282,10 @@ def run_experiment(config: dict, experiment: Path, root: Path,
         with ExitStack() as stack:
             gpu = gpu_inventory()
             lock_gpu(stack, root, gpu)
-            write_json(run / "metadata.json", snapshot(root, experiment, build, workload, gpu))
+            write_json(run / "metadata.json", snapshot(root, experiment, build, workload, gpu, session=session))
             (run / "preflight.log").write_text(command(
                 str(root / "scripts/run_node.sh"), "--config=" + str(run / "node.json"), "--check"))
-            measurement = measure(stack, root, build, workload, run, config)
+            measurement = measure(stack, root, build, workload, run, config, session=session)
         result.update(measurement)
         result["status"] = "passed" if measurement["passed"] else "failed"
         exit_code = 1 if strict and not result["passed"] else 0
@@ -310,6 +298,9 @@ def run_experiment(config: dict, experiment: Path, root: Path,
         (run / "error.txt").write_text(traceback.format_exc())
         print(f"ERROR: {error}", file=sys.stderr)
     finally:
+        if session is not None:
+            result["execution_topology"] = {"roles_separated": True, "transport": session.plan["transport"],
+                                            "measurement_clock": "device-monotonic"}
         result["execution_status"] = "completed" if result["status"] in ("passed", "failed") else result["status"]
         result["finished"] = time.strftime("%FT%T%z")
         write_json(run / "result.json", result)
@@ -318,44 +309,8 @@ def run_experiment(config: dict, experiment: Path, root: Path,
 
 
 def main() -> int:
-    experiment = Path(__file__).resolve().parent
-    root = experiment.parent.parent
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=experiment / "config.json")
-    parser.add_argument("--drex-build-dir", type=Path, default=root / "build/standard")
-    parser.add_argument("--timeslice-us", type=int, help="override the recorded UP timeslice")
-    parser.add_argument("--duration-seconds", type=int, help="override the recorded duration")
-    parser.add_argument("--in-flight-iterations", type=int, help="number of completion-tracked batches kept queued (2..64)")
-    parser.add_argument("--check", action="store_true", help="validate files and settings without starting services")
-    parser.add_argument("--strict", action="store_true", help="return exit code 1 when completed measurements fail acceptance")
-    parser.add_argument("--inside-namespace", action="store_true", help=argparse.SUPPRESS)
-    args = parser.parse_args()
-    try:
-        config = load_config(args.config.resolve())
-        if args.timeslice_us is not None:
-            config["timeslice_us"] = args.timeslice_us
-        if args.duration_seconds is not None:
-            config["duration_seconds"] = args.duration_seconds
-        if args.in_flight_iterations is not None:
-            config["in_flight_iterations"] = args.in_flight_iterations
-        validate_config(config)
-        if config.get("workload_mode") != "event-pipeline-v2":
-            raise ValueError("new runs require event-pipeline-v2; historical synchronized records remain analyzable")
-        build = args.drex_build_dir.resolve()
-        workload = experiment / "build/gpu-utilization-workload"
-        check_files(root, build, workload)
-        if args.check:
-            print("Experiment files/configuration passed; device and runtime readiness are checked on launch.")
-            return 0
-        if not args.inside_namespace:
-            argv = ["unshare", "--user", "--map-root-user", "--net", "--ipc", "--pid", "--fork",
-                    "--kill-child", "--mount-proc", sys.executable, "-B", str(Path(__file__).resolve()),
-                    "--inside-namespace", *sys.argv[1:]]
-            os.execvp(argv[0], argv)
-        prepare_namespace()
-        return run_experiment(config, experiment, root, build, workload, args.strict)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-        parser.exit(2, f"experiment prerequisite failed: {error}\n")
+    from topology import main as run_topology
+    return run_topology(["gpu", *sys.argv[1:]])
 
 
 if __name__ == "__main__":

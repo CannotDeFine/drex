@@ -7,9 +7,9 @@ import os
 from pathlib import Path
 import pwd
 import sys
-import time
 
 import experiment_output as output
+from role_transport import validate_collected
 
 
 EXPERIMENTS = {"cpu": "02-cpu-utilization", "gpu": "01-gpu-utilization", "gpu-switch": "03-gpu-runtime-share"}
@@ -20,26 +20,18 @@ def command_for(device, action, arguments, root, uid, gid):
     if action == "build":
         return ["bash", str(directory / "build.sh"), *arguments]
     if action == "check":
-        return ["bash", str(directory / "run.sh"), "--check", *arguments]
+        return [sys.executable, "-B", str(root / "topology.py"), device, "--check", *arguments]
     if action == "analyze":
         if len([arg for arg in arguments if arg != "--strict"]) != 1:
             raise ValueError("analyze requires exactly one run directory")
         return [sys.executable, "-B", str(directory / "analyze.py"), *arguments]
     if action != "run":
         raise ValueError("unsupported experiment action")
-    direct = device != "cpu" or any(arg in ("--help", "-h", "--check", "--cgroup-root") or
-                                    arg.startswith("--cgroup-root=") for arg in arguments)
-    if direct:
-        return ["bash", str(directory / "run.sh"), *arguments]
-    if uid <= 0:
-        raise ValueError("start the CPU experiment as the ordinary checkout owner; sudo is requested only for its scope")
-    return ["sudo", "--", "systemd-run", "--scope", "--quiet",
-            f"--unit=drex-cpu-experiment-{time.time_ns()}-{os.getpid()}",
-            "--property=Delegate=cpu cpuset memory pids", sys.executable, "-B", str(directory / "delegate.py"),
-            f"--uid={uid}", f"--gid={gid}", "--", *arguments]
+    return [sys.executable, "-B", str(root / "topology.py"), device, *arguments]
 
 
 def show(device, directory, strict=False):
+    validate_collected(directory)
     result = json.loads((directory / "result.json").read_text())
     config = json.loads((directory / "config.json").read_text())
     if not isinstance(result, dict) or not isinstance(config, dict):
@@ -82,6 +74,10 @@ def main():
             if len(paths) != 1:
                 raise ValueError("show requires exactly one run directory")
             return show(args.device, Path(paths[0]).resolve(), strict="--strict" in args.arguments)
+        if args.action == "analyze":
+            paths = [arg for arg in args.arguments if arg != "--strict"]
+            if len(paths) == 1:
+                validate_collected(Path(paths[0]).resolve())
         uid = os.getuid()
         argv = command_for(args.device, args.action, args.arguments, Path(__file__).resolve().parent,
                            uid, pwd.getpwuid(uid).pw_gid)

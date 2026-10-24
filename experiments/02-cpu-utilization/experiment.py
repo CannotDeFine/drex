@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import argparse
 from contextlib import ExitStack
 import csv
 import fcntl
@@ -22,7 +21,7 @@ import traceback
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import experiment_output as output
 
-from analyze import analyze_directory, load_config, validate_config
+from analyze import analyze_directory, validate_config
 
 
 def write_json(path: Path, value: dict) -> None:
@@ -164,7 +163,7 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def measure(stack, experiment, workload, run, config, cgroup, cpu):
+def measure(stack, experiment, workload, run, config, cgroup, cpu, session=None):
     groups = prepare_cgroups(stack, cgroup, cpu, config)
     processes = {}
     for name in ("low", "high"):
@@ -194,6 +193,8 @@ def measure(stack, experiment, workload, run, config, cgroup, cpu):
     deadline = time.monotonic() + config["duration_seconds"] + 20
     displayed = 0
     while time.monotonic() < deadline:
+        if session is not None:
+            session.heartbeat()
         states = {name: {"pid": process.pid, "exit_code": process.poll()} for name, process in processes.items()}
         write_json(run / "processes.json", states)
         for name, state in states.items():
@@ -220,10 +221,12 @@ def measure(stack, experiment, workload, run, config, cgroup, cpu):
     raise RuntimeError("CPU workloads did not finish within their time limit")
 
 
-def run_experiment(config, experiment, root, workload, cgroup, strict=False):
-    destination = experiment / "results"
+def run_experiment(config, experiment, root, workload, cgroup, strict=False, session=None):
+    destination = session.results if session is not None else experiment / "results"
     destination.mkdir(exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), dir=destination))
+    if session is not None:
+        session.record_run(run)
     (run / "workspace").mkdir()
     write_json(run / "config.json", config)
     result = {"experiment": "02-cpu-utilization", "schema_version": 2, "passed": False, "status": "error",
@@ -252,7 +255,7 @@ def run_experiment(config, experiment, root, workload, cgroup, strict=False):
                 "source_sha256": {name: sha256(experiment / name) for name in
                                   ("workload.cc", "experiment.py", "analyze.py", "delegate.py", "launch.py", "CMakeLists.txt")},
             })
-            measurement = measure(stack, experiment, workload, run, config, cgroup, cpus[0])
+            measurement = measure(stack, experiment, workload, run, config, cgroup, cpus[0], session=session)
         if any(path.is_dir() for path in cgroup.iterdir()):
             raise RuntimeError("CPU task cgroups remain after workload shutdown")
         result.update(measurement)
@@ -266,6 +269,9 @@ def run_experiment(config, experiment, root, workload, cgroup, strict=False):
         (run / "error.txt").write_text(traceback.format_exc())
         print(f"ERROR: {error}", file=sys.stderr)
     finally:
+        if session is not None:
+            result["execution_topology"] = {"roles_separated": True, "transport": session.plan["transport"],
+                                            "measurement_clock": "device-monotonic"}
         result["execution_status"] = "completed" if result["status"] in ("passed", "failed") else result["status"]
         result["finished"] = time.strftime("%FT%T%z")
         write_json(run / "result.json", result)
@@ -273,36 +279,9 @@ def run_experiment(config, experiment, root, workload, cgroup, strict=False):
     return exit_code
 
 
-def main():
-    experiment = Path(__file__).resolve().parent
-    root = experiment.parent.parent
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=experiment / "config.json")
-    parser.add_argument("--cgroup-root", type=Path, help="empty, owned single-core cgroup with cpu/cpuset/memory/pids delegation")
-    parser.add_argument("--duration-seconds", type=int)
-    parser.add_argument("--check", action="store_true")
-    parser.add_argument("--strict", action="store_true", help="return exit code 1 when completed measurements fail acceptance")
-    args = parser.parse_args()
-    try:
-        config = load_config(args.config.resolve())
-        if args.duration_seconds is not None:
-            config["duration_seconds"] = args.duration_seconds
-        validate_config(config)
-        if config.get("cpu_layout") != "shared-core":
-            raise ValueError("new runs require cpu_layout=shared-core; old exclusive-core records remain analyzable")
-        workload = experiment / "build/cpu-utilization-workload"
-        if not workload.is_file() or not os.access(workload, os.X_OK):
-            raise ValueError(f"required executable is unavailable: {workload}")
-        if args.check:
-            if args.cgroup_root is not None:
-                check_cgroup(args.cgroup_root.resolve())
-            print("Experiment files/configuration passed; device and runtime readiness are checked on launch.")
-            return 0
-        if args.cgroup_root is None:
-            raise ValueError("--cgroup-root is required; use the temporary scope command in this experiment's README")
-        return run_experiment(config, experiment, root, workload, args.cgroup_root.resolve(), args.strict)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-        parser.exit(2, f"CPU experiment prerequisite failed: {error}\n")
+def main() -> int:
+    from topology import main as run_topology
+    return run_topology(["cpu", *sys.argv[1:]])
 
 
 if __name__ == "__main__":

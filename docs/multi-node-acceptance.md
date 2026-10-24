@@ -115,6 +115,9 @@ After the smoke test passes:
 5. Run the smoke test again and confirm allocations once again name both node
    IDs.
 
-Do not automate remote service stop/start through SSH in this repository. The
-operator or deployment system owns host access; DReX's acceptance script stays
-limited to its public Client-to-Controller API.
+Do not stop or restart existing remote services through this acceptance script.
+The operator or deployment system owns host access; this script stays limited
+to the public Client-to-Controller API. The independent numbered
+[experiments](../experiments/README.md#two-node-execution) may use opt-in SSH to
+launch and collect their own temporary device workers, never to control an
+existing host service. Actual GPU task operations still use the public Client.

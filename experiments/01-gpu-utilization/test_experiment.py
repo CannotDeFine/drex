@@ -5,6 +5,7 @@ import copy
 from contextlib import ExitStack
 import csv
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -179,15 +180,14 @@ class AnalysisTest(unittest.TestCase):
 class LifecycleTest(unittest.TestCase):
     def test_check_validates_pipeline_override_without_starting_runtime(self):
         import io
+        import topology
         from contextlib import redirect_stdout
         with mock.patch.object(sys, "argv", ["experiment.py", "--check", "--in-flight-iterations=16"]), \
-                mock.patch.object(experiment, "check_files"), \
-                mock.patch.object(experiment, "validate_config", wraps=analyze.validate_config) as validate, \
-                mock.patch.object(experiment, "prepare_namespace") as namespace, \
-                mock.patch.object(experiment, "run_experiment") as launch, redirect_stdout(io.StringIO()):
+                mock.patch.object(os, "access", return_value=True), \
+                mock.patch.object(topology, "validated_config", wraps=topology.validated_config) as validate, \
+                mock.patch.object(topology, "run_control") as launch, redirect_stdout(io.StringIO()):
             self.assertEqual(experiment.main(), 0)
-            self.assertEqual(validate.call_args.args[0]["in_flight_iterations"], 16)
-            namespace.assert_not_called()
+            self.assertEqual(validate.call_args.args[1].in_flight_iterations, 16)
             launch.assert_not_called()
 
     def test_legacy_run_config_is_not_silently_upgraded(self):

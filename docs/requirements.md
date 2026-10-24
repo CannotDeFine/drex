@@ -19,7 +19,12 @@ It does not exercise DReX submission or allocation and cannot establish
 end-to-end CPU sharing support. DReX's exclusive-core allocation policy is
 unchanged. Historical two-core DReX measurements remain separate evidence.
 Unit tests and an available experiment do not by themselves establish a
-passing physical measurement.
+passing physical measurement. All numbered experiments separate control and
+device roles, using isolated networks on one machine or opt-in SSH across two.
+Device-side clocks define measurements; checksummed evidence is copied to
+control for independent analysis. This topology does not promote the CPU
+backend experiment to DReX end-to-end acceptance or replace physical two-host
+validation.
 
 ## Target capability
 

@@ -13,7 +13,7 @@ relative_error = abs(observed_ratio / expected_ratio - 1)
 PASS when relative_error <= 0.05
 ```
 
-This is a **local cgroup v2 backend experiment, not DReX end-to-end acceptance**.
+This is a **cgroup v2 backend experiment, not DReX end-to-end acceptance**.
 It does not start a Controller, Agent, Client, or XSched. DReX currently reserves
 CPU cores exclusively; two DReX tasks cannot reserve the same core. This runner
 does not bypass or change that production rule. Its console, metadata, and
@@ -41,8 +41,10 @@ From the repository root:
 
 Requirements are a C++17 compiler, CMake 3.22+, Python 3.10+, Linux cgroup v2
 with `cgroup.kill`, and systemd for the temporary-scope helper. No DReX binary
-build or private network namespace is needed. `--check` validates local files
-and configuration, not physical quota enforcement.
+build is needed. Like both GPU experiments, local runs require unprivileged
+user/network/IPC/PID/mount namespaces, `unshare`, `nsenter`, `ip` and `mount`.
+`check` validates control-side configuration, not physical quota enforcement;
+the workload and kernel delegation are checked on the device at launch.
 
 ## Run in a temporary delegated scope
 
@@ -52,6 +54,13 @@ GPU experiment. It requests sudo only for temporary scope preparation:
 ```sh
 ./experiments/run.sh cpu run
 ```
+
+Every run follows the [two-node topology](../README.md#two-node-execution):
+control orchestrates and receives results; device owns cgroups, workloads and
+sampling. Locally, these are distinct network/process/mount environments with
+separate result trees. For two machines, use the common SSH options and the
+documented `delegate.py --prepare-only` device terminal. No DReX Controller,
+Agent or Client is introduced by this experiment's control role.
 
 The common launcher executes the following low-level preparation command;
 manual execution remains supported:
@@ -113,7 +122,8 @@ iterations divided by actual elapsed time, not an average of window rates.
 The acceptance criterion is the raw throughput ratio; CPU-time percentages and
 iterations per CPU second are diagnostic evidence, not normalization factors.
 
-Each run uses a fresh ignored `results/<timestamp>-<suffix>/` directory and
+Each run uses a fresh ignored control-side `results/<timestamp>-control-<suffix>/`
+directory, with device originals under `.cache/experiment-devices/`, and
 acquires the checkout's per-CPU lock under `.cache/experiments/`. Both workloads
 share one core, reducing cross-core execution-speed differences. This does not
 eliminate host interference, SMT contention, frequency changes, or scheduler
@@ -136,6 +146,7 @@ runs are retained. The enclosing temporary scope remains systemd-owned.
 | `workspace/low.csv`, `workspace/high.csv` | Raw throughput and process CPU-time measurements |
 | `low.log`, `high.log` | Workload diagnostics |
 | `result.json`, optional `error.txt` | Outcome, retained windows, rates, ratio, scope, and errors |
+| `topology.json`, `control/metadata.json`, `control/analysis.json` | Role/transport identity, verified evidence checksums, source identity and independently recomputed acceptance |
 
 Earlier runs used two exclusive cores through DReX, including the failed
 original and swapped-core runs. Their records are preserved and remain
@@ -165,6 +176,6 @@ of the runner returns 130. No automatic tuning,
 retry-until-pass behavior, threshold relaxation, or rate normalization is used.
 
 See the [common interface](../README.md#common-commands-and-output) for shared
-command and table conventions. Presentation and dispatch are the only shared
-experiment helpers; workload, configuration, measurement, analysis, and results
-remain local to this directory.
+command and table conventions. Shared helpers own presentation, dispatch,
+topology and evidence transport, not workload, configuration, measurement,
+analysis or device control.

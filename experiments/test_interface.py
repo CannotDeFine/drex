@@ -6,6 +6,7 @@ import io
 import json
 from pathlib import Path
 import tempfile
+import sys
 import unittest
 
 import cli
@@ -38,7 +39,7 @@ class CommandTest(unittest.TestCase):
             self.assertEqual(cli.command_for(device, "build", ["-DFIXTURE=a b;literal"], root, 1003, 1003),
                              ["bash", str(directory / "build.sh"), "-DFIXTURE=a b;literal"])
             self.assertEqual(cli.command_for(device, "check", [], root, 1003, 1003),
-                             ["bash", str(directory / "run.sh"), "--check"])
+                             [sys.executable, "-B", str(root / "topology.py"), device, "--check"])
             command = cli.command_for(device, "analyze", ["/runs/a b"], root, 1003, 1003)
             self.assertEqual(command[-2:], [str(directory / "analyze.py"), "/runs/a b"])
             strict = cli.command_for(device, "analyze", ["/runs/a b", "--strict"], root, 1003, 1003)
@@ -47,17 +48,12 @@ class CommandTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     cli.command_for(device, "analyze", values, root, 1003, 1003)
 
-    def test_cpu_run_prepares_only_a_temporary_scope_and_preserves_literal_arguments(self):
+    def test_every_run_uses_the_same_role_separated_entrypoint(self):
         arguments = ["--duration-seconds=120", "--config=/a b;literal/config.json"]
-        command = cli.command_for("cpu", "run", arguments, Path("/fixture"), 1003, 1004)
-        self.assertEqual(command[:5], ["sudo", "--", "systemd-run", "--scope", "--quiet"])
-        self.assertTrue(command[5].startswith("--unit=drex-cpu-experiment-"))
-        self.assertIn("--property=Delegate=cpu cpuset memory pids", command)
-        self.assertIn("--uid=1003", command)
-        self.assertIn("--gid=1004", command)
-        self.assertEqual(command[-3:], ["--", *arguments])
-        with self.assertRaisesRegex(ValueError, "ordinary checkout owner"):
-            cli.command_for("cpu", "run", [], Path("/fixture"), 0, 0)
+        for device in ("cpu", "gpu", "gpu-switch"):
+            command = cli.command_for(device, "run", arguments, Path("/fixture"), 1003, 1004)
+            self.assertEqual(command[-3:], [device, *arguments])
+            self.assertEqual(command[2], "/fixture/topology.py")
 
     def test_gpu_and_nonlaunching_cpu_commands_never_request_sudo(self):
         for device, arguments in (("gpu", []), ("gpu-switch", []), ("cpu", ["--help"]), ("cpu", ["--check"]),
@@ -65,8 +61,8 @@ class CommandTest(unittest.TestCase):
                                   ("cpu", ["--cgroup-root", "/scope/tasks"])):
             with self.subTest(device=device, arguments=arguments):
                 command = cli.command_for(device, "run", arguments, Path("/fixture"), 1003, 1003)
-                self.assertEqual(command[0], "bash")
-                self.assertEqual(command[2:], arguments)
+                self.assertNotIn("sudo", command)
+                self.assertEqual(command[3:], [device, *arguments])
 
     def test_show_is_read_only_and_preserves_device_scope_and_failed_exit_status(self):
         with tempfile.TemporaryDirectory(prefix="drex-experiment-interface-") as directory:

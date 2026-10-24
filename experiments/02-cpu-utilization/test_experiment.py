@@ -165,6 +165,8 @@ class CpuSetupTest(unittest.TestCase):
             self.assertTrue(all(call.args[0].is_relative_to(scope) for call in ownership.call_args_list))
             self.assertEqual((scope / "tasks/cpuset.cpus").read_text(), "2")
             self.assertIn("--cgroup-root=" + str(scope / "tasks"), executed.call_args.args[1])
+            self.assertTrue(executed.call_args.args[1][2].endswith("/experiments/topology.py"))
+            self.assertEqual(executed.call_args.args[1][3], "cpu")
             self.assertEqual(executed.call_args.args[1][-1], "--duration-seconds=120")
 
     def test_selection_uses_only_one_logical_cpu(self):

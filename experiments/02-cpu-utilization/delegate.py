@@ -5,6 +5,7 @@ import argparse
 import os
 from pathlib import Path
 import pwd
+import signal
 import sys
 
 from experiment import parse_cpus, select_cpus
@@ -26,9 +27,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--uid", type=int, required=True)
     parser.add_argument("--gid", type=int, required=True)
+    parser.add_argument("--prepare-only", action="store_true", help="hold this temporary scope for a separately launched device worker")
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     try:
+        if args.prepare_only and args.arguments:
+            raise ValueError("--prepare-only does not accept workload arguments")
         if os.geteuid() != 0 or args.uid <= 0 or args.gid < 0:
             raise ValueError("scope preparation requires root and a non-root target user")
         user = pwd.getpwuid(args.uid)
@@ -62,9 +66,13 @@ def main():
         remaining = args.arguments[1:] if args.arguments[:1] == ["--"] else args.arguments
         if any(value.startswith("--cgroup-root") or value == "--inside-namespace" for value in remaining):
             raise ValueError("scope delegation owns the cgroup path and namespace startup")
-        argv = [sys.executable, "-B", str(Path(__file__).with_name("experiment.py")),
-                "--cgroup-root=" + str(tasks), *remaining]
         print(f"Delegated temporary CPU scope to {user.pw_name}; selected CPU IDs {cpus}", flush=True)
+        if args.prepare_only:
+            print(f"Prepared device CPU cgroup: {tasks}\nKeep this terminal open; Ctrl+C releases the temporary scope.", flush=True)
+            while True:
+                signal.pause()
+        argv = [sys.executable, "-B", str(Path(__file__).resolve().parent.parent / "topology.py"),
+                "cpu", "--cgroup-root=" + str(tasks), *remaining]
         os.execv(sys.executable, argv)
     except (OSError, ValueError, KeyError) as error:
         parser.exit(2, f"CPU scope preparation failed: {error}\n")

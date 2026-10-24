@@ -176,6 +176,10 @@ def main() -> int:
     parser.add_argument("--strict", action="store_true", help="return exit code 1 when measurements fail acceptance")
     args = parser.parse_args()
     try:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from role_transport import validate_collected
+        validate_collected(args.run_directory)
         result = analyze_directory(args.run_directory)
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
         parser.exit(2, f"analysis failed: {error}\n")

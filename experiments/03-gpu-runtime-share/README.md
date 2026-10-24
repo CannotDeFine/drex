@@ -2,8 +2,8 @@
 
 ## Question and acceptance
 
-Run two identical CUDA workloads continuously on the same GPU through a private
-DReX Controller, Agent, and XSched UP backend. Start task `low` at weight 25 and
+Run two identical CUDA workloads continuously through a control-side DReX
+Controller/Client and separate device-side Agent/XSched backend. Start task `low` at weight 25 and
 task `high` at weight 75, then exchange their weights while both remain running.
 The task names stay fixed: after the switch, `low` has the larger share.
 
@@ -29,7 +29,7 @@ general guarantee for arbitrary workloads.
 This directory owns its CUDA source, standalone build, configuration,
 orchestration, analysis, tests, and results. It does not import experiment 01,
 experiment 02, or retired workloads. Only the common command dispatcher and
-stateless presentation helper are shared.
+presentation and role-transport/topology helpers are shared.
 
 Each process repeatedly adds two vectors of 4,194,304 floats into a third.
 One iteration launches 100 vector-add kernels. The `event-pipeline-v2` workload
@@ -57,6 +57,13 @@ do not treat results from the two workload versions as identical experiments.
 Use the [common experiment interface](../README.md#common-commands-and-output)
 with selector `gpu-switch`:
 
+All runs follow the [two-node topology](../README.md#two-node-execution).
+Local mode simulates separate hosts; SSH mode supports independently prepared
+control/device checkouts and build paths. The device owns all sampling and
+monotonic timestamps, including update requests and acknowledgement observations.
+Public `get`, `submit` and `share` commands execute on control; device-side
+inspection never requires control to access GPU files, processes or XSched.
+
 ```sh
 ./experiments/run.sh gpu-switch build -DCMAKE_CUDA_ARCHITECTURES=70
 ./experiments/run.sh gpu-switch check
@@ -72,7 +79,8 @@ the optional runtime using [node deployment](../../docs/node-deployment.md).
 The experiment needs no CPU allocation, delegated CPU cgroup, host Controller,
 existing xserver, or persistent system service.
 
-`check` validates files/configuration without starting services or workloads.
+`check` validates control-side files/configuration without starting services or workloads.
+Device prerequisites are validated separately on the device at launch.
 It is not a physical acceptance run. Direct per-directory `build.sh`, `run.sh`,
 and `analyze.py` entrypoints remain available.
 
@@ -141,8 +149,11 @@ shares, both throughputs, observed/expected ratios, error, and PASS/FAIL for
 each phase; the overall result also checks throughput direction. Live windows
 include transition data; only the documented steady windows determine PASS.
 
-Each run starts private Controller/Agent/XSched services in fresh user, network,
-IPC, PID, and mount namespaces, with independent workspace/state/logs. It uses
+Each local run separates control and device into two network namespaces joined
+by veth, with device-private IPC/PID/mount namespaces and workspace/state/logs.
+Controller/Client run on control; Agent/XSched and workloads run on device.
+SSH mode retains the device host network and requires explicit acknowledgement
+and restricted access for XServer's unauthenticated listener. Each run uses
 the same per-physical-GPU checkout lock as other GPU experiments and refuses
 an initially busy GPU. Namespaces do not partition GPU hardware; keep unrelated
 workloads off the GPU throughout measurement. On failure or interruption, only
@@ -150,7 +161,10 @@ owned services are stopped, Agent/XServer before Controller; private namespace
 teardown contains remaining children. No host service or external source tree
 is changed. No automatic retry, timeslice tuning, or relaxed tolerance is used.
 
-Each invocation creates an ignored `results/<timestamp>-<suffix>/` directory:
+Each invocation creates an ignored control-side `results/<timestamp>-control-<suffix>/`
+directory. Device originals are retained under `.cache/experiment-devices/`;
+control collects regular files with size/SHA-256 validation and independently
+recomputes acceptance. No cross-host monotonic clocks are compared.
 
 | File | Evidence |
 | --- | --- |
@@ -160,7 +174,8 @@ Each invocation creates an ignored `results/<timestamp>-<suffix>/` directory:
 | `switch.json` | Incremental requests, applied acknowledgements, allocations, process identities, and queue snapshots |
 | `xsched-queues-before.json`, `xsched-queues-after.json` | Read-only XQueue evidence around the switch |
 | `low-latest.json`, `high-latest.json`, `tasks-final.txt` | Task state/placement evidence |
-| `controller.log`, `node.log`, `preflight.log` | Private runtime and workload diagnostics |
+| `control/controller.log`, `node.log`, `preflight.log` | Role-owned runtime and workload diagnostics |
+| `topology.json`, `control/metadata.json`, `control/analysis.json` | Role/transport identity, evidence checksums, control binaries and independent analysis |
 | `result.json`, optional `error.txt` | Phase metrics, direction checks, outcome, and errors |
 
 Early failures may leave only partial evidence; failures and interruptions are

@@ -2,8 +2,8 @@
 
 ## Question and acceptance criterion
 
-Run two identical CUDA workloads concurrently through a local DReX Controller,
-Agent, and XSched UP backend. Request shares of 25 and 75 on the same GPU.
+Run two identical CUDA workloads through a control-side DReX Controller/Client
+and a separate device-side Agent/XSched backend. Request shares of 25 and 75 on the same GPU.
 The throughput of the 75-share workload divided by the throughput of the
 25-share workload must be within 5% of 3:
 
@@ -81,6 +81,13 @@ does not require an existing Controller or xserver.
 
 ## Build and run
 
+All runs use the [two-node topology](../README.md#two-node-execution). The
+commands below simulate control and device roles on one machine; use the SSH
+options documented there for two machines. In that mode, build Controller and
+Client on control, and Agent, XSched and this workload on the device. Device
+paths need not exist on control. Sampling, readiness markers and GPU inspection
+stay on the device; public DReX Client commands execute only on control.
+
 Run from the repository root. Build the DReX runtime if necessary:
 
 ```sh
@@ -103,8 +110,9 @@ binary.
 ./experiments/run.sh gpu run
 ```
 
-`--check` validates configuration, tools, and executable files without starting
-services. It does not prove that namespaces, the GPU, or XSched are ready.
+`check` validates configuration and control-side executable files without
+starting services. Device executables, GPU and XSched readiness are checked
+on the device at launch.
 Actual startup verifies these conditions and fails explicitly if unavailable.
 Run with an ordinary user; the launcher creates a private user namespace.
 
@@ -123,10 +131,12 @@ configurations remain supported for analysis, not silently upgraded on launch.
 
 ## Isolation and cleanup
 
-Each invocation owns its network, IPC, PID, and mount namespaces. Only loopback
-is present; all three services communicate within that namespace. Private IPC
-and `/dev/shm` prevent interference with an existing host XSched queue. The
-XSched listener is contained within the private network namespace.
+Each local invocation owns two network namespaces joined by a private veth
+pair, plus device-private IPC, PID and mount namespaces. Controller and Client
+run on control; Agent and XSched run on device. Private IPC and `/dev/shm`
+prevent interference with existing host queues. Local XSched is contained in
+the device network; SSH mode instead requires the explicit listener exposure
+acknowledgement described in the common topology documentation.
 
 Fresh Controller memory, Agent state, workspaces, and logs are created for
 every run. The runner acquires the checkout's per-GPU lock and refuses a GPU
@@ -143,7 +153,10 @@ The namespace launcher also kills its child if the launcher itself dies.
 
 ## Results and reproduction
 
-Every invocation prints a new `results/<timestamp>-<unique-suffix>/` directory:
+Every invocation prints a new control-side `results/<timestamp>-control-<suffix>/`
+directory. Device originals remain separately under
+`.cache/experiment-devices/`; files arrive at control through checksum-verified
+transfer, never a shared-workspace read.
 
 Files are retained as their stages complete; early failures may have no GPU
 metadata or workload CSVs. A new run never overwrites an earlier run.
@@ -153,7 +166,8 @@ metadata or workload CSVs. A new run never overwrites an earlier run.
 | `config.json` | Effective workload settings and acceptance threshold |
 | `node.json` | The run's resolved Agent and XSched configuration |
 | `metadata.json` | GPU, driver, DReX revision and worktree status, source and binary hashes, CUDA build settings, and XSched source lock |
-| `controller.log`, `node.log`, `preflight.log` | Private runtime and workload diagnostics |
+| `control/controller.log`, `node.log`, `preflight.log` | Role-owned runtime and workload diagnostics |
+| `topology.json`, `control/metadata.json`, `control/analysis.json` | Role/transport identity, transferred checksums, control binaries and independent analysis |
 | `workspace/low.csv`, `workspace/high.csv` | Original per-window timestamps and iteration counts |
 | `low-latest.json`, `high-latest.json` | Latest observed task state and allocations |
 | `xsched-queues.json` | Queue inventory after warmup |
