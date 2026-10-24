@@ -10,6 +10,22 @@ add_test(NAME xsched_build_test
     COMMAND python3 -B ${CMAKE_CURRENT_SOURCE_DIR}/xsched_build_test.py)
 set_tests_properties(xsched_build_test PROPERTIES TIMEOUT 10 LABELS "unit;repository;tsan")
 
+add_test(NAME gpu_utilization_experiment_test
+    COMMAND python3 -B ${PROJECT_SOURCE_DIR}/experiments/01-gpu-utilization/test_experiment.py)
+set_tests_properties(gpu_utilization_experiment_test PROPERTIES TIMEOUT 15 LABELS "unit;experiment;tsan")
+
+add_test(NAME cpu_utilization_experiment_test
+    COMMAND python3 -B ${PROJECT_SOURCE_DIR}/experiments/02-cpu-utilization/test_experiment.py)
+set_tests_properties(cpu_utilization_experiment_test PROPERTIES TIMEOUT 30 LABELS "unit;experiment;tsan")
+
+add_test(NAME gpu_runtime_share_experiment_test
+    COMMAND python3 -B ${PROJECT_SOURCE_DIR}/experiments/03-gpu-runtime-share/test_experiment.py)
+set_tests_properties(gpu_runtime_share_experiment_test PROPERTIES TIMEOUT 15 LABELS "unit;experiment;tsan")
+
+add_test(NAME experiment_interface_test
+    COMMAND python3 -B ${PROJECT_SOURCE_DIR}/experiments/test_interface.py)
+set_tests_properties(experiment_interface_test PROPERTIES TIMEOUT 10 LABELS "unit;experiment;tsan")
+
 add_test(
     NAME console_ui_test
     COMMAND

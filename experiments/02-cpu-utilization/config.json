@@ -1,0 +1,12 @@
+{
+  "cpu_layout": "shared-core",
+  "duration_seconds": 75,
+  "window_seconds": 5,
+  "operations_per_iteration": 131072,
+  "warmup_iterations": 5,
+  "memory_bytes": 67108864,
+  "low_share": 25,
+  "high_share": 75,
+  "cpu_period_us": 100000,
+  "relative_tolerance": 0.05
+}

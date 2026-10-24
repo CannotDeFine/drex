@@ -10,10 +10,6 @@
 /3rdparty/install
 /Heterogenous-ResourcePool/
 /xsched/
-/application/**/build/
-/application/**/models/
-/application/**/output/
-/application/**/results/
 *.a
 *.cubin
 *.engine

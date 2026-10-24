@@ -1,0 +1,16 @@
+{
+  "workload_mode": "event-pipeline-v2",
+  "in_flight_iterations": 8,
+  "duration_seconds": 180,
+  "switch_seconds": 90,
+  "settle_seconds": 10,
+  "update_timeout_seconds": 20,
+  "window_seconds": 5,
+  "vector_size": 4194304,
+  "kernels_per_iteration": 100,
+  "warmup_iterations": 5,
+  "low_share": 25,
+  "high_share": 75,
+  "timeslice_us": 100000,
+  "relative_tolerance": 0.05
+}

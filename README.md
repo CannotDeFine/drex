@@ -52,7 +52,7 @@ DReX follows a Controller-Agent-Client architecture:
 - Independent CPU and GPU requests on the same node, with per-device admission;
   GPU-only execution does not require CPU reservations or cgroup delegation.
 - Optional per-task CPU-utilization limits enforced by cgroup v2 bandwidth
-  control.
+  control, with independent [CPU and GPU experiments](experiments/README.md).
 - Linux CPU and NVIDIA GPU discovery, plus a DReX-owned adapter boundary for
   optional node schedulers such as XSched, with an opt-in
   [combined node deployment](docs/node-deployment.md) workflow.
@@ -91,7 +91,12 @@ untrusted network.
   [Task Result Outbox](docs/task-result-outbox.md)
 - **Operations and validation:**
   [Multi-Node Acceptance](docs/multi-node-acceptance.md),
-  [GPU Acceptance](docs/gpu-acceptance.md), and [Development Guide](docs/development.md)
+  [GPU Acceptance](docs/gpu-acceptance.md), [Experiments](experiments/README.md),
+  and [Development Guide](docs/development.md)
 - **Contributing:** [Development Workflow](docs/workflow.md),
   [Git Guidelines](docs/git-guidelines.md), and
   [CONTRIBUTING.md](CONTRIBUTING.md)
+
+Reproducible DReX experiments live under `experiments/`, with independent
+workloads, configuration, and results per experiment. Each experiment documents
+its required hardware, toolchains, and validation scope.

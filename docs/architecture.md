@@ -184,6 +184,7 @@ client/       reusable Controller client and user-facing CLI
 common/       small shared domain types and utilities
 proto/        versioned DReX public RPC contracts
 tests/        unit and integration tests
+experiments/  independent, reproducible hardware experiments
 ```
 
 The removed direct client-to-worker RPC path is not a compatibility surface and

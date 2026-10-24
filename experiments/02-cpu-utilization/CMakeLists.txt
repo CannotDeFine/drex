@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.22)
+project(DReXCpuUtilizationExperiment LANGUAGES CXX)
+add_executable(cpu-utilization-workload workload.cc)
+target_compile_features(cpu-utilization-workload PRIVATE cxx_std_17)
+target_compile_options(cpu-utilization-workload PRIVATE -Wall -Wextra -Wpedantic -Werror)

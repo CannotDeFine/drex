@@ -88,3 +88,16 @@ work-conserving. A passing result proves that DReX delivered and the Agent
 applied a runtime weight to the workload's observed queues. It does not prove
 a particular throughput ratio, hard compute cap, GPU memory partition, device
 isolation, or behavior for workloads that escape the trusted process group.
+
+For a separate, reproducible 25:75 throughput-ratio measurement with a 5%
+acceptance threshold, run [Experiment 01](../experiments/01-gpu-utilization/README.md).
+That experiment owns its workload, private local runtime, configuration, and
+raw results independently of this lifecycle/share-update procedure.
+
+To measure throughput changes while the same tasks remain running, use
+[Experiment 03](../experiments/03-gpu-runtime-share/README.md), available through
+`./experiments/run.sh gpu-switch run`. It exchanges 25:75 weights to 75:25
+through DReX, confirms applied revisions, and checks each steady phase against
+its own expected throughput ratio with 5% tolerance. It does not restart tasks
+or include transition windows in the phase averages. Availability of this
+experiment is not evidence of a passing hardware measurement.

@@ -10,6 +10,17 @@ starting user code; unsupported or invalid quotas must not be ignored.
 Zero preserves legacy full-core execution. Accelerator weights continue to use
 their independent scheduling backend.
 
+[Experiment 02](../experiments/02-cpu-utilization/README.md) now validates the
+local cgroup v2 backend: two identical workloads share one logical CPU in
+separate groups capped at 25% and 75%, with a throughput ratio within 5% of 3.
+Evidence includes raw measurements, process CPU time, kernel quota and CPU-set
+readback, workload identities, configuration, and successful process exits.
+It does not exercise DReX submission or allocation and cannot establish
+end-to-end CPU sharing support. DReX's exclusive-core allocation policy is
+unchanged. Historical two-core DReX measurements remain separate evidence.
+Unit tests and an available experiment do not by themselves establish a
+passing physical measurement.
+
 ## Target capability
 
 DReX must abstract, pool, and schedule at least these six compute kinds:
