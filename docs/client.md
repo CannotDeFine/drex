@@ -79,18 +79,20 @@ Submission retains its existing flags and shell-free executable argument rules.
 ## Submit
 
 Submit a CPU task with a stable task ID, resource request, lease, and shell-free
-process description:
+process description. Set `DREX_DEVICE_ROOT` to the absolute deployment root on
+the selected Agent, containing its prepared `workspaces`, `bin`, and `data`
+directories. This is a device-host path, not the Client's current directory:
 
 ```bash
 drex-client submit \
   --controller_address=10.0.0.10:8070 \
   --task_id=job-42 \
-  --working_directory=/srv/drex/workspaces/job-42 \
+  --working_directory="${DREX_DEVICE_ROOT:?Set the Agent-host deployment root}/workspaces/job-42" \
   --cpu_core_count=2 \
   --memory_bytes=1073741824 \
   --lease_duration_ms=120000 \
   --environment=MODE=batch,SHARD=3 \
-  -- /srv/drex/bin/worker --input=/data/input.bin
+  -- "$DREX_DEVICE_ROOT/bin/worker" --input="$DREX_DEVICE_ROOT/data/input.bin"
 ```
 
 Everything after the command's flag terminator (`--`) is copied to
@@ -113,13 +115,13 @@ request. A GPU-only example:
 drex-client submit \
   --controller_address=10.0.0.10:8070 \
   --task_id=gpu-job-42 \
-  --working_directory=/srv/drex/workspaces/gpu-job-42 \
+  --working_directory="${DREX_DEVICE_ROOT:?Set the Agent-host deployment root}/workspaces/gpu-job-42" \
   --gpu_count=1 \
   --gpu_profile=nvidia-gpu \
   --gpu_minimum_tier=medium \
   --gpu_share=50 \
   --lease_duration_ms=120000 \
-  -- /srv/drex/bin/gpu-worker
+  -- "$DREX_DEVICE_ROOT/bin/gpu-worker"
 ```
 
 The current XSched CUDA UP execution backend supports exactly one GPU per task,

@@ -150,11 +150,13 @@ third-party prefix for the target host, configure DReX with that same absolute
 prefix, and then install DReX:
 
 ```sh
-RPC_THIRD_PARTY_PREFIX=/opt/drex/deps ./scripts/build_deps.sh
-cmake --preset standard -DRPC_THIRD_PARTY_PREFIX=/opt/drex/deps
+DREX_DEPS_PREFIX="$(pwd -P)/3rdparty/install"
+DREX_INSTALL_PREFIX="$(pwd -P)/build/install"
+RPC_THIRD_PARTY_PREFIX="$DREX_DEPS_PREFIX" ./scripts/build_deps.sh
+cmake --preset standard -DRPC_THIRD_PARTY_PREFIX="$DREX_DEPS_PREFIX"
 cmake --build --preset standard
-cmake --install build/standard --prefix /opt/drex
-export PATH="/opt/drex/bin:$PATH"
+cmake --install build/standard --prefix "$DREX_INSTALL_PREFIX"
+export PATH="$DREX_INSTALL_PREFIX/bin:$PATH"
 ```
 
 The Client is installed as both `drex` and the compatible `drex-client`.
@@ -172,6 +174,21 @@ GPU nodes can opt into a pinned XSched build with
 `drex-node --config=node.json`. CPU-only installations do not need XSched.
 See [Node Deployment](node-deployment.md) for configuration, prerequisites,
 ownership, and shutdown behavior. The launcher requires Python 3.10 or newer.
+
+## Path conventions
+
+Do not commit developer-specific absolute paths or assume a checkout or
+deployment location. Use repository-relative documentation links and paths,
+configuration-relative paths in node JSON, and explicit variables for paths on
+remote devices. Resolve paths from the actual checkout or configuration at
+runtime when an API requires absolute paths. Client task paths belong to the
+selected Agent's filesystem, so never resolve them from the Client's checkout.
+
+Linux interfaces such as `/proc`, `/sys`, and `/dev`, standard tool-discovery
+locations, and synthetic test paths are not developer-specific deployment
+paths. Preserve those interfaces and the absolute-path validation required by
+execution policy. Temporary files must be uniquely created; new scripts should
+honor the system temporary-directory setting rather than fix a local path.
 
 ## Script conventions
 

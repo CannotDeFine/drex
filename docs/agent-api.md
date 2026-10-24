@@ -33,18 +33,25 @@ GPU-only execution uses XSched independently and does not require a cgroup.
 For example, enable the CPU path with:
 
 ```sh
+DREX_NODE_ROOT="$(pwd -P)/deploy/device-node-a"
+
 ./build/standard/agent/drex-agent \
   --controller_address=10.0.0.10:8070 \
   --node_id=device-node-a \
   --listen_address=0.0.0.0:8063 \
   --advertise_address=10.0.0.11:8063 \
   --enable_task_execution \
-  --workspace_root=/srv/drex/workspaces \
-  --executable_root=/srv/drex/bin \
-  --state_directory=/var/lib/drex \
-  --cgroup_root=/sys/fs/cgroup/drex-agent \
+  --workspace_root="$DREX_NODE_ROOT/workspaces" \
+  --executable_root="$DREX_NODE_ROOT/bin" \
+  --state_directory="$DREX_NODE_ROOT/state" \
+  --cgroup_root="${DREX_CGROUP_ROOT:?Set an exclusively delegated cgroup root}" \
   --task_pids_limit=256
 ```
+
+Run these examples on the device host. Prepare the workspace and executable
+directories under a writable `DREX_NODE_ROOT`; choose a different root per
+Agent. `DREX_CGROUP_ROOT` must name an already delegated subtree, not an
+ordinary directory created under the checkout.
 
 The workspace and executable roots must be existing absolute directories. The
 state directory is absolute and contains the exclusively locked,
@@ -77,17 +84,19 @@ The backend name is deliberately policy-specific; the former ambiguous
 `xsched-cuda` configuration is rejected instead of silently selecting a policy.
 
 ```sh
+DREX_NODE_ROOT="$(pwd -P)/deploy/gpu-node-a"
+
 ./build/standard/agent/drex-agent \
   --controller_address=10.0.0.10:8070 \
   --node_id=gpu-node-a \
   --listen_address=0.0.0.0:8063 \
   --advertise_address=10.0.0.21:8063 \
   --enable_task_execution \
-  --workspace_root=/srv/drex/workspaces \
-  --executable_root=/srv/drex/bin \
-  --state_directory=/var/lib/drex \
+  --workspace_root="$DREX_NODE_ROOT/workspaces" \
+  --executable_root="$DREX_NODE_ROOT/bin" \
+  --state_directory="$DREX_NODE_ROOT/state" \
   --scheduling_backend=xsched-cuda-up \
-  --xsched_library_directory=/opt/xsched/lib \
+  --xsched_library_directory="${DREX_XSCHED_LIBRARY_DIRECTORY:?Set the XSched library directory}" \
   --xsched_server_address=127.0.0.1:50000 \
   --xsched_up_timeslice_us=5000
 ```

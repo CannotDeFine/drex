@@ -50,11 +50,15 @@ Run the following from any host that has the built `drex-client`, Python 3, and
 network access to the Controller. Choose a GPU profile that uniquely selects a
 compatible Agent when more than one GPU Agent is accepting tasks:
 
+Set `DREX_DEVICE_WORKING_DIRECTORY` and `DREX_DEVICE_EXECUTABLE` to the absolute
+paths prepared on that GPU Agent. Do not derive them from the Client host's
+current directory or assume a particular device deployment prefix.
+
 ```sh
 ./scripts/accept_gpu.sh \
   --controller-address=controller.example.internal:8070 \
-  --working-directory=/srv/drex/workspaces/acceptance \
-  --executable=/srv/drex/bin/xsched_cuda_workload \
+  --working-directory="${DREX_DEVICE_WORKING_DIRECTORY:?Set the GPU Agent working directory}" \
+  --executable="${DREX_DEVICE_EXECUTABLE:?Set the GPU Agent workload executable}" \
   --gpu-profile=nvidia-gpu \
   --gpu-share=40 \
   --updated-gpu-share=70 \

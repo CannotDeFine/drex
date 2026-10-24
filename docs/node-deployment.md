@@ -134,10 +134,11 @@ visible GPU per Agent and provides weighted queues, not hardware isolation.
 After the optional dependency build, enable runtime packaging:
 
 ```sh
+DREX_INSTALL_PREFIX="$(pwd -P)/build/install"
 cmake --preset standard -DDREX_BUNDLE_XSCHED=ON
 cmake --build --preset standard
-cmake --install build/standard --prefix /opt/drex
-/opt/drex/bin/drex-node --config=/path/to/node.json
+cmake --install build/standard --prefix "$DREX_INSTALL_PREFIX"
+"$DREX_INSTALL_PREFIX/bin/drex-node" --config=node.json
 ```
 
 Use an installation prefix writable by the deploying user, or your normal

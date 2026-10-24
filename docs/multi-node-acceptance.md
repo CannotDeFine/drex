@@ -46,6 +46,8 @@ and filesystem layout, but their node IDs, advertised addresses, state
 directories, and cgroup roots are node-local and must not be shared:
 
 ```sh
+DREX_NODE_ROOT="$(pwd -P)/deploy/cpu-node-a"
+
 ./build/standard/agent/drex-agent \
   --controller_address=10.0.0.10:8070 \
   --node_id=cpu-node-a \
@@ -53,14 +55,15 @@ directories, and cgroup roots are node-local and must not be shared:
   --advertise_address=10.0.0.11:8063 \
   --heartbeat_interval_ms=1000 \
   --enable_task_execution \
-  --workspace_root=/srv/drex/workspaces \
-  --executable_root=/usr/bin \
-  --state_directory=/var/lib/drex/agent-a \
-  --cgroup_root=/sys/fs/cgroup/drex-agent-a
+  --workspace_root="$DREX_NODE_ROOT/workspaces" \
+  --executable_root="$(dirname -- "$(command -v sleep)")" \
+  --state_directory="$DREX_NODE_ROOT/state" \
+  --cgroup_root="${DREX_CGROUP_ROOT:?Set the delegated cgroup root for this Agent}"
 ```
 
 Use `cpu-node-b`, the second host address, its own state directory, and its own
-delegated cgroup root for the second Agent.
+delegated cgroup root for the second Agent. Prepare the workspace directories
+under each node's chosen deployment root before starting its Agent.
 
 From the Client host, confirm that both Agents are visible and accepting work:
 
@@ -74,13 +77,16 @@ view without contacting either Agent directly.
 
 ## Automated pool smoke test
 
-From the Client host, run:
+From the Client host, set `DREX_DEVICE_WORKING_DIRECTORY` and
+`DREX_DEVICE_EXECUTABLE` to the prepared absolute working directory and
+executable shared by both Agents' filesystem layouts, then run. Do not resolve
+these paths from the Client's own checkout:
 
 ```sh
 ./scripts/accept_multi_node.sh \
   --controller-address=10.0.0.10:8070 \
-  --working-directory=/srv/drex/workspaces/acceptance \
-  --executable=/usr/bin/sleep \
+  --working-directory="${DREX_DEVICE_WORKING_DIRECTORY:?Set the Agent-host working directory}" \
+  --executable="${DREX_DEVICE_EXECUTABLE:?Set the Agent-host sleep executable}" \
   --cpu-core-count=8 \
   --memory-bytes=67108864
 ```

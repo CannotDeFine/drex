@@ -139,7 +139,7 @@ with your own private or Tailscale addresses; the checkout paths may differ:
 ```sh
 ./experiments/run.sh gpu run \
   --device-host=gpu-node \
-  --device-root=/opt/drex \
+  --device-root="${DREX_DEVICE_ROOT:?Set the absolute device checkout path}" \
   --controller-address=100.64.0.10:18070 \
   --device-address=100.64.0.20 \
   --allow-device-listener
@@ -170,8 +170,8 @@ Keep that terminal open, copy its printed task-root path, then run on control:
 ```sh
 ./experiments/run.sh cpu run \
   --device-host=cpu-node \
-  --device-root=/opt/drex \
-  --cgroup-root=/sys/fs/cgroup/system.slice/drex-cpu-experiment-EXAMPLE.scope/tasks
+  --device-root="${DREX_DEVICE_ROOT:?Set the absolute device checkout path}" \
+  --cgroup-root="${DREX_DEVICE_CGROUP_ROOT:?Set the printed device task-root path}"
 ```
 
 After the run has stopped and task groups have been removed, Ctrl+C the device

@@ -21,6 +21,9 @@ These instructions apply to the entire repository.
 - Do not combine formatting-only changes with behavioral changes.
 - Do not commit build trees, generated protobuf sources, models, experiment
   results, credentials, logs, or machine-specific configuration.
+- Do not hard-code checkout or deployment paths. Prefer relative configuration
+  paths or runtime-resolved variables; required Linux interfaces and synthetic
+  test paths are exceptions. Preserve device-side absolute-path validation.
 - Public protocol changes require compatibility analysis and documentation.
 
 ## C++ and API rules
