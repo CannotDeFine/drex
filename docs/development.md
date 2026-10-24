@@ -114,12 +114,21 @@ runs:
 
 `--repository-only` runs items 1–5 for fast CI policy feedback.
 `--commit-message-file <path>` is used by the managed Git hook.
+An optional RDMA build selected with `DREX_RDMA_BUILD_DIR` is also configured,
+built, and tested. This gate enables tests and rejects an empty test suite;
+it does not validate physical RDMA negotiation. See [RDMA transport](rdma.md).
 
 The CI workflow installs a checksum-pinned actionlint binary, so workflow
 syntax errors are never skipped there. Local actionlint, ShellCheck, Ruby,
 clang-tidy, and CUDA checks report a visible skip when their tool is absent.
 
 ## Hardware acceptance
+
+TCP is the default RPC transport and has no RDMA toolchain requirement. Optional
+RDMA builds use `scripts/build_deps.sh --with-rdma` and
+`-DDREX_ENABLE_RDMA=ON`; see [RDMA transport](rdma.md). The standard development
+gate tests configuration and preserves TCP integration, not physical RDMA
+negotiation or performance.
 
 CTest labels distinguish deterministic tests from physical hardware checks.
 The labelled hardware wrapper fails when no matching test exists or any test is

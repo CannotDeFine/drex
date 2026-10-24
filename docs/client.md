@@ -1,5 +1,11 @@
 # Client CLI
 
+Controller RPCs use TCP by default. An RDMA-capable installation may pass
+`--rpc_transport=rdma`; this requests bRPC negotiation and can fall back to TCP.
+It does not alter saved Controller addresses or protobuf JSON. The transport
+option is per invocation and is not inferred from an inventory channel label.
+See [RDMA transport](rdma.md) for build requirements and actual-path evidence.
+
 CPU submissions can set `--cpu_util=25` together with a positive
 `--cpu_core_count` and `--memory_bytes`. The value is a CPU-time ceiling as a
 percentage of the allocated cores, enforced by cgroup v2 `cpu.max`. For one

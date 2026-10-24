@@ -15,6 +15,8 @@ readonly DREX_JOBS
 
 # shellcheck source=scripts/lib/console.sh
 source "$DREX_ROOT/scripts/lib/console.sh"
+# shellcheck source=scripts/lib/rdma_checks.sh
+source "$DREX_ROOT/scripts/lib/rdma_checks.sh"
 
 if [[ ! "$DREX_JOBS" =~ ^[1-9][0-9]*$ ]]; then
     drex_ui_error "DREX_JOBS must be a positive integer"
@@ -261,6 +263,14 @@ fi
 
 run_build_and_tests standard "BUILD"
 run_build_and_tests sanitizer "SANITIZER"
+
+drex_ui_section "TRANSPORT" "optional RDMA build"
+if [[ -n "${DREX_RDMA_BUILD_DIR:-}" ]]; then
+    drex_check_rdma_build "$DREX_ROOT" "$DREX_RDMA_BUILD_DIR" "$DREX_JOBS"
+    drex_ui_pass
+else
+    drex_ui_skip 'set DREX_RDMA_BUILD_DIR to validate an RDMA-enabled build; this is not physical RDMA acceptance'
+fi
 
 case "${DREX_RUN_THREAD_SANITIZER:-0}" in
 0)

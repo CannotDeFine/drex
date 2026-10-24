@@ -1,4 +1,5 @@
 #include "agent/controller_client.h"
+#include "common/rpc_transport.h"
 
 #include "drex/control/v1/controller.pb.h"
 
@@ -170,6 +171,10 @@ BrpcControllerClient::BrpcControllerClient(
     channel_options.protocol = "baidu_std";
     channel_options.timeout_ms = options.timeout_ms;
     channel_options.max_retry = options.max_retry;
+    initialization_error_ = drex::rpc::ConfigureChannelTransport(options.rpc_transport, &channel_options);
+    if (!initialization_error_.empty()) {
+        return;
+    }
     timeout_ms_ = options.timeout_ms;
     if (channel_.Init(options.controller_address.c_str(), "", &channel_options) != 0) {
         initialization_error_ = "failed to initialize bRPC channel to " + options.controller_address;

@@ -100,6 +100,7 @@ target_link_libraries(drex_agent_control
         drex_control_v1_proto
     PRIVATE
         drex::project_warnings
+        drex::rpc_transport
         ${BRPC_LIB}
         ${BRPC_DEPS}
         ${ABSL_LIBRARIES}
@@ -143,6 +144,7 @@ target_link_libraries(drex_agent
         drex::agent_control
         drex::agent_execution
         drex::runtime_log
+        drex::rpc_transport
         ${BRPC_LIB}
         ${BRPC_DEPS}
         ${ABSL_LIBRARIES}

@@ -27,6 +27,8 @@ ABSL_FLAG(std::int32_t, rpc_timeout_ms, 3'000,
           "Timeout for each Controller RPC.");
 ABSL_FLAG(std::int32_t, rpc_max_retry, 0,
           "Maximum bRPC transport retries per call.");
+ABSL_FLAG(std::string, rpc_transport, "tcp",
+          "Controller transport request: tcp or rdma. RDMA may negotiate TCP fallback.");
 ABSL_FLAG(std::string, output, "auto",
           "Response format: auto, table, or json. Auto uses a table on a "
           "terminal and JSON when redirected.");
@@ -251,11 +253,15 @@ int main(int argc, char **argv) {
     client_options.controller_address = resolved.address;
     client_options.timeout_ms = absl::GetFlag(FLAGS_rpc_timeout_ms);
     client_options.max_retry = absl::GetFlag(FLAGS_rpc_max_retry);
+    client_options.rpc_transport = absl::GetFlag(FLAGS_rpc_transport);
     drex::client::BrpcControllerClient client(client_options);
     if (!client.ready()) {
         std::cerr << "failed to initialize Controller client: "
                   << client.initialization_error() << '\n';
         return static_cast<int>(drex::client::ClientExitCode::kRpcFailure);
+    }
+    if (client_options.rpc_transport == "rdma") {
+        std::cerr << "RDMA requested; negotiated transport is unverified and bRPC may fall back to TCP.\n";
     }
 
     return static_cast<int>(drex::client::RunClientCommand(

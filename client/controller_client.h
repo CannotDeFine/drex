@@ -54,6 +54,7 @@ struct BrpcControllerClientOptions {
     std::string controller_address;
     std::int32_t timeout_ms{3'000};
     std::int32_t max_retry{0};
+    std::string rpc_transport{"tcp"};
 };
 
 class BrpcControllerClient final : public ControllerClient {

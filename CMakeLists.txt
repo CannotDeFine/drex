@@ -41,6 +41,8 @@ set(BRPC_DEPS
     dl
 )
 
+include(cmake/RpcTransport.cmake)
+
 add_subdirectory(proto)
 add_subdirectory(common)
 add_subdirectory(controller)

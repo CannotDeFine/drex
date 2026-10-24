@@ -18,13 +18,15 @@ source "$DREX_ROOT/scripts/lib/console.sh"
 
 DREX_WITH_XSCHED=false
 DREX_XSCHED_ONLY=false
+DREX_WITH_RDMA=OFF
 for argument in "$@"; do
     case "$argument" in
     --with-xsched=cuda) DREX_WITH_XSCHED=true ;;
     --xsched-only) DREX_XSCHED_ONLY=true ;;
+    --with-rdma) DREX_WITH_RDMA=ON ;;
     --help)
         printf '%s\n' \
-            'Usage: scripts/build_deps.sh [--with-xsched=cuda] [--xsched-only]' \
+            'Usage: scripts/build_deps.sh [--with-rdma] [--with-xsched=cuda] [--xsched-only]' \
             'Build pinned dependencies; --xsched-only skips the bRPC toolchain.' \
             'XSched requires a C++20 compiler and CUDA Toolkit.'
         exit 0
@@ -34,6 +36,10 @@ for argument in "$@"; do
 done
 if $DREX_XSCHED_ONLY && ! $DREX_WITH_XSCHED; then
     drex_ui_error '--xsched-only requires --with-xsched=cuda'
+    exit 2
+fi
+if $DREX_XSCHED_ONLY && [[ "$DREX_WITH_RDMA" == ON ]]; then
+    drex_ui_error '--with-rdma cannot be combined with --xsched-only'
     exit 2
 fi
 
@@ -54,7 +60,7 @@ esac
 require_dir() {
     local path="$1"
     local hint="$2"
-    if [[ ! -d "$path" ]]; then
+    if [[ ! -d "$path" || ! -f "$path/CMakeLists.txt" ]]; then
         echo "Missing dependency source: $path"
         echo "$hint"
         exit 1
@@ -133,10 +139,12 @@ require_dir "$DREX_THIRD_PARTY_DIR/brpc" \
 verify_dependency_lock
 drex_ui_pass
 
-drex_ui_section "SOURCE" "synchronize pinned submodules"
-drex_ui_run git submodule update --init 3rdparty/protobuf 3rdparty/brpc
+drex_ui_section "SOURCE" "initialize pinned Abseil"
+# The verified direct checkouts may contain a pending gitlink upgrade. Do not
+# reset them to the superproject index after verifying the dependency lock.
 drex_ui_run git -C "$DREX_THIRD_PARTY_DIR/protobuf" \
     submodule update --init third_party/abseil-cpp
+verify_dependency_lock
 drex_ui_pass
 
 export PATH="$DREX_DEPS_PREFIX/bin:$PATH"
@@ -177,6 +185,7 @@ configure_build_install \
     -DCMAKE_CXX_STANDARD=17 \
     -DCMAKE_INSTALL_PREFIX="$DREX_DEPS_PREFIX" \
     -DCMAKE_PREFIX_PATH="$DREX_DEPS_PREFIX" \
+    -DWITH_RDMA="$DREX_WITH_RDMA" \
     -DProtobuf_DIR="$DREX_DEPS_PREFIX/lib/cmake/protobuf" \
     -DProtobuf_INCLUDE_DIR="$DREX_DEPS_PREFIX/include" \
     -DProtobuf_LIBRARIES="$DREX_DEPS_PREFIX/lib/libprotobuf.so" \

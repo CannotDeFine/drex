@@ -20,6 +20,7 @@ trap cleanup EXIT
 
 git clone --no-hardlinks --quiet "$repository_root" "$worktree"
 cp "$repository_root/scripts/check.sh" "$worktree/scripts/check.sh"
+cp "$repository_root/scripts/lib/rdma_checks.sh" "$worktree/scripts/lib/rdma_checks.sh"
 git -C "$worktree" config user.email "drex-policy-test@example.invalid"
 git -C "$worktree" config user.name "DReX repository policy test"
 

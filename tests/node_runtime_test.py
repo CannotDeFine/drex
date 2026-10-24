@@ -67,6 +67,18 @@ while True:
 
 
 class NodeRuntimeTest(unittest.TestCase):
+    def test_transport_flags_are_independent_and_validate_without_hardware(self):
+        self.data["agent"].update(rpc_transport="rdma", listen_transport="tcp")
+        arguments = self.config()["agent"]
+        self.assertIn("--rpc_transport=rdma", arguments)
+        self.assertIn("--listen_transport=tcp", arguments)
+        for field in ("rpc_transport", "listen_transport"):
+            for value in ("auto", True, 1):
+                self.data["agent"][field] = value
+                with self.assertRaisesRegex(ValueError, "tcp or rdma"):
+                    self.config()
+            self.data["agent"][field] = "tcp"
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="drex-node-test-")
         self.addCleanup(self.temp.cleanup)

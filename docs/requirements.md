@@ -90,6 +90,14 @@ including queues created after the Client request.
 
 ## Heterogeneous network acceptance
 
+RPC transport is independently configurable as TCP (default) or optional bRPC
+RDMA, without adding another RPC runtime or changing task allocation semantics.
+RDMA requests require an explicitly enabled build and accessible active verbs
+port. Negotiation may fall back to TCP; configuration intent is not measured
+transport evidence. See [RDMA transport](rdma.md) for dependencies, configuration,
+fallback, and physical-acceptance boundaries. Pooled network reservations and
+task-data/GPUDirect RDMA transfer remain separate capabilities.
+
 Network channels are first-class pooled resources rather than implicit RPC
 configuration. The initial model recognizes Ethernet, InfiniBand, RoCE, PCIe,
 CXL, and named custom channels. Each channel advertises:

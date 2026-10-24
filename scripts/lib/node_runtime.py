@@ -17,7 +17,7 @@ import time
 
 
 AGENT_FLAGS = frozenset("""
-controller_address node_id listen_address advertise_address heartbeat_interval_ms
+controller_address rpc_transport listen_transport node_id listen_address advertise_address heartbeat_interval_ms
 retry_interval_ms rpc_timeout_ms cpu_profile gpu_profile enable_task_execution
 workspace_root executable_root state_directory cgroup_root task_pids_limit
 command_poll_timeout_ms process_termination_grace_ms lease_check_interval_ms
@@ -80,6 +80,8 @@ def load_config(path: Path) -> dict:
     for name, value in flags.items():
         if type(value) not in (str, int, bool) or "\0" in str(value):
             raise ValueError(f"agent.{name} must be a string, integer, or boolean")
+        if name in ("rpc_transport", "listen_transport") and value not in ("tcp", "rdma"):
+            raise ValueError(f"agent.{name} must be tcp or rdma")
     if not flags.get("node_id"):
         raise ValueError("agent.node_id is required")
     args = [str(binary)]

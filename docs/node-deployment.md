@@ -1,5 +1,11 @@
 # Node Deployment
 
+The Agent defaults to TCP. `agent.rpc_transport` selects the outbound Controller
+channel and `agent.listen_transport` independently selects its diagnostic
+listener; each accepts `tcp` or `rdma`. Optional RDMA requires matching build
+support and hardware. The node-local XSched connection remains unchanged.
+See [RDMA transport](rdma.md) for prerequisites and negotiation/fallback limits.
+
 DReX can build, package, and supervise an optional XSched CUDA runtime. XSched
 remains an unmodified external project behind the Agent's scheduling adapter;
 Controller, Client, and CPU-only builds do not depend on it. No service unit is

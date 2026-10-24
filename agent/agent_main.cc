@@ -14,6 +14,7 @@
 #include "agent/task_lease_runtime.h"
 #include "common/control_limits.h"
 #include "common/runtime_log.h"
+#include "common/rpc_transport.h"
 
 #include <absl/flags/flag.h>
 #include <absl/flags/parse.h>
@@ -41,6 +42,8 @@
 #include <vector>
 
 ABSL_FLAG(std::string, controller_address, "127.0.0.1:8070", "Central Controller bRPC address.");
+ABSL_FLAG(std::string, rpc_transport, "tcp", "Outbound Controller transport request: tcp or rdma; TCP fallback is possible.");
+ABSL_FLAG(std::string, listen_transport, "tcp", "Local Agent listener transport: tcp or rdma, independent of the Controller channel.");
 ABSL_FLAG(std::string, node_id, "", "Stable ID of this device node.");
 ABSL_FLAG(std::string, listen_address, "0.0.0.0:8063", "Local address for the Agent bRPC service.");
 ABSL_FLAG(std::string, advertise_address, "", "Agent endpoint advertised to the Controller as host:port.");
@@ -117,6 +120,21 @@ bool RunAgent(const sigset_t &signals) {
     const std::string node_id = absl::GetFlag(FLAGS_node_id);
     const std::string listen_address = absl::GetFlag(FLAGS_listen_address);
     const std::string advertise_address = absl::GetFlag(FLAGS_advertise_address);
+    brpc::ServerOptions server_options;
+    const auto transport_error = drex::rpc::ConfigureServerTransport(absl::GetFlag(FLAGS_listen_transport), &server_options);
+    if (!transport_error.empty()) {
+        std::cerr << transport_error << '\n';
+        return false;
+    }
+    drex::agent::BrpcControllerClientOptions client_options;
+    client_options.controller_address = absl::GetFlag(FLAGS_controller_address);
+    client_options.timeout_ms = absl::GetFlag(FLAGS_rpc_timeout_ms);
+    client_options.rpc_transport = absl::GetFlag(FLAGS_rpc_transport);
+    drex::agent::BrpcControllerClient client(client_options);
+    if (!client.ready()) {
+        std::cerr << "failed to initialize Controller client: " << client.initialization_error() << '\n';
+        return false;
+    }
 
     drex::agent::SchedulingBackendConfiguration scheduling_configuration;
     scheduling_configuration.backend =
@@ -177,15 +195,6 @@ bool RunAgent(const sigset_t &signals) {
     }
     for (const auto &warning : inventory.warnings) {
         ABSL_LOG(WARNING) << "inventory.warning reason=" << warning;
-    }
-
-    drex::agent::BrpcControllerClientOptions client_options;
-    client_options.controller_address = absl::GetFlag(FLAGS_controller_address);
-    client_options.timeout_ms = absl::GetFlag(FLAGS_rpc_timeout_ms);
-    drex::agent::BrpcControllerClient client(client_options);
-    if (!client.ready()) {
-        std::cerr << "failed to initialize Controller client: " << client.initialization_error() << '\n';
-        return false;
     }
 
     drex::agent::ExecutionInventoryOptions execution_inventory_options;
@@ -434,7 +443,6 @@ bool RunAgent(const sigset_t &signals) {
         }
         return false;
     }
-    brpc::ServerOptions server_options;
     if (server.Start(listen_address.c_str(), &server_options) != 0) {
         std::cerr << "failed to start Agent service on " << listen_address << '\n';
         process_executor.reset();
@@ -453,6 +461,11 @@ bool RunAgent(const sigset_t &signals) {
                    << (scheduling.backend == nullptr
                            ? "none"
                            : scheduling.backend->Name());
+    if (client_options.rpc_transport == "rdma" || absl::GetFlag(FLAGS_listen_transport) == "rdma") {
+        ABSL_LOG(WARNING) << "rpc.rdma_requested controller=" << client_options.rpc_transport
+                          << " listener=" << absl::GetFlag(FLAGS_listen_transport)
+                          << " actual_transport=unverified tcp_fallback=possible";
+    }
     if (!runtime.Start()) {
         std::cerr << "failed to start Agent runtime; heartbeat and retry intervals must be positive\n";
         server.Stop(0);

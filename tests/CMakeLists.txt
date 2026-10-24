@@ -2,6 +2,26 @@ add_test(NAME cuda_check_script_test
     COMMAND python3 -B ${CMAKE_CURRENT_SOURCE_DIR}/cuda_check_script_test.py)
 set_tests_properties(cuda_check_script_test PROPERTIES TIMEOUT 10 LABELS "unit;repository;tsan")
 
+add_test(NAME dependency_build_test COMMAND python3 -B ${CMAKE_CURRENT_SOURCE_DIR}/dependency_build_test.py)
+set_tests_properties(dependency_build_test PROPERTIES TIMEOUT 20 LABELS "unit;repository;rdma;tsan")
+
+add_test(NAME rdma_check_script_test COMMAND python3 -B ${CMAKE_CURRENT_SOURCE_DIR}/rdma_check_script_test.py)
+set_tests_properties(rdma_check_script_test PROPERTIES TIMEOUT 30 LABELS "unit;repository;rdma;tsan")
+
+add_test(NAME rpc_transport_cmake_test COMMAND python3 -B ${CMAKE_CURRENT_SOURCE_DIR}/rpc_transport_cmake_test.py)
+set_tests_properties(rpc_transport_cmake_test PROPERTIES TIMEOUT 30 LABELS "unit;repository;rdma;tsan")
+
+add_executable(rpc_transport_test rpc_transport_test.cc)
+target_link_libraries(rpc_transport_test PRIVATE project_options project_warnings
+    drex::rpc_transport drex::agent_control drex::client_control ${BRPC_LIB} ${BRPC_DEPS} ${ABSL_LIBRARIES})
+target_compile_definitions(rpc_transport_test PRIVATE DREX_TEST_HAS_RDMA=$<BOOL:${DREX_ENABLE_RDMA}>)
+drex_enable_static_analysis(rpc_transport_test)
+add_test(NAME rpc_transport_test COMMAND rpc_transport_test)
+set_tests_properties(rpc_transport_test PROPERTIES TIMEOUT 10 LABELS "unit;rdma;tsan")
+add_test(NAME rpc_transport_cli_test COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/rpc_transport_cli_test.sh
+    $<TARGET_FILE:drex_controller> $<TARGET_FILE:drex_agent> $<TARGET_FILE:drex_cli> $<BOOL:${DREX_ENABLE_RDMA}>)
+set_tests_properties(rpc_transport_cli_test PROPERTIES TIMEOUT 10 LABELS "integration;cli;rdma")
+
 add_test(NAME node_runtime_test
     COMMAND python3 -B ${CMAKE_CURRENT_SOURCE_DIR}/node_runtime_test.py)
 set_tests_properties(node_runtime_test PROPERTIES TIMEOUT 30 LABELS "integration;deployment")

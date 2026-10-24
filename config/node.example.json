@@ -1,6 +1,8 @@
 {
   "agent": {
     "controller_address": "127.0.0.1:8070",
+    "rpc_transport": "tcp",
+    "listen_transport": "tcp",
     "node_id": "gpu-node-1",
     "listen_address": "127.0.0.1:8063",
     "advertise_address": "127.0.0.1:8063",

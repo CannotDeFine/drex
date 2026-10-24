@@ -1,6 +1,7 @@
 #include "controller/controller_service.h"
 #include "controller/resource_controller.h"
 #include "common/runtime_log.h"
+#include "common/rpc_transport.h"
 
 #include <absl/flags/flag.h>
 #include <absl/flags/parse.h>
@@ -22,6 +23,7 @@
 #include <thread>
 
 ABSL_FLAG(std::string, listen_address, "0.0.0.0:8070", "Controller bRPC listen address.");
+ABSL_FLAG(std::string, rpc_transport, "tcp", "Listener transport: tcp or rdma. RDMA also accepts TCP peers.");
 ABSL_FLAG(std::int64_t, heartbeat_timeout_ms, 15'000, "Time without a heartbeat before a node becomes stale.");
 ABSL_FLAG(std::int64_t, maintenance_interval_ms, 1'000, "Controller lease and node-health sweep interval.");
 ABSL_FLAG(bool, verbose_brpc_logs, false,
@@ -88,6 +90,13 @@ class MaintenanceLoop {
 
 bool RunController(const std::string &listen_address, std::chrono::milliseconds heartbeat_timeout,
                    std::chrono::milliseconds maintenance_interval) {
+    brpc::ServerOptions options;
+    const std::string transport = absl::GetFlag(FLAGS_rpc_transport);
+    const auto transport_error = drex::rpc::ConfigureServerTransport(transport, &options);
+    if (!transport_error.empty()) {
+        std::cerr << transport_error << '\n';
+        return false;
+    }
     drex::controller::ResourceController controller;
     drex::controller::ControllerServiceImpl service(controller);
 
@@ -97,7 +106,6 @@ bool RunController(const std::string &listen_address, std::chrono::milliseconds 
         return false;
     }
 
-    brpc::ServerOptions options;
     if (server.Start(listen_address.c_str(), &options) != 0) {
         std::cerr << "failed to start drex-controller on " << listen_address << '\n';
         return false;
@@ -105,7 +113,10 @@ bool RunController(const std::string &listen_address, std::chrono::milliseconds 
 
     MaintenanceLoop maintenance(
         service, {heartbeat_timeout, maintenance_interval});
-    ABSL_LOG(INFO) << "server.started listen=" << listen_address;
+    ABSL_LOG(INFO) << "server.started listen=" << listen_address << " transport_requested=" << transport;
+    if (transport == "rdma") {
+        ABSL_LOG(WARNING) << "rpc.rdma_requested actual_transport=unverified tcp_fallback=possible";
+    }
     server.RunUntilAskedToQuit();
     ABSL_LOG(INFO) << "server.shutdown_requested";
     maintenance.Stop();
