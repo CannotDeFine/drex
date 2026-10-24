@@ -32,7 +32,7 @@ def documentation_files() -> list[pathlib.Path]:
         "CONTRIBUTING.md",
         "SECURITY.md",
         ":(glob)docs/**/*.md",
-        ":(glob)application/**/*.md",
+        ":(glob)experiments/**/*.md",
         ":(glob).github/**/*.md",
     ]
     output = subprocess.check_output(command, cwd=ROOT)

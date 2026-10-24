@@ -227,23 +227,23 @@ else
 fi
 
 drex_ui_section "REPOSITORY" "shell checks"
+shell_scripts=()
 while IFS= read -r -d '' script; do
-    bash -n "$script"
+    if [[ -f "$script" ]]; then
+        bash -n "$script"
+        shell_scripts+=("$script")
+    fi
 done < <(git ls-files -co --exclude-standard -z -- \
     ':(glob).githooks/*' \
     ':(glob)scripts/*.sh' \
     ':(glob)scripts/**/*.sh' \
     ':(glob)tests/*.sh' \
-    ':(glob)application/**/*.sh')
+    ':(glob)experiments/**/*.sh')
 
 if command -v shellcheck >/dev/null 2>&1; then
-    mapfile -d '' shell_scripts < <(git ls-files -co --exclude-standard -z -- \
-        ':(glob).githooks/*' \
-        ':(glob)scripts/*.sh' \
-        ':(glob)scripts/**/*.sh' \
-        ':(glob)tests/*.sh' \
-        ':(glob)application/**/*.sh')
-    shellcheck "${shell_scripts[@]}"
+    if ((${#shell_scripts[@]} != 0)); then
+        shellcheck "${shell_scripts[@]}"
+    fi
 else
     warning "ShellCheck skipped because shellcheck is not installed"
 fi

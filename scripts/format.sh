@@ -38,7 +38,7 @@ fi
 is_managed_source() {
     local path="$1"
     case "$path" in
-    controller/* | agent/* | common/* | adapters/* | tests/* | application/*)
+    controller/* | agent/* | common/* | adapters/* | tests/* | experiments/*)
         case "$path" in
         *.c | *.cc | *.cpp | *.h | *.hpp | *.cu | *.cuh)
             return 0
@@ -60,9 +60,9 @@ append_file() {
 
 cd "$DREX_ROOT"
 if ((all_files)); then
-    # Standalone application sources are checked when changed. Their CUDA
-    # baseline is checked separately by check_cuda.sh.
-    source_roots=(controller agent common adapters tests)
+    # Experiment sources are managed independently from generated builds and
+    # results. CUDA compilation is checked separately by check_cuda.sh.
+    source_roots=(controller agent common adapters tests experiments)
     existing_roots=()
     for root in "${source_roots[@]}"; do
         if [[ -d "$root" ]]; then
@@ -73,7 +73,7 @@ if ((all_files)); then
         append_file "${path#./}"
     done < <(find "${existing_roots[@]}" \
         -type f \( -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.h' -o -name '*.hpp' -o -name '*.cu' -o -name '*.cuh' \) \
-        -not -path '*/build/*' -not -path '*/output/*' -print0 2>/dev/null)
+        -not -path '*/build/*' -not -path '*/output/*' -not -path '*/results/*' -print0 2>/dev/null)
 else
     if [[ -n "${DREX_FORMAT_BASE:-}" ]]; then
         if ! git cat-file -e "${DREX_FORMAT_BASE}^{commit}" 2>/dev/null; then

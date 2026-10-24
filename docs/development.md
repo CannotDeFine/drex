@@ -76,8 +76,8 @@ ignored by Git.
 ## Formatting
 
 `scripts/format.sh` operates on changed managed source files by default,
-including standalone applications. `--all` covers the complete core system
-source set; the complete CUDA application baseline is additionally enforced by
+including independent experiments. `--all` covers the complete core and experiment
+source set; the complete experiment CUDA baseline is additionally enforced by
 `scripts/check_cuda.sh`.
 
 ```sh
@@ -88,7 +88,7 @@ source set; the complete CUDA application baseline is additionally enforced by
 
 The unified `scripts/check.sh` entrypoint always checks the complete core source
 formatting baseline, every changed managed source file, and the complete CUDA
-application baseline. CI, Git hooks, and local validation call this entrypoint
+experiment baseline. CI, Git hooks, and local validation call this entrypoint
 so the check policy has one implementation.
 
 When `DREX_FORMAT_BASE` is set, changed committed files are selected from that
@@ -104,7 +104,7 @@ runs:
 2. CMake preset, CI YAML, actionlint when installed, and documentation validation;
 3. commit-message validation when `DREX_COMMIT_BASE` is set;
 4. Bash syntax and ShellCheck when available;
-5. complete core source formatting and all changed application sources;
+5. complete core and experiment source formatting and all changed managed sources;
 6. standard build and unit tests;
 7. ASan/UBSan build and unit tests;
 8. ThreadSanitizer build and tests when `DREX_RUN_THREAD_SANITIZER=1`;
@@ -179,5 +179,5 @@ output, CI logs, and `NO_COLOR` mode remain plain text.
 ## Generated and experimental artifacts
 
 Generated protobuf sources belong in the build tree. Models, engine files,
-benchmark results, logs, and compiled application outputs are local artifacts
+benchmark results, logs, and compiled experiment outputs are local artifacts
 and must not be added to source control.

@@ -18,7 +18,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$test_directory/scripts" "$test_directory/application"
+mkdir -p "$test_directory/scripts" "$test_directory/docs" "$test_directory/experiments/01-example"
 cp -- "$documentation_checker" "$test_directory/scripts/check_docs.py"
 git -C "$test_directory" init --quiet
 
@@ -44,12 +44,16 @@ expect_broken_link() {
 }
 
 printf '[missing](missing-root.md)\n' >"$test_directory/README.md"
-printf '# Application\n' >"$test_directory/application/README.md"
+printf '# Guide\n' >"$test_directory/docs/guide.md"
 expect_broken_link "README.md"
 
 printf '# Repository\n' >"$test_directory/README.md"
-printf '![missing](missing-image.png)\n' >"$test_directory/application/README.md"
-expect_broken_link "application/README.md"
+printf '![missing](missing-image.png)\n' >"$test_directory/docs/guide.md"
+expect_broken_link "docs/guide.md"
 
-printf '# Application\n' >"$test_directory/application/README.md"
+printf '# Guide\n' >"$test_directory/docs/guide.md"
+printf '[missing](missing-experiment.md)\n' >"$test_directory/experiments/01-example/README.md"
+expect_broken_link "experiments/01-example/README.md"
+
+printf '# Experiment\n' >"$test_directory/experiments/01-example/README.md"
 python3 "$test_directory/scripts/check_docs.py" >/dev/null

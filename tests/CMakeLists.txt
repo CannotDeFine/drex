@@ -1,3 +1,7 @@
+add_test(NAME cuda_check_script_test
+    COMMAND python3 -B ${CMAKE_CURRENT_SOURCE_DIR}/cuda_check_script_test.py)
+set_tests_properties(cuda_check_script_test PROPERTIES TIMEOUT 10 LABELS "unit;repository;tsan")
+
 add_test(
     NAME console_ui_test
     COMMAND
