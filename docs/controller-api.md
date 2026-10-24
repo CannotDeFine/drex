@@ -477,7 +477,9 @@ combined requests) or both zero with at least one non-CPU compute requirement.
 Zero-host requests cannot include a CPU compute requirement. Empty and partial
 host requests remain invalid. Existing explicit CPU-plus-GPU requests retain
 their semantics. Old Clients can query new tasks but should not interpret zero
-host limits as zero incidental host resource use.
+host limits as zero incidental host resource use. The new CLI defaults GPU
+submissions to zero host reservations; explicitly set both host fields for a
+combined task.
 
 `UpdateTaskComputeShare`, `TaskComputeShareUpdate`, its state enum, the update
 request/response and Agent command messages, `TaskRecord.compute_share_update =

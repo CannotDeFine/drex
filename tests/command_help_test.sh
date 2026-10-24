@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if (($# != 6)); then
-    echo "Usage: $0 <binary> <marker> <binary> <marker> <binary> <marker>" >&2
+if (($# < 2 || $# % 2 != 0)); then
+    echo "Usage: $0 <binary> <marker> [<binary> <marker> ...]" >&2
     exit 2
 fi
 

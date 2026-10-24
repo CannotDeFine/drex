@@ -4,6 +4,7 @@
 #include "drex/control/v1/controller.pb.h"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <iosfwd>
 #include <map>
@@ -14,6 +15,7 @@
 namespace drex::client {
 
 enum class ClientCommandKind {
+    kStatus,
     kSubmit,
     kNodes,
     kGet,
@@ -37,6 +39,8 @@ struct ClientCommand {
     std::string page_token;
     ClientOutputFormat output_format{ClientOutputFormat::kJson};
     bool rich_output{false};
+    bool details{false};
+    std::size_t terminal_columns{100};
     std::chrono::milliseconds poll_interval{500};
     std::chrono::milliseconds wait_timeout{60'000};
 };
@@ -48,7 +52,11 @@ struct ClientCommandInput {
     std::map<std::string, std::string> environment;
     std::string output_format{"json"};
     bool rich_output{false};
-    std::int64_t cpu_core_count{1};
+    bool details{false};
+    std::size_t terminal_columns{100};
+    // Automatic: one core for CPU tasks, no host reservation for GPU tasks.
+    std::int64_t cpu_core_count{-1};
+    std::int64_t cpu_utilization_percent{0};
     std::uint64_t memory_bytes{0};
     std::int64_t gpu_count{0};
     std::string gpu_profile;

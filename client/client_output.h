@@ -1,0 +1,31 @@
+#pragma once
+
+#include "client/client_command.h"
+
+#include <iosfwd>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace drex::client {
+
+struct ClientTableOptions {
+    bool rich_output{false};
+    bool details{false};
+    std::size_t maximum_width{100};
+};
+
+bool PrintMessage(const google::protobuf::Message &message,
+                  std::ostream &output, std::string *error);
+bool PrintNodesTable(const ::drex::control::v1::ListNodesResponse &response,
+                     const ClientTableOptions &options, std::ostream &output,
+                     std::string *error);
+bool PrintTasksTable(
+    const std::vector<const ::drex::control::v1::TaskRecord *> &tasks,
+    const ClientTableOptions &options, std::ostream &output, std::string *error,
+    std::string_view next_page_token = {});
+bool PrintTaskOutput(const ::drex::control::v1::TaskRecord &task,
+                     ClientOutputFormat format, const ClientTableOptions &options,
+                     std::ostream &output, std::string *error);
+
+} // namespace drex::client

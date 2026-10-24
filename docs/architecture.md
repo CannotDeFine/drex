@@ -97,7 +97,9 @@ They do not choose a worker, mutate controller accounting directly, or rely on
 an inbound connection to a worker. The production `drex-client` uses the same
 versioned bRPC Controller API for submission, node and task inventory queries,
 single-task lookup, runtime compute-share updates, cancellation, and task
-waiting. Submitted executable and working-directory paths are interpreted by
+waiting. The `drex` entrypoint shares the same implementation, adds local
+Controller configuration, and composes a read-only pool overview from the
+existing inventory RPCs. Submitted executable and working-directory paths are interpreted by
 the selected Agent and must satisfy that Agent's configured policy roots.
 
 ### Scheduling adapters
@@ -206,8 +208,10 @@ preserves stable Controller error codes, while `drex-client` provides submit,
 nodes, get, tasks, share, cancel, and wait commands. The CLI preserves process
 arguments as an argv vector, selects a compact operator table on a terminal and
 a complete protobuf JSON response when redirected. The operator view uses a
-compact, borderless DReX status panel with semantic color only on interactive
-terminals. The Client returns distinct exit codes for RPC failure, unsuccessful
+simple ASCII-bordered tables, with one row per record and status color only on
+interactive terminals. Single-task lookup and opt-in list details show resource
+and diagnostic fields separately. Existing protobuf JSON responses are unchanged.
+The Client returns distinct exit codes for RPC failure, unsuccessful
 task completion, and wait timeout. It does not contact Agents directly or renew
 a task lease while waiting.
 

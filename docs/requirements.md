@@ -125,6 +125,14 @@ results.
 
 ## Delivery milestones
 
+Operator queries must support a saved Controller address, short task-ID
+arguments, and a bounded node/task overview without modifying the RPC protocol.
+Default human output uses a simple table with one row per record and visible
+exception reasons; detailed allocation and diagnostic information is opt-in.
+Existing commands, protobuf JSON fields, and task exit-status semantics remain
+compatible. User configuration, Unicode alignment, pagination boundaries,
+failure reporting, and legacy CLI spellings require deterministic tests.
+
 1. Versioned compute/profile/network protocol and transactional controller
    accounting.
 2. Simulated multi-node catalog and test harness covering six compute kinds,

@@ -145,7 +145,12 @@ RPC_THIRD_PARTY_PREFIX=/opt/drex/deps ./scripts/build_deps.sh
 cmake --preset standard -DRPC_THIRD_PARTY_PREFIX=/opt/drex/deps
 cmake --build --preset standard
 cmake --install build/standard --prefix /opt/drex
+export PATH="/opt/drex/bin:$PATH"
 ```
+
+The Client is installed as both `drex` and the compatible `drex-client`.
+See [Client CLI](client.md) to configure a default Controller and use the compact
+status tables.
 
 The installed executables retain the configured third-party runtime-library
 path. Use a stable absolute prefix and install the target host's system

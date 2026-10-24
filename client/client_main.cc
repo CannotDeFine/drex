@@ -1,4 +1,5 @@
 #include "client/client_command.h"
+#include "client/client_config.h"
 #include "client/controller_client.h"
 
 #include <absl/flags/flag.h>
@@ -17,9 +18,11 @@
 #include <vector>
 
 #include <unistd.h>
+#include <sys/ioctl.h>
 
-ABSL_FLAG(std::string, controller_address, "127.0.0.1:8070",
-          "Controller bRPC address.");
+ABSL_FLAG(std::string, controller_address, "",
+          "Override the Controller address from environment or saved config; "
+          "otherwise defaults to 127.0.0.1:8070.");
 ABSL_FLAG(std::int32_t, rpc_timeout_ms, 3'000,
           "Timeout for each Controller RPC.");
 ABSL_FLAG(std::int32_t, rpc_max_retry, 0,
@@ -28,14 +31,17 @@ ABSL_FLAG(std::string, output, "auto",
           "Response format: auto, table, or json. Auto uses a table on a "
           "terminal and JSON when redirected.");
 ABSL_FLAG(std::string, task_id, "", "Stable task identifier.");
+ABSL_FLAG(bool, details, false, "Expand node or task details in table output.");
 ABSL_FLAG(std::string, working_directory, "",
           "Absolute task working directory on the selected Agent.");
 ABSL_FLAG(std::vector<std::string>, environment, {},
           "Comma-separated KEY=VALUE task environment entries.");
-ABSL_FLAG(std::int64_t, cpu_core_count, 1,
-          "Number of CPU cores requested by a submitted task.");
+ABSL_FLAG(std::int64_t, cpu_core_count, -1,
+          "CPU cores; -1 selects 1 for CPU tasks and 0 for GPU-only tasks.");
 ABSL_FLAG(std::uint64_t, memory_bytes, 0,
           "Positive node-memory limit required by a submitted CPU task.");
+ABSL_FLAG(std::int64_t, cpu_util, 0,
+          "CPU time budget as a percentage of allocated cores (1..100); zero keeps full-core behavior.");
 ABSL_FLAG(std::int64_t, gpu_count, 0,
           "Number of GPUs requested by submit; current XSched execution "
           "supports zero or one.");
@@ -68,23 +74,77 @@ ABSL_FLAG(std::uint64_t, expected_revision, 0,
 
 namespace {
 
-constexpr std::string_view kUsage = R"(drex-client controls tasks through the bRPC Controller.
+constexpr std::string_view kUsage = R"(drex controls tasks through the bRPC Controller.
+The legacy drex-client entrypoint accepts the same commands.
 
 Commands:
-  drex-client submit --task_id=ID --working_directory=/path [flags] -- /absolute/program [args...]
-  drex-client nodes [flags]
-  drex-client get --task_id=ID [flags]
-  drex-client tasks [flags]
-  drex-client cancel --task_id=ID [flags]
-  drex-client share --task_id=ID --compute_share=N [flags]
-  drex-client wait --task_id=ID [flags]
+  drex config set controller HOST:PORT
+  drex config get controller
+  drex status [flags]
+  drex nodes [--details] [flags]
+  drex tasks [--details] [flags]
+  drex get ID [flags]
+  drex cancel ID [flags]
+  drex share ID --compute_share=N [flags]
+  drex wait ID [flags]
+  drex submit --task_id=ID --working_directory=/path [flags] -- /absolute/program [args...]
 
 Use --output=table for an operator view or --output=json for stable machine
 input. The default selects table on a terminal and JSON when redirected. Use --
 before a submitted executable when any process argument begins with '-'.
+Task commands also accept --task_id=ID instead of a positional ID.
+Controller precedence: --controller_address > DREX_CONTROLLER_ADDRESS >
+saved user config > 127.0.0.1:8070. Config commands do not contact the Controller.
+CPU submit accepts --cpu_util=1..100 as a time budget for the allocated cores;
+zero retains full-core behavior. Fractional CPU utilization requires cpu.max.
 GPU submit additionally requires --gpu_count=1 and --gpu_share=1..100; profile,
 minimum tier, memory, and compute-unit constraints are optional.
 )";
+
+std::string EnvironmentValue(const char *name) {
+    const char *value = std::getenv(name);
+    return value == nullptr ? "" : value;
+}
+
+drex::client::ClientConfigOptions ConfigOptions() {
+    drex::client::ClientConfigOptions options;
+    options.explicit_address = absl::GetFlag(FLAGS_controller_address);
+    options.environment_address = EnvironmentValue("DREX_CONTROLLER_ADDRESS");
+    options.config_home = EnvironmentValue("XDG_CONFIG_HOME");
+    options.home = EnvironmentValue("HOME");
+    return options;
+}
+
+drex::client::ClientExitCode RunConfigCommand(
+    const drex::client::ClientCommandInput &input,
+    const drex::client::ClientConfigOptions &options) {
+    if (input.output_format != "json" && input.output_format != "table") {
+        std::cerr << "--output must be auto, table, or json\n";
+        return drex::client::ClientExitCode::kUsage;
+    }
+    const auto &args = input.positional_arguments;
+    drex::client::ClientConfigResult result;
+    if (args.size() == 4 && args[1] == "set" && args[2] == "controller") {
+        result = drex::client::SaveClientController(options, args[3]);
+    } else if (args.size() == 3 && args[1] == "get" && args[2] == "controller") {
+        result = drex::client::ResolveClientController(options);
+    } else {
+        std::cerr << "usage: drex config set controller HOST:PORT | drex config get controller\n";
+        return drex::client::ClientExitCode::kUsage;
+    }
+    if (!result.ok()) {
+        std::cerr << result.error << '\n';
+        return drex::client::ClientExitCode::kUsage;
+    }
+    // Address validation permits no JSON control characters or quotes.
+    if (input.output_format == "json") {
+        std::cout << "{\"controller_address\": \"" << result.address << "\"}\n";
+    } else {
+        std::cout << "Controller: " << result.address << '\n';
+    }
+    return std::cout ? drex::client::ClientExitCode::kSuccess
+                     : drex::client::ClientExitCode::kOutputFailure;
+}
 
 bool RichTerminalOutput() {
     const char *term = std::getenv("TERM");
@@ -124,8 +184,16 @@ drex::client::ClientCommandInput MakeCommandInput(
         input.output_format = isatty(STDOUT_FILENO) != 0 ? "table" : "json";
     }
     input.rich_output = input.output_format == "table" && RichTerminalOutput();
+    input.details = absl::GetFlag(FLAGS_details);
+    winsize terminal_size{};
+    if (isatty(STDOUT_FILENO) != 0 &&
+        ioctl(STDOUT_FILENO, TIOCGWINSZ, &terminal_size) == 0 &&
+        terminal_size.ws_col != 0) {
+        input.terminal_columns = terminal_size.ws_col;
+    }
     input.working_directory = absl::GetFlag(FLAGS_working_directory);
     input.cpu_core_count = absl::GetFlag(FLAGS_cpu_core_count);
+    input.cpu_utilization_percent = absl::GetFlag(FLAGS_cpu_util);
     input.memory_bytes = absl::GetFlag(FLAGS_memory_bytes);
     input.gpu_count = absl::GetFlag(FLAGS_gpu_count);
     input.gpu_profile = absl::GetFlag(FLAGS_gpu_profile);
@@ -161,6 +229,11 @@ int main(int argc, char **argv) {
         std::cerr << input_error << '\n';
         return static_cast<int>(drex::client::ClientExitCode::kUsage);
     }
+    const auto config_options = ConfigOptions();
+    if (!input.positional_arguments.empty() &&
+        input.positional_arguments.front() == "config") {
+        return static_cast<int>(RunConfigCommand(input, config_options));
+    }
     drex::client::ClientCommandParseResult parsed =
         drex::client::ParseClientCommand(input);
     if (!parsed.ok()) {
@@ -170,8 +243,12 @@ int main(int argc, char **argv) {
     }
 
     drex::client::BrpcControllerClientOptions client_options;
-    client_options.controller_address =
-        absl::GetFlag(FLAGS_controller_address);
+    const auto resolved = drex::client::ResolveClientController(config_options);
+    if (!resolved.ok()) {
+        std::cerr << resolved.error << '\n';
+        return static_cast<int>(drex::client::ClientExitCode::kUsage);
+    }
+    client_options.controller_address = resolved.address;
     client_options.timeout_ms = absl::GetFlag(FLAGS_rpc_timeout_ms);
     client_options.max_retry = absl::GetFlag(FLAGS_rpc_max_retry);
     drex::client::BrpcControllerClient client(client_options);

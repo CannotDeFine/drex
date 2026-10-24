@@ -3,6 +3,10 @@
 #include "common/control_limits.h"
 #include "common/diagnostic_text.h"
 
+#include <google/protobuf/struct.pb.h>
+#include <google/protobuf/util/json_util.h>
+
+#include <algorithm>
 #include <cstddef>
 #include <deque>
 #include <iostream>
@@ -159,6 +163,7 @@ bool TestSubmitParsingAndExecution() {
     input.working_directory = "/srv/drex/workspaces/task-submit";
     input.environment.emplace("DREX_MODE", "test");
     input.cpu_core_count = 2;
+    input.cpu_utilization_percent = 25;
     input.memory_bytes = 4'096;
     input.lease_duration_ms = 45'000;
 
@@ -174,6 +179,7 @@ bool TestSubmitParsingAndExecution() {
                      request.task().task_id() == "task-submit",
                  "submit should preserve task identity and lease");
     ok &= Expect(request.task().resources().cpu_core_count() == 2 &&
+                     request.task().resources().cpu_utilization_percent() == 25 &&
                      request.task().resources().memory_bytes() == 4'096,
                  "submit should preserve CPU and memory requirements");
     ok &= Expect(request.task().process().argv_size() == 3 &&
@@ -257,6 +263,18 @@ bool TestGpuSubmitParsing() {
                     .utilization_percent() == 50,
         "GPU submit should send the parsed requirement unchanged");
 
+    input = MakeGpuSubmitInput();
+    input.cpu_core_count = -1;
+    input.memory_bytes = 0;
+    input.cpu_utilization_percent = 25;
+    ok &= Expect(!ParseClientCommand(input).ok(), "GPU-only requests cannot specify a host CPU utilization");
+    input.cpu_utilization_percent = 0;
+    const auto gpu_only = ParseClientCommand(input);
+    ok &= Expect(gpu_only.ok() && gpu_only.command->submit_request.task().resources().cpu_core_count() == 0 &&
+                     gpu_only.command->submit_request.task().resources().memory_bytes() == 0,
+                 "GPU submit should default to no host resource reservation");
+    input.memory_bytes = 1024;
+    ok &= Expect(!ParseClientCommand(input).ok(), "partial host reservation must not be silently inferred");
     input = MakeGpuSubmitInput();
     input.gpu_count = 2;
     ok &= Expect(!ParseClientCommand(input).ok(),
@@ -353,6 +371,7 @@ bool TestPoolStatusCommands() {
     nodes_input.positional_arguments = {"nodes"};
     nodes_input.output_format = "table";
     nodes_input.rich_output = true;
+    nodes_input.details = true;
     nodes_input.page_size = 7;
     nodes_input.page_token = "node-page";
     const auto nodes = ParseClientCommand(nodes_input);
@@ -437,13 +456,13 @@ bool TestPoolStatusCommands() {
                      client.list_nodes_calls == 1 &&
                      client.last_nodes_request.page_size() == 7 &&
                      client.last_nodes_request.page_token() == "node-page" &&
-                     output.str().find("DReX // RESOURCE POOL / NODES") !=
+                     output.str().find("Nodes") !=
                          std::string::npos &&
-                     output.str().find("\033[1;36m") != std::string::npos &&
-                     output.str().find("1 shown  |  1 healthy") !=
+                     output.str().find("\033[") != std::string::npos &&
+                     output.str().find("0 ready / 1 shown") !=
                          std::string::npos &&
                      output.str().find("draining") != std::string::npos &&
-                     output.str().find("CAPACITY") != std::string::npos &&
+                     output.str().find("CPU allocatable") != std::string::npos &&
                      output.str().find("DEVICES") != std::string::npos &&
                      output.str().find("GPU x1") != std::string::npos &&
                      output.str().find("xsched-cuda-up / up / weighted command-queue") !=
@@ -472,20 +491,21 @@ bool TestPoolStatusCommands() {
     output.clear();
     ClientCommand table_tasks = *tasks.command;
     table_tasks.output_format = ClientOutputFormat::kTable;
+    table_tasks.details = true;
     const ClientExitCode table_exit =
         RunClientCommand(client, table_tasks, output, error);
     ok &= Expect(table_exit == ClientExitCode::kSuccess &&
-                     output.str().find("DReX // RESOURCE POOL / TASKS") !=
+                     output.str().find("Tasks") !=
                          std::string::npos &&
-                     output.str().find("━━━━") != std::string::npos &&
+                     output.str().find("+---") != std::string::npos &&
                      output.str().find("\033[") == std::string::npos &&
                      output.str().find("pending") != std::string::npos &&
                      output.str().find("succeeded") != std::string::npos &&
                      output.str().find("node-a") != std::string::npos &&
-                     output.str().find("RESOURCES") != std::string::npos &&
+                     output.str().find("assigned resources") != std::string::npos &&
                      output.str().find("1 cores / 64 MiB") !=
                          std::string::npos &&
-                     output.str().find("compute share  GPU=40/100") !=
+                     output.str().find("GPU=40/100") !=
                          std::string::npos &&
                      output.str().find("legacy-node") != std::string::npos &&
                      output.str().find("3 cores / 96 MiB") !=
@@ -520,15 +540,19 @@ bool TestDiagnosticTextPresentation() {
     const std::string rendered = output.str();
     const std::size_t line_count = static_cast<std::size_t>(
         std::count(rendered.begin(), rendered.end(), '\n'));
-    return Expect(exit == ClientExitCode::kSuccess && error.str().empty() &&
-                      rendered.find(
-                          "阶段一\\n\\t\\x1B[31m\\u2028\\u2029\\u202E") !=
-                          std::string::npos &&
-                      rendered.find('\x1b') == std::string::npos &&
-                      rendered.find("use --output=json") !=
-                          std::string::npos &&
-                      line_count <= 10,
-                  "table diagnostics should be safe, UTF-8 preserving, and bounded");
+    const bool ok = Expect(exit == ClientExitCode::kSuccess && error.str().empty() &&
+                               rendered.find(
+                                   "阶段一\\n\\t\\x1B[31m\\u2028\\u2029\\u202E") !=
+                                   std::string::npos &&
+                               rendered.find('\x1b') == std::string::npos &&
+                               rendered.find("--output=json") !=
+                                   std::string::npos &&
+                               line_count <= 10,
+                           "table diagnostics should be safe, UTF-8 preserving, and bounded");
+    if (!ok) {
+        std::cerr << rendered << error.str();
+    }
+    return ok;
 }
 
 bool TestWideCharacterTableAlignment() {
@@ -638,6 +662,293 @@ bool TestRpcFailure() {
                   "RPC failures should preserve stable Controller error codes");
 }
 
+bool TestShortCommandsAndOverview() {
+    bool ok = true;
+    for (const std::string name : {"get", "cancel", "wait", "share"}) {
+        ClientCommandInput input;
+        input.positional_arguments = {name, "short-id"};
+        input.compute_share = 25;
+        auto parsed = ParseClientCommand(input);
+        ok &= Expect(parsed.ok() && parsed.command->task_id == "short-id",
+                     "lookup operations should accept a positional task ID");
+        if (name == "share") {
+            ok &= Expect(parsed.ok() &&
+                             parsed.command->share_request.task_id() == "short-id",
+                         "share should send the positional ID");
+        }
+        if (name == "get") {
+            ok &= Expect(parsed.ok() && parsed.command->details,
+                         "get should expand task details");
+        }
+        input.task_id = "short-id";
+        ok &= Expect(ParseClientCommand(input).ok(),
+                     "matching positional and legacy IDs should work");
+        input.task_id = "different-id";
+        ok &= Expect(!ParseClientCommand(input).ok(),
+                     "conflicting IDs should be rejected without a mutation");
+        input.task_id.clear();
+        input.positional_arguments.push_back("extra");
+        ok &= Expect(!ParseClientCommand(input).ok(),
+                     "lookup operations must not accept excess arguments");
+    }
+
+    ClientCommandInput input;
+    input.positional_arguments = {"status"};
+    input.page_size = 5;
+    input.output_format = "table";
+    auto parsed = ParseClientCommand(input);
+    if (!Expect(parsed.ok(), "status should parse")) {
+        return false;
+    }
+    FakeControllerClient client;
+    auto *ready = client.node_list_result.response.add_nodes();
+    ready->mutable_node()->set_node_id("ready-node");
+    ready->mutable_node()->set_accepts_tasks(true);
+    ready->set_health(api::NODE_HEALTH_HEALTHY);
+    ready->mutable_node()->set_execution_model_version(1);
+    auto *cpu_device = ready->mutable_node()->add_compute_resources();
+    cpu_device->set_kind(api::COMPUTE_KIND_CPU);
+    cpu_device->set_resource_id("cpu:host");
+    auto *gpu_device = ready->mutable_node()->add_compute_resources();
+    gpu_device->set_kind(api::COMPUTE_KIND_GPU);
+    gpu_device->set_resource_id("gpu-0");
+    auto *cpu_status = ready->add_compute_resources();
+    cpu_status->set_resource_id("cpu:host");
+    cpu_status->set_health_error("CPU execution is not configured");
+    auto *gpu_status = ready->add_compute_resources();
+    gpu_status->set_resource_id("gpu-0");
+    gpu_status->set_accepts_tasks(true);
+    auto *stale = client.node_list_result.response.add_nodes();
+    *stale = *ready;
+    stale->mutable_node()->set_node_id("stale-node");
+    stale->set_health(api::NODE_HEALTH_STALE);
+    client.node_list_result.response.set_next_page_token("more-nodes");
+    client.task_list_result.response.set_next_page_token("more-tasks");
+    auto *task = client.task_list_result.response.add_tasks();
+    *task = TaskResult("running-task", api::TASK_STATE_RUNNING).task;
+    task->set_status_message("ordinary status hidden from the compact list");
+    auto *gpu = task->mutable_allocation()->add_compute_resources();
+    gpu->set_kind(api::COMPUTE_KIND_GPU);
+    gpu->set_utilization_percent(25);
+    task->mutable_allocation()->set_node_id("ready-node");
+    std::ostringstream output;
+    std::ostringstream error;
+    ok &= Expect(RunClientCommand(client, *parsed.command, output, error) ==
+                         ClientExitCode::kSuccess &&
+                     client.list_nodes_calls == 1 && client.list_tasks_calls == 1 &&
+                     client.last_nodes_request.page_size() == 5 &&
+                     client.last_tasks_request.page_size() == 5 &&
+                     output.str().find("1 ready / 2 shown (more available)") != std::string::npos &&
+                     output.str().find("1 running / 1 shown (more available)") != std::string::npos &&
+                     output.str().find("heartbeat timed out") != std::string::npos &&
+                     output.str().find("GPU=25/100") != std::string::npos &&
+                     output.str().find("CPU 0/1 ready") != std::string::npos &&
+                     output.str().find("GPU 1/1 ready") != std::string::npos &&
+                     output.str().find("GPU 0/1 ready") != std::string::npos &&
+                     output.str().find("ordinary status") == std::string::npos &&
+                     output.str().find("last heartbeat") == std::string::npos &&
+                     output.str().find("Node details") == std::string::npos &&
+                     error.str().empty(),
+                 "overview should combine compact pages without counting stale nodes as ready");
+
+    output.str({});
+    parsed.command->output_format = ClientOutputFormat::kJson;
+    ok &= Expect(RunClientCommand(client, *parsed.command, output, error) ==
+                     ClientExitCode::kSuccess,
+                 "status should support machine-readable output");
+    google::protobuf::Struct json;
+    const auto json_status = google::protobuf::util::JsonStringToMessage(output.str(), &json);
+    ok &= Expect(json_status.ok() && json.fields().count("node_inventory") == 1 &&
+                     json.fields().count("task_inventory") == 1 &&
+                     output.str().find("more-nodes") != std::string::npos &&
+                     output.str().find("more-tasks") != std::string::npos,
+                 "status JSON should be one object retaining both opaque page tokens");
+
+    client.task_list_result.call = ControllerCallStatus::Failure(1, "tasks unavailable");
+    output.str({});
+    ok &= Expect(RunClientCommand(client, *parsed.command, output, error) ==
+                         ClientExitCode::kRpcFailure &&
+                     output.str().empty(),
+                 "a second overview RPC failure must not print a partial success");
+    client.node_list_result.call = ControllerCallStatus::Failure(1, "nodes unavailable");
+    const auto calls = client.list_tasks_calls;
+    ok &= Expect(RunClientCommand(client, *parsed.command, output, error) ==
+                         ClientExitCode::kRpcFailure &&
+                     output.str().empty() &&
+                     client.list_tasks_calls == calls,
+                 "a first overview RPC failure must stop immediately");
+    input.page_token = "ambiguous-token";
+    ok &= Expect(!ParseClientCommand(input).ok(),
+                 "status must not apply one page token to two inventories");
+    return ok;
+}
+
+bool TestCompactAndDetailedTables() {
+    FakeControllerClient client;
+    auto *node = client.node_list_result.response.add_nodes();
+    node->mutable_node()->set_node_id("node-a");
+    node->mutable_node()->set_accepts_tasks(false);
+    node->set_health(api::NODE_HEALTH_HEALTHY);
+    ClientCommand command;
+    command.kind = ClientCommandKind::kNodes;
+    command.output_format = ClientOutputFormat::kTable;
+    std::ostringstream output;
+    std::ostringstream error;
+    bool ok = Expect(RunClientCommand(client, command, output, error) ==
+                             ClientExitCode::kSuccess &&
+                         output.str().find("draining") != std::string::npos &&
+                         output.str().find("REASON") != std::string::npos &&
+                         output.str().find("last heartbeat") == std::string::npos,
+                     "draining reason should be visible without detailed metadata");
+    node->set_workload_health_error("execution is unavailable");
+    output.str({});
+    ok &= Expect(RunClientCommand(client, command, output, error) ==
+                         ClientExitCode::kSuccess &&
+                     output.str().find("unhealthy") != std::string::npos &&
+                     output.str().find("execution is unavailable") != std::string::npos,
+                 "workload health errors must remain visible in the compact table");
+
+    client.fallback_get_result = TaskResult("task-a", api::TASK_STATE_FAILED);
+    auto &task = client.fallback_get_result.task;
+    task.mutable_placement()->set_node_id("node-a");
+    task.mutable_placement()->set_allocation_id("allocation-1");
+    task.mutable_placement()->add_cpu_core_ids(7);
+    task.mutable_placement()->set_memory_bytes(1'048'576);
+    task.set_status_message(std::string(600, 'x') + " diagnostic-tail exit_code=1");
+    command.kind = ClientCommandKind::kGet;
+    command.task_id = "task-a";
+    output.str({});
+    ok &= Expect(RunClientCommand(client, command, output, error) ==
+                         ClientExitCode::kSuccess &&
+                     output.str().find("Task details") != std::string::npos &&
+                     output.str().find("last allocation (released)") != std::string::npos &&
+                     output.str().find("CPU core IDs") != std::string::npos &&
+                     output.str().find("allocation-1") != std::string::npos &&
+                     output.str().find("exit_code=1") != std::string::npos &&
+                     output.str().find("diagnostic-tail") != std::string::npos,
+                 "get should show retained resources and diagnostics beyond the old three-line bound");
+    std::istringstream lines(output.str());
+    std::size_t table_width = 0;
+    for (std::string line; std::getline(lines, line);) {
+        if (line.empty() || (line.front() != '|' && line.front() != '+')) {
+            table_width = 0;
+            continue;
+        }
+        const auto width = drex::diagnostics::DisplayWidth(line);
+        if (table_width == 0) {
+            table_width = width;
+        }
+        ok &= Expect(width == table_width, "all table borders and rows should align");
+    }
+    output.setstate(std::ios::badbit);
+    ok &= Expect(RunClientCommand(client, command, output, error) ==
+                     ClientExitCode::kOutputFailure,
+                 "tables should preserve output failure exit codes");
+    return ok;
+}
+
+std::string StripColors(const std::string &text) {
+    std::string result;
+    for (std::size_t index = 0; index < text.size(); ++index) {
+        if (text[index] == '\033' && index + 1 < text.size() && text[index + 1] == '[') {
+            const auto end = text.find('m', index + 2);
+            if (end != std::string::npos) {
+                index = end;
+                continue;
+            }
+        }
+        result += text[index];
+    }
+    return result;
+}
+
+bool CheckTableGrid(const std::string &text, std::size_t maximum_width) {
+    bool ok = true;
+    std::istringstream lines(StripColors(text));
+    std::vector<std::size_t> borders;
+    for (std::string line; std::getline(lines, line);) {
+        ok &= Expect(drex::diagnostics::DisplayWidth(line) <= maximum_width,
+                     "no output line should exceed the terminal budget");
+        if (line.empty() || (line.front() != '+' && line.front() != '|')) {
+            borders.clear();
+            continue;
+        }
+        const char delimiter = line.front();
+        std::vector<std::size_t> positions;
+        for (std::size_t index = 0; index < line.size(); ++index) {
+            if (line[index] == delimiter) {
+                positions.push_back(drex::diagnostics::DisplayWidth(
+                    std::string_view(line).substr(0, index)));
+            }
+        }
+        if (borders.empty()) {
+            borders = positions;
+        }
+        ok &= Expect(positions == borders,
+                     "every vertical boundary must match the header and horizontal rules");
+    }
+    return ok;
+}
+
+bool TestAdaptiveTableAlignment() {
+    FakeControllerClient client;
+    for (const std::string id : {"short", "任务-e\u0301-👍🏽-🇨🇳",
+                                 "a-task-identifier-that-is-longer-than-thirty-two-columns",
+                                 "literal|pipe\n\t\033[31m"}) {
+        auto *task = client.task_list_result.response.add_tasks();
+        task->mutable_spec()->set_task_id(id);
+        task->set_state(api::TASK_STATE_FAILED);
+        task->mutable_placement()->set_node_id("设备节点-with-a-long-name");
+        task->set_status_message("error: " + std::string(160, 'x'));
+    }
+    ClientCommand command;
+    command.kind = ClientCommandKind::kTasks;
+    command.output_format = ClientOutputFormat::kTable;
+    bool ok = true;
+    for (const std::size_t width : {40, 60, 80, 100, 160, 240}) {
+        command.terminal_columns = width;
+        for (const bool color : {false, true}) {
+            command.rich_output = color;
+            for (const bool details : {false, true}) {
+                command.details = details;
+                std::ostringstream output;
+                std::ostringstream error;
+                ok &= Expect(RunClientCommand(client, command, output, error) ==
+                                     ClientExitCode::kSuccess &&
+                                 error.str().empty(),
+                             "tables should render at supported terminal widths");
+                ok &= CheckTableGrid(output.str(), width);
+                if (width == 240 && !details) {
+                    ok &= Expect(output.str().find(
+                                     "a-task-identifier-that-is-longer-than-thirty-two-columns") !=
+                                     std::string::npos,
+                                 "columns should grow to fit long identifiers when space permits");
+                }
+            }
+        }
+    }
+    client.task_list_result.response.clear_tasks();
+    command.terminal_columns = 40;
+    std::ostringstream empty;
+    std::ostringstream error;
+    ok &= Expect(RunClientCommand(client, command, empty, error) ==
+                     ClientExitCode::kSuccess,
+                 "empty tables should still render aligned headers");
+    ok &= CheckTableGrid(empty.str(), command.terminal_columns);
+    command.terminal_columns = 20;
+    empty.str({});
+    ok &= Expect(RunClientCommand(client, command, empty, error) ==
+                         ClientExitCode::kOutputFailure &&
+                     empty.str().empty() &&
+                     error.str().find("--output=json") != std::string::npos,
+                 "unsupported tiny terminals should not print broken tables");
+    command.output_format = ClientOutputFormat::kJson;
+    ok &= Expect(RunClientCommand(client, command, empty, error) ==
+                     ClientExitCode::kSuccess,
+                 "JSON must remain usable at every terminal width");
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -645,7 +956,8 @@ int main() {
         TestRuntimeShareCommand() && TestParsingFailures() &&
         TestPoolStatusCommands() && TestDiagnosticTextPresentation() &&
         TestWideCharacterTableAlignment() && TestLookupCancelAndWait() &&
-        TestRpcFailure()) {
+        TestRpcFailure() && TestShortCommandsAndOverview() &&
+        TestCompactAndDetailedTables() && TestAdaptiveTableAlignment()) {
         std::cout << "client_command_test: PASS\n";
         return 0;
     }

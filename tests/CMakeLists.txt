@@ -53,6 +53,8 @@ add_test(
         "runs on one DReX device node"
         $<TARGET_FILE:drex_client>
         "controls tasks through the bRPC Controller"
+        $<TARGET_FILE:drex_cli>
+        "controls tasks through the bRPC Controller"
 )
 set_tests_properties(command_help_test PROPERTIES TIMEOUT 5 LABELS "integration;cli")
 
@@ -266,6 +268,18 @@ drex_enable_static_analysis(client_command_test)
 
 add_test(NAME client_command_test COMMAND client_command_test)
 set_tests_properties(client_command_test PROPERTIES TIMEOUT 15 LABELS "unit;tsan")
+
+add_executable(client_config_test client_config_test.cc)
+target_link_libraries(client_config_test PRIVATE
+    project_options project_warnings drex::client_control)
+drex_enable_static_analysis(client_config_test)
+add_test(NAME client_config_test COMMAND client_config_test)
+set_tests_properties(client_config_test PROPERTIES TIMEOUT 5 LABELS "unit;tsan")
+
+add_test(NAME client_cli_test COMMAND bash
+    ${CMAKE_CURRENT_SOURCE_DIR}/client_cli_test.sh
+    $<TARGET_FILE:drex_cli> $<TARGET_FILE:drex_client>)
+set_tests_properties(client_cli_test PROPERTIES TIMEOUT 10 LABELS "integration;cli")
 
 add_executable(client_controller_client_test
     client_controller_client_test.cc

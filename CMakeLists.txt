@@ -57,6 +57,7 @@ install(
         drex_controller
         drex_agent
         drex_client
+        drex_cli
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
 )
 install(
