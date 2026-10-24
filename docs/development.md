@@ -157,6 +157,13 @@ path. Use a stable absolute prefix and install the target host's system
 dependencies before starting any DReX process. Service management remains an
 operator deployment choice; DReX does not install a system service.
 
+GPU nodes can opt into a pinned XSched build with
+`./scripts/build_deps.sh --with-xsched=cuda`, bundle that runtime using
+`-DDREX_BUNDLE_XSCHED=ON`, and launch it together with the Agent through
+`drex-node --config=node.json`. CPU-only installations do not need XSched.
+See [Node Deployment](node-deployment.md) for configuration, prerequisites,
+ownership, and shutdown behavior. The launcher requires Python 3.10 or newer.
+
 ## Script conventions
 
 Executable scripts use lower `snake_case` names, with action-oriented names for

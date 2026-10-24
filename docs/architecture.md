@@ -275,7 +275,10 @@ structural validation does not authenticate who sent the allocation; the
 future authenticated control channel must enforce Controller identity at its
 transport boundary. The transparent CUDA UP adapter converts a validated
 logical share into a structured, weighted XSched launch environment without
-adding XSched as a source or build dependency. The local process executor
+adding XSched to the first-party compile/link graph. An optional pinned
+bootstrap and foreground node launcher package and supervise the external
+runtime without changing this boundary; see [Node Deployment](node-deployment.md).
+The local process executor
 applies this configuration to child processes and fences runtime share changes
 by task, allocation, lease generation, resource, and update revision. See
 [Node Scheduling Backends](scheduling-backends.md).

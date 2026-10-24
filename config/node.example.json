@@ -1,0 +1,18 @@
+{
+  "agent": {
+    "controller_address": "127.0.0.1:8070",
+    "node_id": "gpu-node-1",
+    "listen_address": "127.0.0.1:8063",
+    "advertise_address": "127.0.0.1:8063",
+    "enable_task_execution": true,
+    "workspace_root": "./workspaces",
+    "executable_root": "./bin",
+    "state_directory": "./state"
+  },
+  "xsched": {
+    "mode": "managed",
+    "port": 50000,
+    "startup_timeout_seconds": 15,
+    "allow_remote_listener": false
+  }
+}

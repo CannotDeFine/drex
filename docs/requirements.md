@@ -154,7 +154,8 @@ failure reporting, and legacy CLI spellings require deterministic tests.
 11. cgroup v2 CPU, memory, descendant, and PID resource enforcement.
 12. Repeatable two-Agent CPU execution, failure, and replacement acceptance.
 13. Opt-in XSched CUDA UP Agent composition, capability disclosure, and
-    node-server readiness.
+    node-server readiness, with pinned optional runtime packaging and a
+    configuration-driven foreground launcher for managed or external xserver.
 14. Revisioned runtime compute-share updates with conservative Controller
     accounting and XQueue reconciliation.
 15. Authentication, workload credentials, and accelerator device isolation.

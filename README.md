@@ -54,7 +54,8 @@ DReX follows a Controller-Agent-Client architecture:
 - Optional per-task CPU-utilization limits enforced by cgroup v2 bandwidth
   control.
 - Linux CPU and NVIDIA GPU discovery, plus a DReX-owned adapter boundary for
-  optional node schedulers such as XSched.
+  optional node schedulers such as XSched, with an opt-in
+  [combined node deployment](docs/node-deployment.md) workflow.
 - A unified development gate covering formatting, tests, sanitizers, static
   analysis, repository policy, and CUDA source validation.
 

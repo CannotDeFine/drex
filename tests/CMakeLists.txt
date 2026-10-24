@@ -2,6 +2,14 @@ add_test(NAME cuda_check_script_test
     COMMAND python3 -B ${CMAKE_CURRENT_SOURCE_DIR}/cuda_check_script_test.py)
 set_tests_properties(cuda_check_script_test PROPERTIES TIMEOUT 10 LABELS "unit;repository;tsan")
 
+add_test(NAME node_runtime_test
+    COMMAND python3 -B ${CMAKE_CURRENT_SOURCE_DIR}/node_runtime_test.py)
+set_tests_properties(node_runtime_test PROPERTIES TIMEOUT 30 LABELS "integration;deployment")
+
+add_test(NAME xsched_build_test
+    COMMAND python3 -B ${CMAKE_CURRENT_SOURCE_DIR}/xsched_build_test.py)
+set_tests_properties(xsched_build_test PROPERTIES TIMEOUT 10 LABELS "unit;repository;tsan")
+
 add_test(
     NAME console_ui_test
     COMMAND

@@ -118,8 +118,10 @@ behavior, and explicitly set compute, memory, and device isolation to `false`.
 
 XSched remains an external runtime, not a mandatory DReX compile/link dependency. The
 adapter uses DReX types and the stable environment contract, so standard DReX
-builds do not need XSched headers or libraries. A CUDA device node that enables
-this backend must separately provide:
+builds do not need XSched headers or libraries. The optional pinned bootstrap,
+runtime packaging, and foreground launcher are described in
+[Node Deployment](node-deployment.md). A CUDA device node that enables
+this backend must provide, either through that workflow or an external install:
 
 1. an installed `libshimcuda.so` with both `libcuda.so` and `libcuda.so.1`
    resolving to that shim;

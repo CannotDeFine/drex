@@ -71,7 +71,8 @@ executor.
 ### Opt-in XSched CUDA UP backend
 
 A GPU node can independently enable the DReX-owned XSched CUDA UP adapter. XSched
-remains an optional external runtime and is not linked into first-party code.
+remains an optional external runtime, built separately or through the optional
+DReX bootstrap and foreground launcher; it is not linked into first-party code.
 The backend name is deliberately policy-specific; the former ambiguous
 `xsched-cuda` configuration is rejected instead of silently selecting a policy.
 

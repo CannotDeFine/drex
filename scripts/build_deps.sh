@@ -16,6 +16,27 @@ readonly DREX_DEPS_PREFIX DREX_JOBS DREX_CMAKE_POLICY_VERSION_MINIMUM
 # shellcheck source=scripts/lib/console.sh
 source "$DREX_ROOT/scripts/lib/console.sh"
 
+DREX_WITH_XSCHED=false
+DREX_XSCHED_ONLY=false
+for argument in "$@"; do
+    case "$argument" in
+    --with-xsched=cuda) DREX_WITH_XSCHED=true ;;
+    --xsched-only) DREX_XSCHED_ONLY=true ;;
+    --help)
+        printf '%s\n' \
+            'Usage: scripts/build_deps.sh [--with-xsched=cuda] [--xsched-only]' \
+            'Build pinned dependencies; --xsched-only skips the bRPC toolchain.' \
+            'XSched requires a C++20 compiler and CUDA Toolkit.'
+        exit 0
+        ;;
+    *) drex_ui_error "unknown argument: $argument"; exit 2 ;;
+    esac
+done
+if $DREX_XSCHED_ONLY && ! $DREX_WITH_XSCHED; then
+    drex_ui_error '--xsched-only requires --with-xsched=cuda'
+    exit 2
+fi
+
 if [[ ! "$DREX_JOBS" =~ ^[1-9][0-9]*$ ]]; then
     drex_ui_error "DREX_JOBS must be a positive integer"
     exit 2
@@ -87,7 +108,20 @@ configure_build_install() {
 }
 
 drex_ui_enable_error_trap
-drex_ui_banner "DEPENDENCY BOOTSTRAP" "Pinned bRPC Control-Plane Toolchain"
+drex_ui_banner "DEPENDENCY BOOTSTRAP" "Pinned Runtime Dependencies"
+
+build_xsched() {
+    drex_ui_section "DEPENDENCY" "XSched CUDA runtime"
+    drex_ui_run python3 "$DREX_ROOT/scripts/lib/build_xsched.py" \
+        --root "$DREX_ROOT" --prefix "$DREX_DEPS_PREFIX" --jobs "$DREX_JOBS"
+    drex_ui_pass
+}
+
+if $DREX_XSCHED_ONLY; then
+    build_xsched
+    drex_ui_complete "READY" "Pinned XSched runtime installed successfully."
+    exit 0
+fi
 
 drex_ui_section "WORKSPACE" "prepare isolated prefix"
 mkdir -p "$DREX_DEPS_BUILD_DIR" "$DREX_DEPS_PREFIX"
@@ -147,6 +181,10 @@ configure_build_install \
     -DProtobuf_INCLUDE_DIR="$DREX_DEPS_PREFIX/include" \
     -DProtobuf_LIBRARIES="$DREX_DEPS_PREFIX/lib/libprotobuf.so" \
     -DProtobuf_PROTOC_EXECUTABLE="$DREX_DEPS_PREFIX/bin/protoc"
+
+if $DREX_WITH_XSCHED; then
+    build_xsched
+fi
 
 drex_ui_note "PREFIX" "$DREX_DEPS_PREFIX"
 drex_ui_complete "READY" "Pinned dependencies installed successfully."
