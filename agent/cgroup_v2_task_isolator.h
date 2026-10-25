@@ -50,6 +50,9 @@ struct CgroupV2TaskIsolatorCreateResult;
 
 class CgroupV2TaskIsolator final : public TaskIsolator {
   public:
+    // Probe an exclusively delegated cgroup v2 subtree and clean stale task
+    // groups before admission. This mutates only the supplied subtree and fails
+    // closed when delegation, control-file access, or attachment is unavailable.
     static CgroupV2TaskIsolatorCreateResult Create(
         CgroupV2TaskIsolatorOptions options);
 
@@ -63,6 +66,7 @@ class CgroupV2TaskIsolator final : public TaskIsolator {
     [[nodiscard]] const std::vector<std::uint32_t> &available_cpu_ids() const;
     [[nodiscard]] std::uint64_t delegated_memory_bytes() const;
     [[nodiscard]] const std::filesystem::path &root() const;
+    // CPU-time caps additionally require the optional delegated cpu controller.
     [[nodiscard]] bool supports_cpu_utilization() const;
 
   private:

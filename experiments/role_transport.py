@@ -18,11 +18,13 @@ RESERVED = {"control", "topology.json", "transport-error.txt"}
 
 
 class Channel:
+    """Bounded JSON framing over experiment-owned streams, not a runtime RPC."""
     def __init__(self, reader, writer, timeout=90):
         self.reader, self.writer, self.timeout = reader, writer, timeout
         self.pending = bytearray()
 
     def send(self, value):
+        """Flush one bounded JSON frame; never serialize non-finite measurements."""
         data = json.dumps(value, allow_nan=False, ensure_ascii=True).encode() + b"\n"
         if len(data) > MAX_MESSAGE:
             raise ValueError("role message exceeds the size limit")
@@ -30,6 +32,7 @@ class Channel:
         self.writer.flush()
 
     def receive(self):
+        """Read one frame before the deadline, retaining bytes for the next frame."""
         deadline = time.monotonic() + self.timeout
         with selectors.DefaultSelector() as selector:
             selector.register(self.reader, selectors.EVENT_READ)
@@ -54,6 +57,7 @@ class Channel:
 
 
 class DeviceSession:
+    """Device-side experiment helper that delegates task APIs to control."""
     def __init__(self, channel, plan):
         self.channel, self.plan, self.run = channel, plan, None
         self.results = Path(plan["device_results"])
@@ -65,6 +69,7 @@ class DeviceSession:
         self.channel.send({"kind": "heartbeat"})
 
     def client(self, action, args, table=False):
+        """Ask control to run a public Client command; propagate its failure."""
         self.channel.send({"kind": "client", "action": action, "args": list(args), "table": table})
         response = self.channel.receive()
         if response.get("kind") != "client-result":
@@ -74,6 +79,7 @@ class DeviceSession:
         return response["value"]
 
     def publish(self):
+        """Stream bounded regular-file evidence, rejecting symlinks and excess data."""
         if self.run is None:
             return
         total, count = 0, 0

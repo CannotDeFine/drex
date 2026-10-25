@@ -48,6 +48,8 @@ struct AssignedComputeResource {
 
 class NodeAllocationValidator;
 
+// Only NodeAllocationValidator constructs this lease-fenced capability value.
+// It authorizes preparation for the validated allocation, not global placement.
 class ValidatedSchedulingRequest {
   public:
     ValidatedSchedulingRequest(const ValidatedSchedulingRequest &) = default;
@@ -124,6 +126,7 @@ class SchedulingPreparationResult {
     [[nodiscard]] const std::optional<SchedulingLaunchConfig> &launch_config()
         const;
     [[nodiscard]] const std::string &error() const;
+    // Consume a successful result; callers must check ok() before moving it.
     [[nodiscard]] SchedulingLaunchConfig TakeLaunchConfig() &&;
 
     static SchedulingPreparationResult Success(SchedulingLaunchConfig launch_config);
@@ -139,6 +142,9 @@ class SchedulingPreparationResult {
     std::string error_;
 };
 
+// DReX-owned boundary around a node-local scheduler. Launch/share/cleanup calls
+// may overlap health probes, so implementations must synchronize shared state.
+// No method may change Controller accounting or treat weights as isolation.
 class SchedulingBackend {
   public:
     virtual ~SchedulingBackend() = default;
@@ -152,12 +158,21 @@ class SchedulingBackend {
     // background health monitor. It converts probe exceptions into a cached
     // failure so command and status paths observe the same readiness state.
     [[nodiscard]] std::string RefreshReadiness();
+    // Return cached readiness without backend I/O; empty means ready.
     [[nodiscard]] std::string ReadinessError() const;
+    // Build a per-workload environment without mutating the Agent environment.
+    // Unavailable is retryable; a static invalid request is a rejection.
     [[nodiscard]] virtual SchedulingPreparationResult Prepare(const ValidatedSchedulingRequest &request) const = 0;
+    // Track only successfully launched workloads; late-created queues may need
+    // reconciliation by later readiness probes or runtime-share requests.
     virtual void TrackRuntimeWorkload(
         const SchedulingRuntimeWorkload &workload) const;
+    // Forget backend bookkeeping after workload cleanup; exceptions are retried
+    // by the executor rather than releasing unconfirmed local ownership.
     virtual void ForgetRuntimeWorkload(
         std::string_view allocation_id) const;
+    // Apply a revisioned desired share to the tracked allocation. Retryable
+    // unavailability must not be confused with permanent rejection.
     [[nodiscard]] virtual SchedulingRuntimeUpdateResult UpdateRuntimeShare(
         const SchedulingRuntimeUpdate &update) const;
 

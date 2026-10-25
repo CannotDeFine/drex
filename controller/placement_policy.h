@@ -25,6 +25,8 @@ class PlacementPolicy {
     // The candidate has passed all hard resource requirements. The current
     // selection is null for the first feasible candidate. Implementations may
     // stop scanning once no later candidate can improve the decision.
+    // Calls run outside the Controller state lock and may be concurrent;
+    // implementations must be immutable or synchronize their own state.
     [[nodiscard]] virtual PlacementDecision Consider(
         const TaskSpec &task, const PlacementCandidate &candidate,
         const PlacementCandidate *current) const = 0;

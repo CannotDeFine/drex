@@ -64,10 +64,14 @@ struct AcknowledgementClaim {
     std::optional<NodeCommand> command;
 };
 
+// Thread-safe, in-memory at-least-once delivery with bounded duplicate history.
+// The service must validate Agent ownership before polling: Poll rebinds pending
+// commands to that validated session. This queue does not authorize sessions.
 class NodeCommandQueue {
   public:
     explicit NodeCommandQueue(std::size_t max_completed_commands = 4'096);
 
+    // Deduplicate by allocation identity; cancellation supersedes queued launch.
     void EnqueueLaunch(const Allocation &allocation, const ProcessSpec &process,
                        const std::string &agent_instance_id);
     void EnqueueCancel(const Allocation &allocation, const std::string &agent_instance_id);
@@ -76,15 +80,20 @@ class NodeCommandQueue {
         const TaskComputeShareUpdate &update,
         const std::string &agent_instance_id);
 
+    // Wait at most wait_timeout, returning copies without consuming commands.
+    // Unacknowledged commands remain eligible for delivery on later polls.
     [[nodiscard]] std::vector<NodeCommand> Poll(const NodeCommandTarget &target,
                                                 std::size_t max_commands,
                                                 std::chrono::milliseconds wait_timeout);
 
+    // Claim once before changing resource state. Complete the claim after the
+    // state transition, or release it on failure so delivery can be retried.
     [[nodiscard]] AcknowledgementClaim ClaimAcknowledgement(
         const NodeCommandAcknowledgement &acknowledgement);
     void CompleteAcknowledgement(const std::string &command_id,
                                  NodeCommandOutcome outcome);
     void ReleaseAcknowledgement(const std::string &command_id);
+    // Forget an obsolete command without treating it as successfully executed.
     void Discard(const std::string &command_id);
 
     struct Snapshot {

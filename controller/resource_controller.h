@@ -244,45 +244,73 @@ struct TaskComputeShareUpdateResult {
     bool command_required{false};
 };
 
+// In-memory authority for membership, task state, and resource accounting.
+// Public operations synchronize their own state; returned snapshots are copies.
+// TimePoint arguments use the caller's monotonic clock, never wall-clock time.
 class ResourceController {
   public:
     explicit ResourceController(
         std::size_t max_terminal_tasks = 4'096,
         std::shared_ptr<const PlacementPolicy> placement_policy = {});
 
+    // Re-registration is idempotent for the same session and inventory. A new
+    // session cannot replace a healthy owner or invalidate active allocations.
     Status RegisterNode(const NodeDescriptor &node, const std::string &agent_instance_id,
                         std::uint64_t heartbeat_generation, TimePoint now,
                         std::string workload_health_error = {},
                         std::vector<resource::ComputeResourceStatus> device_status = {});
+    // Refresh health without replacing inventory. Reject foreign sessions and
+    // regressing heartbeat generations; admission may change independently.
     Status Heartbeat(const std::string &node_id, const std::string &agent_instance_id,
                      std::uint64_t heartbeat_generation, TimePoint now,
                      std::optional<bool> accepts_tasks = std::nullopt,
                      std::string workload_health_error = {},
                      std::vector<resource::ComputeResourceStatus> device_status = {});
+    // Command polling and acknowledgements require the current healthy owner.
     [[nodiscard]] Status ValidateAgentSession(const std::string &node_id,
                                               const std::string &agent_instance_id) const;
+    // Mark timed-out nodes stale; retain their inventory and reservations.
     std::size_t MarkStaleNodes(TimePoint now, std::chrono::milliseconds heartbeat_timeout);
 
+    // Validate and retain a pending task without reserving capacity or launching
+    // it. An existing ID returns AlreadyExists; the RPC layer checks replay
+    // equivalence rather than replacing an existing specification here.
     Status SubmitTask(
         const TaskSpec &task,
         std::chrono::milliseconds lease_duration = std::chrono::milliseconds(30'000));
+    // Evaluate placement outside the state lock, then revalidate and reserve
+    // atomically. Failure leaves the task pending rather than overcommitting.
     AllocationResult Allocate(const std::string &task_id, std::chrono::milliseconds lease_duration, TimePoint now);
+    // Extend only the matching, still-active lease generation.
     LeaseResult RenewLease(const std::string &task_id, std::uint64_t generation, std::chrono::milliseconds lease_duration, TimePoint now);
+    // Apply a legal generation-fenced transition. Terminal transitions release
+    // the active reservation and retain placement for later inspection.
     Status ReportTaskState(const std::string &task_id, std::uint64_t generation, TaskState state, TimePoint now, std::string message = {});
+    // Pending work can finish immediately; active work enters cancellation and
+    // keeps its reservation until acknowledgement or lease expiry.
     Status CancelTask(TaskCancellationRequest request);
+    // Stage a revisioned desired share. Reserve increases before delivery and
+    // retain the previous reservation for decreases until acknowledgement.
     TaskComputeShareUpdateResult StageTaskComputeShareUpdate(
         const TaskComputeShareUpdateRequest &request, TimePoint now);
+    // Commit or roll back the staged reservation using the Agent's outcome.
+    // Matching repeated outcomes are idempotent; conflicting revisions fail.
     Status ResolveTaskComputeShareUpdate(
         const std::string &task_id, const std::string &allocation_id,
         std::uint64_t revision, bool applied, TimePoint now,
         std::string message = {});
+    // Finish expired allocations and release capacity, independently of node health.
     std::size_t ExpireLeases(TimePoint now);
+    // Bound terminal history without removing tasks still referenced by commands.
     void PruneTerminalTasks(const std::set<std::string> &protected_task_ids = {});
 
     [[nodiscard]] std::optional<NodeSnapshot> GetNode(const std::string &node_id) const;
+    // Pages are ordered by ID and start strictly after after_node_id. Each
+    // call is a snapshot, not a transaction spanning subsequent page requests.
     [[nodiscard]] NodeSnapshotPage ListNodesPage(
         std::string_view after_node_id, std::size_t page_size) const;
     [[nodiscard]] std::optional<TaskSnapshot> GetTask(const std::string &task_id) const;
+    // Same exclusive-cursor semantics as ListNodesPage, ordered by task ID.
     [[nodiscard]] TaskSnapshotPage ListTasksPage(
         std::string_view after_task_id, std::size_t page_size) const;
 

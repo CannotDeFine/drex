@@ -15,8 +15,13 @@ struct ClientTableOptions {
     std::size_t maximum_width{100};
 };
 
+// Serialize machine-readable protobuf JSON. False reports serialization/output
+// failure through error; presentation helpers never make RPCs or mutate records.
 bool PrintMessage(const google::protobuf::Message &message,
                   std::ostream &output, std::string *error);
+// Render adaptive terminal tables using display columns rather than byte counts.
+// Escape untrusted text, wrap bounded cells, and direct overflow to JSON/details.
+// Terminals too narrow for the headings fail explicitly rather than misaligning.
 bool PrintNodesTable(const ::drex::control::v1::ListNodesResponse &response,
                      const ClientTableOptions &options, std::ostream &output,
                      std::string *error);

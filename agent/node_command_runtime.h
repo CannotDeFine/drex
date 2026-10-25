@@ -37,13 +37,15 @@ class NodeCommandExecutor {
   public:
     virtual ~NodeCommandExecutor() = default;
 
-    // Implementations must make both operations idempotent by allocation ID
+    // Implementations must make launch/cancel idempotent by allocation ID
     // and lease generation because delivery is at least once. A production
     // executor must also persist or reconcile this identity across restarts.
     [[nodiscard]] virtual CommandExecutionResult Launch(
         const ::drex::control::v1::LaunchTaskCommand &launch) = 0;
     [[nodiscard]] virtual CommandExecutionResult Cancel(
         const ::drex::control::v1::CancelTaskCommand &cancellation) = 0;
+    // Runtime updates additionally fence by revision; identical retries must
+    // not change the already applied outcome. Unsupported backends reject them.
     [[nodiscard]] virtual CommandExecutionResult UpdateComputeShare(
         const ::drex::control::v1::UpdateTaskComputeShareCommand &update) {
         (void)update;
@@ -71,12 +73,16 @@ struct NodeCommandProcessorOptions {
     std::uint32_t poll_wait_timeout_ms{1'000};
 };
 
+// Single-threaded command consumer. Retains completed execution results across
+// acknowledgement failures, avoiding repeated local side effects on retry.
 class NodeCommandProcessor {
   public:
     NodeCommandProcessor(NodeCommandProcessorOptions options,
                          ControllerClient &controller_client,
                          NodeCommandExecutor &executor);
 
+    // Poll, validate, execute, and acknowledge one batch. RetryLater commands
+    // remain unacknowledged and do not prevent independent commands proceeding.
     [[nodiscard]] NodeCommandStepResult Step();
 
   private:
@@ -122,6 +128,8 @@ struct NodeCommandRuntimeOptions {
 
 using NodeCommandStepObserver = std::function<void(const NodeCommandStepResult &)>;
 
+// Owns the processor's retry loop. Dependencies are borrowed; observer callbacks
+// run on this worker and must not call Stop or throw out of the callback.
 class NodeCommandRuntime {
   public:
     NodeCommandRuntime(NodeCommandProcessor &processor,
@@ -132,7 +140,9 @@ class NodeCommandRuntime {
     NodeCommandRuntime(const NodeCommandRuntime &) = delete;
     NodeCommandRuntime &operator=(const NodeCommandRuntime &) = delete;
 
+    // Start a worker with positive intervals; false reports invalid/running state.
     [[nodiscard]] bool Start();
+    // Join the worker; an in-flight poll may finish before shutdown returns.
     void Stop();
     [[nodiscard]] NodeCommandRuntimeSnapshot Snapshot() const;
 

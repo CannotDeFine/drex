@@ -43,12 +43,17 @@ struct AgentRuntimeSnapshot {
 using AgentStepObserver = std::function<void(const AgentStepResult &)>;
 using AgentAdmissionSource = std::function<AgentAdmissionStatus()>;
 
+// Single-threaded registration/heartbeat state machine. Serialize Step calls;
+// AgentRuntime provides its worker loop. The Controller client is borrowed.
 class AgentSession {
   public:
     AgentSession(resource::NodeDescriptor inventory, std::string agent_instance_id,
                  ControllerClient &controller_client,
                  AgentAdmissionSource admission_source = {});
 
+    // Perform one RPC, registering or sending the next heartbeat. Its timeout
+    // is owned by the supplied Controller client.
+    // Failed calls retain retryable state rather than inventing remote success.
     [[nodiscard]] AgentStepResult Step();
     [[nodiscard]] bool registered() const;
     [[nodiscard]] std::uint64_t heartbeat_generation() const;
@@ -70,6 +75,9 @@ struct AgentRuntimeOptions {
     std::chrono::milliseconds retry_interval{1'000};
 };
 
+// Owns one session worker; session and observer dependencies must remain valid
+// until Stop/destruction returns. Observers run on the worker, not the caller.
+// They must not throw or invoke lifecycle methods on this runtime.
 class AgentRuntime {
   public:
     AgentRuntime(AgentSession &session, AgentRuntimeOptions options = {}, AgentStepObserver observer = {});
@@ -78,8 +86,11 @@ class AgentRuntime {
     AgentRuntime(const AgentRuntime &) = delete;
     AgentRuntime &operator=(const AgentRuntime &) = delete;
 
+    // Reject invalid intervals or an already running worker.
     [[nodiscard]] bool Start();
+    // Join from the owning thread, never from the worker's observer callback.
     void Stop();
+    // Return a synchronized copy without issuing an RPC.
     [[nodiscard]] AgentRuntimeSnapshot Snapshot() const;
 
   private:

@@ -28,11 +28,14 @@ struct ProviderResult {
     static ProviderResult Failure(std::string error);
 };
 
+// Read-only discovery boundary for optional device/runtime integrations.
+// Providers return inventory or a diagnostic, never create allocations.
 class ResourceProvider {
   public:
     virtual ~ResourceProvider() = default;
 
     [[nodiscard]] virtual std::string_view Name() const = 0;
+    // Discover a self-consistent provider snapshot; do not mutate host settings.
     [[nodiscard]] virtual ProviderResult Discover() const = 0;
 };
 

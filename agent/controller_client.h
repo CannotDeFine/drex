@@ -77,6 +77,9 @@ struct AgentHeartbeat {
     AgentAdmissionStatus admission;
 };
 
+// Agent's outbound control-plane boundary. Callers may invoke registration,
+// command polling, reporting, and lease renewal from different worker threads;
+// production implementations must support that concurrency.
 class ControllerClient {
   public:
     virtual ~ControllerClient() = default;
@@ -104,6 +107,8 @@ struct BrpcControllerClientOptions {
     std::string rpc_transport{"tcp"};
 };
 
+// Owns a reusable bRPC channel with per-call Controllers and deadlines. ready()
+// validates local setup only; it does not imply connectivity or negotiated RDMA.
 class BrpcControllerClient final : public ControllerClient {
   public:
     explicit BrpcControllerClient(const BrpcControllerClientOptions &options);

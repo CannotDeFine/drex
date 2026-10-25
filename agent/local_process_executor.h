@@ -62,24 +62,33 @@ struct LocalProcessExecutorSnapshot {
     bool accelerator_cleanup_blocked{false};
 };
 
+// Validates allocation identity and paths, launches shell-free children, and
+// owns their reaper. Borrowed backend/isolator dependencies must outlive it.
+// CPU tasks use isolation domains; GPU-only tasks use trusted process groups.
 class LocalProcessExecutor final : public NodeCommandExecutor,
                                    public TaskLeaseTracker {
   public:
     LocalProcessExecutor(resource::NodeDescriptor inventory,
                          LocalProcessExecutorOptions options);
+    // Stops owned workloads and joins the reaper; shutdown can wait for cleanup.
     ~LocalProcessExecutor() override;
 
     LocalProcessExecutor(const LocalProcessExecutor &) = delete;
     LocalProcessExecutor &operator=(const LocalProcessExecutor &) = delete;
 
+    // Duplicate allocation/generation delivery does not create another process.
+    // Retryable backend failures leave the launch unacknowledged for redelivery.
     [[nodiscard]] CommandExecutionResult Launch(
         const ::drex::control::v1::LaunchTaskCommand &launch) override;
+    // Request termination without reporting completion before descendant cleanup.
     [[nodiscard]] CommandExecutionResult Cancel(
         const ::drex::control::v1::CancelTaskCommand &cancellation) override;
     [[nodiscard]] CommandExecutionResult UpdateComputeShare(
         const ::drex::control::v1::UpdateTaskComputeShareCommand &update) override;
     [[nodiscard]] LocalProcessExecutorSnapshot Snapshot() const;
     [[nodiscard]] std::vector<TrackedTaskLease> ActiveLeases() const override;
+    // Update the monotonic deadline only if task/allocation/generation still
+    // identify the running workload. A stale response must not extend its lease.
     bool ApplyLeaseRenewal(
         const TrackedTaskLease &lease,
         std::chrono::milliseconds remaining_duration) override;

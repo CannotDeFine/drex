@@ -34,6 +34,8 @@ struct TaskListCallResult {
     ::drex::control::v1::ListTasksResponse response;
 };
 
+// Client-to-Controller API only; implementations never contact Agents directly.
+// Results separate RPC/application failure from the returned protobuf payload.
 class ControllerClient {
   public:
     virtual ~ControllerClient() = default;
@@ -57,6 +59,8 @@ struct BrpcControllerClientOptions {
     std::string rpc_transport{"tcp"};
 };
 
+// Owns its bRPC channel and configured transport policy. Construction configures
+// the channel but ready() is not proof of reachability or RDMA negotiation.
 class BrpcControllerClient final : public ControllerClient {
   public:
     explicit BrpcControllerClient(const BrpcControllerClientOptions &options);

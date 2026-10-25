@@ -26,7 +26,11 @@ class InventoryCollector {
   public:
     InventoryCollector(std::string node_id, std::string endpoint);
 
+    // Transfer ownership before Collect; do not register providers concurrently
+    // with collection. Optional failures become warnings, required failures abort.
     void AddProvider(std::unique_ptr<ResourceProvider> provider, ProviderFailurePolicy failure_policy);
+    // Merge snapshots atomically: invalid or conflicting provider inventory
+    // cannot leave a partially valid NodeDescriptor in the result.
     [[nodiscard]] InventoryCollectionResult Collect() const;
 
   private:

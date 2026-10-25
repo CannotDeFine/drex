@@ -90,8 +90,13 @@ enum class ClientExitCode : int {
     kOutputFailure = 5,
 };
 
+// Pure validation/normalization without RPCs. Executable and working-directory
+// paths remain Agent-host paths; this function must not resolve them locally.
 [[nodiscard]] ClientCommandParseResult ParseClientCommand(
     const ClientCommandInput &input);
+// Execute through the supplied Controller API, writing data to output and
+// diagnostics to error. Wait commands poll until terminal state or timeout;
+// a local timeout does not cancel the remote task.
 [[nodiscard]] ClientExitCode RunClientCommand(ControllerClient &client,
                                               const ClientCommand &command,
                                               std::ostream &output,

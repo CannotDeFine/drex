@@ -21,6 +21,8 @@ struct SchedulingBackendHealthMonitorOptions {
     std::chrono::milliseconds check_interval{1'000};
 };
 
+// Owns periodic blocking readiness probes. The borrowed backend must outlive
+// the monitor; command and status paths consume cached snapshots instead.
 class SchedulingBackendHealthMonitor {
   public:
     SchedulingBackendHealthMonitor(
@@ -33,7 +35,10 @@ class SchedulingBackendHealthMonitor {
     SchedulingBackendHealthMonitor &operator=(
         const SchedulingBackendHealthMonitor &) = delete;
 
+    // Perform an initial probe before starting the worker. A failed probe marks
+    // the backend unready but does not by itself prevent the retry loop starting.
     [[nodiscard]] bool Start();
+    // Join the worker; an active backend probe must return before this finishes.
     void Stop();
     [[nodiscard]] SchedulingBackendHealthSnapshot Snapshot() const;
 

@@ -67,6 +67,7 @@ def lock_path() -> Path:
 
 
 def load_config(path: Path) -> dict:
+    """Validate node JSON and resolve local paths relative to its configuration."""
     path = path.resolve()
     data = object_keys(json.loads(path.read_text(), object_pairs_hook=unique_object),
                        {"agent_binary", "agent", "xsched"}, "node")
@@ -123,6 +124,7 @@ def load_config(path: Path) -> dict:
 
 
 def validate_files(config: dict) -> None:
+    """Check runtime artifacts and provenance without launching either process."""
     binary = Path(config["agent"][0])
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise ValueError(f"Agent executable is unavailable: {binary}")
@@ -163,6 +165,7 @@ def domain_lock_name() -> str:
 
 @contextmanager
 def managed_guard(port: int):
+    """Hold exclusive launcher ownership without deleting existing IPC state."""
     # Abstract sockets cannot be redirected through a filesystem symlink and
     # serialize DReX launchers across users in the same network namespace.
     with socket.socket(socket.AF_UNIX) as guard:
@@ -220,6 +223,7 @@ def stop_process(process: subprocess.Popen | None, sig: int, name: str) -> None:
 
 
 def supervise(config: dict) -> int:
+    """Run owned processes in the foreground and stop the Agent before XSched."""
     stopping = False
 
     def request_stop(_signum, _frame):

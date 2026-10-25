@@ -20,11 +20,14 @@ struct TrackedTaskLease {
     std::chrono::milliseconds remaining_duration{0};
 };
 
+// Shared with the lease worker: implementations must synchronize snapshots
+// and renewal application with workload exit/cancellation.
 class TaskLeaseTracker {
   public:
     virtual ~TaskLeaseTracker() = default;
 
     [[nodiscard]] virtual std::vector<TrackedTaskLease> ActiveLeases() const = 0;
+    // Reject renewals for an allocation that changed after ActiveLeases.
     virtual bool ApplyLeaseRenewal(
         const TrackedTaskLease &lease,
         std::chrono::milliseconds remaining_duration) = 0;
@@ -51,6 +54,9 @@ struct TaskLeaseRuntimeSnapshot {
     std::string last_error;
 };
 
+// Renews near-expiry leases using relative durations and a borrowed tracker.
+// Controller/tracker dependencies must outlive the worker. Failed RPCs never
+// grant speculative extra execution time to a local workload.
 class TaskLeaseRuntime {
   public:
     TaskLeaseRuntime(ControllerClient &controller_client,
@@ -61,8 +67,10 @@ class TaskLeaseRuntime {
     TaskLeaseRuntime(const TaskLeaseRuntime &) = delete;
     TaskLeaseRuntime &operator=(const TaskLeaseRuntime &) = delete;
 
+    // One renewal pass; do not invoke concurrently with the background worker.
     [[nodiscard]] TaskLeaseStepResult Step();
     [[nodiscard]] bool Start();
+    // Stop and join; this does not cancel workloads or release their capacity.
     void Stop();
     [[nodiscard]] TaskLeaseRuntimeSnapshot Snapshot() const;
 

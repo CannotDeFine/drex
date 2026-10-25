@@ -25,6 +25,9 @@ struct TaskResultOutboxSnapshot {
     std::string last_error;
 };
 
+// Retains terminal reports across Agent restarts until the Controller accepts
+// or reconciles them. Permanent rejections are quarantined, not silently lost.
+// The Controller client is borrowed and must outlive the reporting worker.
 class DurableTaskResultOutbox {
   public:
     DurableTaskResultOutbox(ControllerClient &controller_client,
@@ -34,10 +37,15 @@ class DurableTaskResultOutbox {
     DurableTaskResultOutbox(const DurableTaskResultOutbox &) = delete;
     DurableTaskResultOutbox &operator=(const DurableTaskResultOutbox &) = delete;
 
+    // Lock/recover the outbox and start retries; no second owner is allowed.
+    // Handle Start failure before admitting work. Snapshot.healthy reflects
+    // quarantined rejections; inspect last_error separately for storage/RPC errors.
     [[nodiscard]] bool Start();
+    // Join reporting without deleting unacknowledged durable records.
     void Stop();
 
-    // Returns only after the result is durable on local storage.
+    // True means the result is durable on local storage, not remotely accepted.
+    // False leaves the executor responsible for retrying delivery.
     [[nodiscard]] bool Enqueue(const ProcessExitEvent &event,
                                std::string *error = nullptr);
     [[nodiscard]] TaskResultOutboxSnapshot Snapshot() const;

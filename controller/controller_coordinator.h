@@ -20,8 +20,13 @@ class ControllerCoordinator {
     ControllerCoordinator(ResourceController &controller,
                           NodeCommandQueue &command_queue);
 
+    // Track submitted pending work and attempt placement. Capacity shortages
+    // retain pending work; an existing ID retains its AlreadyExists status for
+    // the service's replay checks while still allowing reconciliation.
     Status SubmitTask(const TaskSpec &task,
                       std::chrono::milliseconds lease_duration, TimePoint now);
+    // Retry pending placement and reconcile command/history retention. Calls
+    // serialize through the coordinator; this operation performs no node RPC.
     void Reconcile(TimePoint now);
 
   private:

@@ -9,6 +9,9 @@
 
 namespace drex::logging {
 
+// Serializes concurrent log entries to a borrowed output stream. Event fields
+// are escaped/bounded before rendering; rich_output adds presentation ANSI only.
+// The stream must outlive the sink; this is presentation, not a durable audit log.
 class RuntimeLogSink final : public absl::LogSink {
   public:
     RuntimeLogSink(std::string component, std::ostream &output,
