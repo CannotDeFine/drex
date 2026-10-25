@@ -218,6 +218,7 @@ else
     warning "GitHub Actions lint skipped because actionlint is not installed"
 fi
 drex_ui_run python3 ./scripts/check_docs.py
+drex_ui_run python3 ./scripts/check_source_text.py
 drex_ui_pass
 
 drex_ui_section "REPOSITORY" "commit policy"

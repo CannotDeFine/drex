@@ -527,7 +527,7 @@ bool TestDiagnosticTextPresentation() {
     auto *task = client.task_list_result.response.add_tasks();
     task->mutable_spec()->set_task_id("diagnostic-task");
     task->set_state(api::TASK_STATE_FAILED);
-    task->set_status_message("阶段一\n\t\x1b[31m\u2028\u2029\u202E" +
+    task->set_status_message("\u9636\u6BB5\u4E00\n\t\x1b[31m\u2028\u2029\u202E" +
                              std::string(4'096, 'x'));
 
     ClientCommand command;
@@ -542,7 +542,7 @@ bool TestDiagnosticTextPresentation() {
         std::count(rendered.begin(), rendered.end(), '\n'));
     const bool ok = Expect(exit == ClientExitCode::kSuccess && error.str().empty() &&
                                rendered.find(
-                                   "阶段一\\n\\t\\x1B[31m\\u2028\\u2029\\u202E") !=
+                                   "\u9636\u6BB5\u4E00\\n\\t\\x1B[31m\\u2028\\u2029\\u202E") !=
                                    std::string::npos &&
                                rendered.find('\x1b') == std::string::npos &&
                                rendered.find("--output=json") !=
@@ -561,7 +561,7 @@ bool TestWideCharacterTableAlignment() {
     ascii_task->mutable_spec()->set_task_id("ascii");
     ascii_task->set_state(api::TASK_STATE_PENDING);
     auto *wide_task = client.task_list_result.response.add_tasks();
-    wide_task->mutable_spec()->set_task_id("任务一");
+    wide_task->mutable_spec()->set_task_id("\u4EFB\u52A1\u4E00");
     wide_task->set_state(api::TASK_STATE_PENDING);
 
     ClientCommand command;
@@ -582,7 +582,7 @@ bool TestWideCharacterTableAlignment() {
         if (line.find("ascii") != std::string::npos) {
             ascii_line = line;
         }
-        if (line.find("任务一") != std::string::npos) {
+        if (line.find("\u4EFB\u52A1\u4E00") != std::string::npos) {
             wide_line = line;
         }
     }
@@ -892,13 +892,15 @@ bool CheckTableGrid(const std::string &text, std::size_t maximum_width) {
 
 bool TestAdaptiveTableAlignment() {
     FakeControllerClient client;
-    for (const std::string id : {"short", "任务-e\u0301-👍🏽-🇨🇳",
+    // Mix wide glyphs, combining marks, modifiers, and flags to catch
+    // byte-count-based alignment mistakes. Keep fixtures escaped in source.
+    for (const std::string id : {"short", "\u4EFB\u52A1-e\u0301-\U0001F44D\U0001F3FD-\U0001F1E8\U0001F1F3",
                                  "a-task-identifier-that-is-longer-than-thirty-two-columns",
                                  "literal|pipe\n\t\033[31m"}) {
         auto *task = client.task_list_result.response.add_tasks();
         task->mutable_spec()->set_task_id(id);
         task->set_state(api::TASK_STATE_FAILED);
-        task->mutable_placement()->set_node_id("设备节点-with-a-long-name");
+        task->mutable_placement()->set_node_id("\u8BBE\u5907\u8282\u70B9-with-a-long-name");
         task->set_status_message("error: " + std::string(160, 'x'));
     }
     ClientCommand command;

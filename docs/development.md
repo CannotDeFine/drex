@@ -101,7 +101,7 @@ An invalid base is an error rather than a reason to silently reduce coverage.
 runs:
 
 1. whitespace, conflict-marker, generated-artifact, and unmanaged-source policy;
-2. CMake preset, CI YAML, actionlint when installed, and documentation validation;
+2. CMake preset, CI YAML, actionlint when installed, documentation, and source-text validation;
 3. commit-message validation when `DREX_COMMIT_BASE` is set;
 4. Bash syntax and ShellCheck when available;
 5. complete core and experiment source formatting and all changed managed sources;
@@ -189,6 +189,35 @@ locations, and synthetic test paths are not developer-specific deployment
 paths. Preserve those interfaces and the absolute-path validation required by
 execution policy. Temporary files must be uniquely created; new scripts should
 honor the system temporary-directory setting rather than fix a local path.
+
+## Source text and comments
+
+First-party comments, Python docstrings, and operator-facing messages must be
+written in English. Do not embed literal emoji or localized text in source.
+Use Unicode escapes in string fixtures when testing non-ASCII identifiers,
+combining marks, terminal injection, or wide-glyph alignment; retain the actual
+runtime bytes and coverage. Table borders and punctuation used by the terminal
+presentation are not emoji and remain supported. Third-party implementations
+and generated artifacts are outside this source policy.
+
+`scripts/check_source_text.py`, called by `scripts/check.sh`, checks tracked and
+untracked managed sources for literal CJK text and emoji, including test code,
+scripts, protocol definitions, and configuration. It fails on unreadable or
+invalid UTF-8 sources and on repository-enumeration errors. This deterministic
+text scan is not a natural-language detector or a measure of comment quality.
+
+Document public API contracts in headers and non-obvious implementation logic
+near the relevant code. Explain ownership and dependency lifetimes, concurrency
+requirements, input constraints, failure/retry behavior, side effects, and units
+where they matter. In particular, describe lease-generation fencing, deferred
+capacity release, at-least-once command delivery, and backend isolation limits.
+Keep Python entrypoints and reusable helpers documented with focused docstrings.
+
+Comments must describe verified behavior, not desired behavior. Put shared
+contracts on the interface rather than repeating them on every override; simple
+accessors do not need redundant prose. Update comments when behavior changes,
+and review their accuracy alongside tests. Do not mechanically add empty
+function templates or explain every statement.
 
 ## Script conventions
 

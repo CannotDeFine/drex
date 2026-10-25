@@ -89,12 +89,13 @@ int main() {
 
     std::ostringstream unsafe_output;
     drex::logging::RuntimeLogSink unsafe_sink("agent", unsafe_output);
+    // Preserve multibyte data while escaping injected terminal controls.
     ABSL_LOG(ERROR).ToSinkOnly(&unsafe_sink)
-        << "task.finished status=阶段一\n\t\x1b[31m\u2028\u2029\u202E"
+        << "task.finished status=\u9636\u6BB5\u4E00\n\t\x1b[31m\u2028\u2029\u202E"
         << std::string(4'096, 'x');
     const std::string unsafe_line = unsafe_output.str();
     ok &= Expect(unsafe_line.find(
-                     "阶段一\\n\\t\\x1B[31m\\u2028\\u2029\\u202E") !=
+                     "\u9636\u6BB5\u4E00\\n\\t\\x1B[31m\\u2028\\u2029\\u202E") !=
                          std::string::npos &&
                      unsafe_line.find('\x1b') == std::string::npos &&
                      unsafe_line.find("[truncated]") != std::string::npos &&

@@ -28,6 +28,13 @@ These instructions apply to the entire repository.
 
 ## C++ and API rules
 
+- Write first-party comments, docstrings, and operator messages in English.
+  Do not embed literal emoji or localized text in source; use escaped Unicode
+  fixtures when testing text handling. Terminal borders are presentation.
+- Document public interfaces and non-obvious logic in English, including
+  ownership, concurrency, preconditions, side effects, errors, and units where
+  relevant. Keep comments synchronized with behavior; avoid boilerplate that
+  merely repeats identifiers or simple accessors.
 - Use the repository `.clang-format` and `.clang-tidy` configurations.
 - Prefer RAII, value semantics, explicit ownership, and narrow interfaces.
 - Avoid new global mutable state, raw owning pointers, shell command assembly,

@@ -14,7 +14,9 @@ compatible license and an explicit project decision.
 3. Keep the change limited to one logical outcome.
 4. Add or update tests for behavior changes.
 5. Update user-facing documentation when an interface or workflow changes.
-6. Write repository documentation in English.
+6. Write documentation, source comments, docstrings, and operator messages in
+   English. Document public interface contracts and non-obvious invariants;
+   follow the [source conventions](docs/development.md#source-text-and-comments).
 
 ## Configure and build
 
@@ -50,10 +52,11 @@ Run all locally available checks before requesting review:
 ```
 
 The check entrypoint validates repository policy, configuration, documentation,
-commit messages when a base revision is provided, shell scripts, and all core
-source formatting. It then builds and tests the standard and sanitizer
-configurations, runs clang-tidy when installed, and compiles all standalone CUDA
-sources when `nvcc` is available. Optional toolchain skips are reported.
+source text, commit messages when a base revision is provided, shell scripts,
+and all core source formatting. It then builds and tests the standard and
+sanitizer configurations, runs clang-tidy when installed, and compiles all
+standalone CUDA sources when `nvcc` is available. Optional toolchain skips are
+reported.
 
 ## Review expectations
 

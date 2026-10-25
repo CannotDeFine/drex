@@ -17,9 +17,11 @@ bool Expect(bool condition, const std::string &message) {
 
 int main() {
     bool ok = true;
+    // Escaped Unicode fixtures exercise byte preservation and terminal width
+    // without embedding localized text or emoji in the source file.
     const std::string formatted = drex::diagnostics::FormatValue(
-        "phase one\n\t\x1b[31m 中文\\tail", 128);
-    ok &= Expect(formatted == "phase one\\n\\t\\x1B[31m 中文\\\\tail",
+        "phase one\n\t\x1b[31m \u4E2D\u6587\\tail", 128);
+    ok &= Expect(formatted == "phase one\\n\\t\\x1B[31m \u4E2D\u6587\\\\tail",
                  "diagnostic values should escape controls and preserve UTF-8");
 
     const std::string unicode_controls = drex::diagnostics::FormatValue(
@@ -35,7 +37,7 @@ int main() {
                  "invalid UTF-8 bytes should be rendered explicitly");
 
     const std::string bounded =
-        drex::diagnostics::FormatValue("ab中cd", 5, "...");
+        drex::diagnostics::FormatValue("ab\u4E2Dcd", 5, "...");
     ok &= Expect(bounded == "ab..." && bounded.size() == 5,
                  "bounded values should not split a UTF-8 sequence");
     ok &= Expect(drex::diagnostics::FormatValue("abcdef", 2, "…") ==
@@ -43,18 +45,18 @@ int main() {
                  "a multibyte truncation marker should never be split");
 
     ok &= Expect(drex::diagnostics::DisplayWidth("ascii") == 5 &&
-                     drex::diagnostics::DisplayWidth("中文") == 4 &&
+                     drex::diagnostics::DisplayWidth("\u4E2D\u6587") == 4 &&
                      drex::diagnostics::DisplayWidth("e\u0301") == 1 &&
-                     drex::diagnostics::DisplayWidth("א\u05B0") == 1 &&
-                     drex::diagnostics::DisplayWidth("👍🏽") == 2 &&
-                     drex::diagnostics::DisplayWidth("🇺🇸") == 2 &&
-                     drex::diagnostics::DisplayWidth("1️⃣") == 2,
+                     drex::diagnostics::DisplayWidth("\u05D0\u05B0") == 1 &&
+                     drex::diagnostics::DisplayWidth("\U0001F44D\U0001F3FD") == 2 &&
+                     drex::diagnostics::DisplayWidth("\U0001F1FA\U0001F1F8") == 2 &&
+                     drex::diagnostics::DisplayWidth("1\uFE0F\u20E3") == 2,
                  "display width should account for wide and combining characters");
-    ok &= Expect(drex::diagnostics::FormatCell("👍🏽", 2) == "👍🏽" &&
-                     drex::diagnostics::FormatCell("🇺🇸", 2) == "🇺🇸",
+    ok &= Expect(drex::diagnostics::FormatCell("\U0001F44D\U0001F3FD", 2) == "\U0001F44D\U0001F3FD" &&
+                     drex::diagnostics::FormatCell("\U0001F1FA\U0001F1F8", 2) == "\U0001F1FA\U0001F1F8",
                  "terminal cells should preserve common emoji clusters");
     const std::string cell =
-        drex::diagnostics::FormatCell("节点-alpha", 8);
+        drex::diagnostics::FormatCell("\u8282\u70B9-alpha", 8);
     ok &= Expect(drex::diagnostics::DisplayWidth(cell) <= 8 &&
                      cell.find("...") != std::string::npos,
                  "terminal cells should truncate by display columns");

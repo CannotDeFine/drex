@@ -2,6 +2,9 @@ add_test(NAME cuda_check_script_test
     COMMAND python3 -B ${CMAKE_CURRENT_SOURCE_DIR}/cuda_check_script_test.py)
 set_tests_properties(cuda_check_script_test PROPERTIES TIMEOUT 10 LABELS "unit;repository;tsan")
 
+add_test(NAME source_text_check_test COMMAND python3 -B ${CMAKE_CURRENT_SOURCE_DIR}/source_text_check_test.py)
+set_tests_properties(source_text_check_test PROPERTIES TIMEOUT 10 LABELS "unit;repository;tsan")
+
 add_test(NAME dependency_build_test COMMAND python3 -B ${CMAKE_CURRENT_SOURCE_DIR}/dependency_build_test.py)
 set_tests_properties(dependency_build_test PROPERTIES TIMEOUT 20 LABELS "unit;repository;rdma;tsan")
 

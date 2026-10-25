@@ -128,8 +128,9 @@ class PresentationTest(unittest.TestCase):
 
     def test_tables_expand_without_truncating_and_align_display_cells(self):
         label = "GPU " + "long-device-name-" * 15
+        # Escaped wide glyphs and a combining mark must keep borders aligned.
         rendered = output.table(["WORKLOAD", "DEVICE", "RATE"],
-                                [["low", label, "123456789012345.67"], ["high", "设备 e\u0301", "1.00"]], right=(2,))
+                                [["low", label, "123456789012345.67"], ["high", "\u8bbe\u5907 e\u0301", "1.00"]], right=(2,))
         lines = rendered.splitlines()
         self.assertEqual(len({output.width(line) for line in lines}), 1)
         self.assertIn(label, rendered)
