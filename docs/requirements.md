@@ -18,6 +18,12 @@ readback, workload identities, configuration, and successful process exits.
 It does not exercise DReX submission or allocation and cannot establish
 end-to-end CPU sharing support. DReX's exclusive-core allocation policy is
 unchanged. Historical two-core DReX measurements remain separate evidence.
+[Experiment 04](../experiments/04-cpu-end-to-end/README.md) adds repeatable public
+Client/Controller/Agent acceptance for the current exclusive-core CPU policy.
+It compares each task's measured CPU time with its requested 25% or 75% ceiling
+within 5%, verifies kernel quota and allocation readback, then checks completion,
+cancellation, process/cgroup cleanup and full-pool reuse. Cross-core throughput
+ratios are retained as diagnostics rather than acceptance criteria.
 Unit tests and an available experiment do not by themselves establish a
 passing physical measurement. All numbered experiments separate control and
 device roles, using isolated networks on one machine or opt-in SSH across two.

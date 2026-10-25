@@ -23,7 +23,8 @@ import experiment_output as output
 from role_transport import Channel, EvidenceReceiver
 
 
-EXPERIMENTS = {"cpu": "02-cpu-utilization", "gpu": "01-gpu-utilization", "gpu-switch": "03-gpu-runtime-share"}
+EXPERIMENTS = {"cpu": "02-cpu-utilization", "gpu": "01-gpu-utilization",
+               "gpu-switch": "03-gpu-runtime-share", "cpu-e2e": "04-cpu-end-to-end"}
 CONTROL_IP, DEVICE_IP = "10.203.0.1", "10.203.0.2"
 # OpenSSH runs a fixed remote command. Operator-provided paths travel as JSON
 # on stdin, never as interpolated remote shell commands.
@@ -50,6 +51,18 @@ def stop(process):
             process.kill()
             process.wait(timeout=5)
             raise RuntimeError("owned experiment process required forced termination")
+
+
+def wait_controller(process, log_path, timeout=20):
+    """Require our Controller's bound-server event before any public Client call."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise RuntimeError("experiment Controller exited; inspect control/controller.log")
+        if "server.started" in log_path.read_text():
+            return
+        time.sleep(.05)
+    raise RuntimeError("experiment Controller did not confirm startup")
 
 
 def validate_address(address):
@@ -95,21 +108,22 @@ def validated_config(root, args):
     analysis.validate_config(config)
     if args.device == "cpu" and config.get("cpu_layout") != "shared-core":
         raise ValueError("new runs require cpu_layout=shared-core; historical records remain analyzable")
-    if args.device != "cpu" and config.get("workload_mode") != "event-pipeline-v2":
+    if args.device in ("gpu", "gpu-switch") and config.get("workload_mode") != "event-pipeline-v2":
         raise ValueError("new runs require event-pipeline-v2; historical records remain analyzable")
     return config
 
 
 def client_request(build, address, message):
     action, args = message.get("action"), message.get("args")
-    if (action not in ("nodes", "submit", "get", "tasks", "share") or
+    if (action not in ("nodes", "submit", "get", "tasks", "share", "cancel") or
             not isinstance(args, list) or any(not isinstance(arg, str) for arg in args) or
             type(message.get("table")) is not bool):
         raise ValueError("unsupported control-side Client request")
     options = args[:args.index("--")] if "--" in args else args
-    allowed = {"nodes": set(), "get": set(), "tasks": set(),
+    allowed = {"nodes": set(), "get": set(), "tasks": set(), "cancel": set(),
                "share": {"compute_share", "resource_id", "expected_revision"},
-               "submit": {"task_id", "working_directory", "gpu_count", "gpu_profile", "gpu_share", "lease_duration_ms"}}
+               "submit": {"task_id", "working_directory", "gpu_count", "gpu_profile", "gpu_share", "lease_duration_ms",
+                          "cpu_core_count", "memory_bytes", "cpu_util"}}
     for argument in options:
         if argument.startswith("-") and (not argument.startswith("--") or "=" not in argument or
                                           argument[2:].split("=", 1)[0] not in allowed[action]):
@@ -209,7 +223,9 @@ def run_control(args, root, config):
     print("DReX // EXPERIMENT / TWO-NODE TOPOLOGY", flush=True)
     print(output.table(["ROLE", "LOCATION", "RESPONSIBILITY"], [
         ["control", plan["controller_address"] if args.device != "cpu" else "control process", "Client / Controller / results" if args.device != "cpu" else "orchestration / results"],
-        ["device", args.device_host or plan["device_address"], "Agent / XSched / GPU" if args.device != "cpu" else "cgroup / CPU workloads"]]), flush=True)
+        ["device", args.device_host or plan["device_address"],
+         "Agent / cgroup / CPU" if args.device == "cpu-e2e" else
+         "Agent / XSched / GPU" if args.device != "cpu" else "cgroup / CPU workloads"]]), flush=True)
     print(f"Control results: {run}\n", flush=True)
     receiver = EvidenceReceiver(run)
     try:
@@ -228,6 +244,8 @@ def run_control(args, root, config):
                                                stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
                 # Device shutdown must precede Controller shutdown.
                 stack.callback(stop, controller)
+                # In SSH mode a failed bind must never send tasks to an existing pool.
+                wait_controller(controller, run / "control/controller.log")
             # Close input before waiting: a device blocked for a Client reply
             # observes EOF, cleans up its own processes and cannot hang forever.
             def shutdown_device():
@@ -244,6 +262,8 @@ def run_control(args, root, config):
                 if kind == "client":
                     if args.device == "cpu":
                         raise ValueError("CPU backend-only experiment must not claim DReX Client activity")
+                    if controller.poll() is not None:
+                        raise RuntimeError("experiment Controller exited before a Client operation")
                     try:
                         value = client_request(build, plan["controller_address"], message)
                         channel.send({"kind": "client-result", "value": value})
@@ -342,10 +362,10 @@ def main(arguments=None):
             if not args.device_root:
                 raise ValueError("SSH mode requires --device-root")
             if args.device != "cpu" and (not args.device_address or not args.controller_address):
-                raise ValueError("SSH GPU mode requires --device-address and --controller-address")
-            if args.device != "cpu" and not args.allow_device_listener:
+                raise ValueError("SSH DReX execution requires --device-address and --controller-address")
+            if args.device in ("gpu", "gpu-switch") and not args.allow_device_listener:
                 raise ValueError("SSH GPU mode requires --allow-device-listener; XServer has no authentication")
-            if args.device == "cpu" and args.cgroup_root is None:
+            if args.device in ("cpu", "cpu-e2e") and args.cgroup_root is None:
                 raise ValueError("SSH CPU mode requires a prepared device-side --cgroup-root")
         config = validated_config(root, args)
         if args.device != "cpu":
@@ -355,15 +375,18 @@ def main(arguments=None):
         if args.check:
             print("Control-side files checked. Device prerequisites are checked separately at launch; no hardware acceptance claimed.")
             return 0
-        if not args.device_host and args.device == "cpu" and args.cgroup_root is None:
+        if not args.device_host and args.device in ("cpu", "cpu-e2e") and args.cgroup_root is None:
             uid = os.getuid()
             if uid == 0:
                 raise ValueError("run as the ordinary checkout owner")
             argv = ["sudo", "--", "systemd-run", "--scope", "--quiet",
                     f"--unit=drex-cpu-experiment-{time.time_ns()}-{os.getpid()}",
                     "--property=Delegate=cpu cpuset memory pids", sys.executable, "-B",
-                    str(root / "experiments/02-cpu-utilization/delegate.py"), f"--uid={uid}",
-                    f"--gid={pwd.getpwuid(uid).pw_gid}", "--", *arguments[1:]]
+                    str(root / "experiments" / EXPERIMENTS[args.device] / "delegate.py"), f"--uid={uid}",
+                    f"--gid={pwd.getpwuid(uid).pw_gid}"]
+            if args.device == "cpu-e2e":
+                argv.append(f"--memory-bytes={2 * config['memory_bytes']}")
+            argv += ["--", *arguments[1:]]
             os.execvp(argv[0], argv)
         if not args.device_host and not args.inside_control:
             argv = ["unshare", "--user", "--map-root-user", "--net", "--pid", "--fork", "--kill-child",

@@ -14,6 +14,13 @@ resource release, old-instance fencing, and replacement-Agent execution. It
 uses an unprivileged isolation adapter; every deployed Agent still performs the
 real cgroup v2 capability probe before registering as execution capable.
 
+For real kernel CPU-utilization enforcement, run the independent
+[CPU end-to-end experiment](../experiments/04-cpu-end-to-end/README.md). It uses
+separate control/device roles on one machine or two physical hosts, checks
+25%/75% CPU-time ceilings through the public Client, and verifies cancellation
+and reusable capacity. It complements this two-Agent placement acceptance;
+it does not replace it or establish same-core sharing in DReX.
+
 ## Deployment prerequisites
 
 - Build the same DReX revision on the Controller, Agent, and Client hosts.

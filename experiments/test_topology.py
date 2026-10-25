@@ -96,6 +96,20 @@ class TransportTest(unittest.TestCase):
 
 
 class ControlTest(unittest.TestCase):
+    def test_client_operations_wait_for_the_owned_controller_to_bind(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "controller.log"
+            log.write_text("server bind failed\n")
+            process = mock.Mock()
+            process.poll.return_value = 1
+            with self.assertRaisesRegex(RuntimeError, "Controller exited"):
+                topology.wait_controller(process, log)
+            process.poll.return_value = None
+            with self.assertRaisesRegex(RuntimeError, "confirm startup"):
+                topology.wait_controller(process, log, timeout=.001)
+            log.write_text("controller > server.started listen=10.0.0.1:18070\n")
+            topology.wait_controller(process, log)
+
     def test_local_setup_refuses_to_modify_an_unisolated_host_network(self):
         with ExitStack() as stack, mock.patch.object(os, "getpid", return_value=123), \
                 mock.patch.object(topology, "command") as command:
@@ -166,6 +180,12 @@ class ControlTest(unittest.TestCase):
         self.assertEqual(run.call_args.args[0][0], "/control/build/client/drex")
         self.assertIn("--controller_address=10.203.0.1:18070", run.call_args.args[0])
         self.assertEqual(run.call_args.args[0][-len(arguments):], arguments)
+        for action, arguments in (("submit", ["--cpu_core_count=1", "--memory_bytes=67108864", "--cpu_util=25",
+                                               "--", "/device/cpu-workload"]), ("cancel", ["low"])):
+            with mock.patch.object(subprocess, "run", return_value=response) as run:
+                topology.client_request(Path("/control/build"), "10.203.0.1:18070",
+                                        {"action": action, "args": arguments, "table": False})
+            self.assertEqual(run.call_args.args[0][-len(arguments):], arguments)
         for action, args in (("config", []), ("get", ["--controller_address=other:1"]),
                              ("get", ["--flagfile=/device/override"]), ("get", ["--fromenv=output"]),
                              ("get", ["-controller_address=other:1"]), ("nodes", ["--undefok=output"])):
@@ -199,6 +219,23 @@ class ControlTest(unittest.TestCase):
         self.assertEqual(command[:5], ["sudo", "--", "systemd-run", "--scope", "--quiet"])
         self.assertIn(str(root / "experiments/02-cpu-utilization/delegate.py"), command)
 
+    def test_cpu_end_to_end_uses_its_own_scope_and_requires_remote_runtime_addresses(self):
+        root = Path(__file__).resolve().parent.parent
+        with mock.patch.object(os, "access", return_value=True), \
+                mock.patch.object(os, "execvp", side_effect=RuntimeError("exec")) as execute:
+            with self.assertRaisesRegex(RuntimeError, "exec"):
+                topology.main(["cpu-e2e", "--duration-seconds=30"])
+        command = execute.call_args.args[1]
+        self.assertIn(str(root / "experiments/04-cpu-end-to-end/delegate.py"), command)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            topology.main(["cpu-e2e", "--device-host=fixture", "--device-root=/device",
+                           "--cgroup-root=/device/tasks", "--check"])
+        self.assertEqual(error.exception.code, 2)
+        with mock.patch.object(os, "access", return_value=True), redirect_stdout(io.StringIO()):
+            self.assertEqual(topology.main(["cpu-e2e", "--device-host=fixture", "--device-root=/device",
+                                           "--cgroup-root=/device/tasks", "--controller-address=10.0.0.1:18070",
+                                           "--device-address=10.0.0.2", "--check"]), 0)
+
     def test_all_configurations_validate_without_starting_devices(self):
         for device in topology.EXPERIMENTS:
             with mock.patch.object(sys, "argv", ["topology.py", device, "--check"]), \
@@ -214,9 +251,9 @@ class ControlTest(unittest.TestCase):
         self.assertIn("separate networks, separate evidence, TCP verified", result.stdout)
 
     @unittest.skipUnless(os.environ.get("DREX_EXPERIMENT_NETWORK_TESTS") == "1", "opt-in role startup probe")
-    def test_production_gpu_workers_retain_busy_device_errors_without_using_a_gpu(self):
+    def test_production_workers_retain_prerequisite_errors_before_agent_startup(self):
         repository = Path(__file__).resolve().parent.parent
-        for selector in ("gpu", "gpu-switch"):
+        for selector in ("gpu", "gpu-switch", "cpu-e2e"):
             with self.subTest(selector=selector), tempfile.TemporaryDirectory(prefix="drex-role-startup-") as directory:
                 root = Path(directory)
                 experiments = root / "experiments"
@@ -232,7 +269,9 @@ class ControlTest(unittest.TestCase):
                     target.symlink_to(repository / "build/standard" / relative)
                 workload = experiments / selected / "build"
                 workload.mkdir()
-                (workload / ("gpu-utilization-workload" if selector == "gpu" else "runtime-share-workload")).symlink_to("/usr/bin/true")
+                binary = ("cpu-end-to-end-workload" if selector == "cpu-e2e" else
+                          "gpu-utilization-workload" if selector == "gpu" else "runtime-share-workload")
+                (workload / binary).symlink_to("/usr/bin/true")
                 (root / "scripts").mkdir()
                 (root / "scripts/run_node.sh").symlink_to(repository / "scripts/run_node.sh")
                 tools = root / "fixture-tools"
@@ -244,16 +283,19 @@ class ControlTest(unittest.TestCase):
                                  'else "424242, fixture-busy-device")\n')
                 query.chmod(0o755)
                 environment = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"])
-                completed = subprocess.run(["bash", str(experiments / "run.sh"), selector, "run"],
+                options = ["--cgroup-root=/sys/fs/cgroup"] if selector == "cpu-e2e" else []
+                completed = subprocess.run(["bash", str(experiments / "run.sh"), selector, "run", *options],
                                            capture_output=True, text=True, env=environment, timeout=20)
                 self.assertEqual(completed.returncode, 2, completed.stdout + completed.stderr)
                 run = next((experiments / selected / "results").iterdir())
                 recorded = json.loads((run / "topology.json").read_text())
                 self.assertEqual(recorded["status"], "device-error")
                 self.assertNotEqual(recorded["control"]["network_namespace"], recorded["device"]["network_namespace"])
-                self.assertIn("GPU compute processes already exist", json.loads((run / "result.json").read_text())["error"])
+                expected = "dedicated cgroup subtree" if selector == "cpu-e2e" else "GPU compute processes already exist"
+                self.assertIn(expected, json.loads((run / "result.json").read_text())["error"])
                 self.assertIn("result.json", recorded["evidence"])
                 self.assertFalse((run / "node.log").exists(), "busy-device refusal must precede Agent/XSched startup")
+                self.assertFalse((run / "agent.log").exists(), "invalid CPU cgroups must be refused before Agent startup")
 
 
 def network_device():

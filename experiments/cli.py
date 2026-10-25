@@ -12,7 +12,8 @@ import experiment_output as output
 from role_transport import validate_collected
 
 
-EXPERIMENTS = {"cpu": "02-cpu-utilization", "gpu": "01-gpu-utilization", "gpu-switch": "03-gpu-runtime-share"}
+EXPERIMENTS = {"cpu": "02-cpu-utilization", "gpu": "01-gpu-utilization",
+               "gpu-switch": "03-gpu-runtime-share", "cpu-e2e": "04-cpu-end-to-end"}
 
 
 def command_for(device, action, arguments, root, uid, gid):
@@ -41,7 +42,7 @@ def show(device, directory, strict=False):
         identifiers.add("01-gpu-weighted-share")  # Read historical records without rewriting evidence.
     if result.get("experiment") not in identifiers:
         raise ValueError("the run directory belongs to a different experiment")
-    if device == "cpu":
+    if device in ("cpu", "cpu-e2e"):
         scope = result.get("validation_scope", "drex-exclusive-cores")
         if scope == "cgroup-v2-backend":
             scope += " (not DReX end-to-end)"
@@ -54,7 +55,7 @@ def show(device, directory, strict=False):
         scope = result.get("validation_scope", "drex-end-to-end")
         control = f"XSched UP weights (not utilization caps); timeslice={config['timeslice_us']}us"
         devices = "GPU shared"
-    output.header("cpu" if device == "cpu" else "gpu", scope, control, config, directory)
+    output.header("cpu" if device in ("cpu", "cpu-e2e") else "gpu", scope, control, config, directory)
     output.outcome(result, config, devices, directory)
     if result.get("status") in ("passed", "failed"):
         return 1 if strict and result["status"] == "failed" else 0

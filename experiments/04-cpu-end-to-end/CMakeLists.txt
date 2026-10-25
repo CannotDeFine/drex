@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.22)
+project(DReXCpuEndToEndExperiment LANGUAGES CXX)
+add_executable(cpu-end-to-end-workload workload.cc)
+target_compile_features(cpu-end-to-end-workload PRIVATE cxx_std_17)
+target_compile_options(cpu-end-to-end-workload PRIVATE -Wall -Wextra -Wpedantic -Werror)

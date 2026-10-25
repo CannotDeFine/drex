@@ -9,19 +9,25 @@ runner, analysis, tests, and documentation.
 | [01: GPU utilization](01-gpu-utilization/README.md) | Do identical concurrent CUDA workloads achieve a throughput ratio within 5% of their requested 25:75 shares? |
 | [02: CPU utilization](02-cpu-utilization/README.md) | Do identical CPU workloads sharing one core with separate 25% and 75% cgroup time quotas achieve a throughput ratio within 5% of 1:3? Backend-only, not DReX end-to-end acceptance. |
 | [03: GPU runtime share](03-gpu-runtime-share/README.md) | Do the same running tasks reverse throughput ratios when their GPU shares change from 25:75 to 75:25, with both steady phases within 5%? |
+| [04: CPU end-to-end](04-cpu-end-to-end/README.md) | Do public DReX CPU requests enforce 25%/75% CPU-time quotas within 5%, release resources on completion/cancellation, and permit full-pool reuse? Exclusive-core execution. |
 
 ## Common commands and output
 
 From the repository root, use the same actions for either device:
 
-Selectors are `cpu`, `gpu` (static weights), and `gpu-switch` (runtime weight
-exchange). All support the actions below. For example:
+Selectors are `cpu` (shared-core backend), `cpu-e2e` (DReX exclusive-core
+acceptance), `gpu` (static weights), and `gpu-switch` (runtime weight exchange).
+All support the actions below. For example:
 
 ```sh
 ./experiments/run.sh gpu-switch build -DCMAKE_CUDA_ARCHITECTURES=70
 ./experiments/run.sh gpu-switch check
 ./experiments/run.sh gpu-switch run
 ```
+
+Use `./experiments/run.sh cpu-e2e build`, `check`, and `run --strict` for
+product-level CPU quota acceptance. It measures each task's CPU time relative
+to its own requested ceiling; cross-core throughput ratios are diagnostic.
 
 | Action | CPU | GPU |
 | --- | --- | --- |
@@ -90,6 +96,12 @@ Every experiment has two roles, even when running on one physical machine:
 | --- | --- | --- |
 | Control | Controller, public DReX Client, orchestration, collected results | Orchestration and collected results; no DReX execution claim |
 | Device | Agent, managed XSched, CUDA workload, sampling, queue/process inspection | Delegated cgroups, CPU workloads, kernel readback and sampling |
+
+For `cpu-e2e`, control owns the Controller and public Client, and device owns
+the Agent, two exclusively allocated CPUs, workloads and cgroup readback. It
+uses the same network separation and evidence transfer, without XSched. See
+the [experiment 04 procedure](04-cpu-end-to-end/README.md) for scope preparation
+on two physical hosts; its task root requires two CPUs, unlike experiment 02.
 
 The device never invokes the DReX Client or starts a Controller. It requests
 public Client operations through the auxiliary role channel; the control role

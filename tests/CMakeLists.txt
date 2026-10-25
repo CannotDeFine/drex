@@ -41,6 +41,10 @@ add_test(NAME cpu_utilization_experiment_test
     COMMAND python3 -B ${PROJECT_SOURCE_DIR}/experiments/02-cpu-utilization/test_experiment.py)
 set_tests_properties(cpu_utilization_experiment_test PROPERTIES TIMEOUT 30 LABELS "unit;experiment;tsan")
 
+add_test(NAME cpu_end_to_end_experiment_test
+    COMMAND python3 -B ${PROJECT_SOURCE_DIR}/experiments/04-cpu-end-to-end/test_experiment.py)
+set_tests_properties(cpu_end_to_end_experiment_test PROPERTIES TIMEOUT 15 LABELS "unit;experiment;tsan")
+
 add_test(NAME gpu_runtime_share_experiment_test
     COMMAND python3 -B ${PROJECT_SOURCE_DIR}/experiments/03-gpu-runtime-share/test_experiment.py)
 set_tests_properties(gpu_runtime_share_experiment_test PROPERTIES TIMEOUT 15 LABELS "unit;experiment;tsan")

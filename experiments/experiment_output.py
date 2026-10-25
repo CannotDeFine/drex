@@ -93,6 +93,15 @@ def outcome(result, config, devices, run):
                 rows.append([f"CPU time ({name})", f"{percent:.2f}%"])
     if result.get("error"):
         rows.append(["Diagnostic", result["error"]])
+    checks = result.get("checks", {})
+    if checks:
+        workloads(config, devices, state="succeeded", result=result)
+        for name in ("low", "high"):
+            percent = result[name]["observed_cpu_utilization_percent"]
+            error = result[name]["relative_error_percent"]
+            rows.append([f"CPU time ({name})", f"{percent:.2f}%; error {error:.2f}%"])
+        rows += [[name.replace("_", " ").capitalize(), "PASS" if passed else "FAIL"]
+                 for name, passed in checks.items()]
     if phases:
         rows += [["Phase checks", f"{sum(bool(phase['passed']) for phase in phases)}/{len(phases)} passed"],
                  ["Throughput direction", "PASS" if result["direction_passed"] else "FAIL"],

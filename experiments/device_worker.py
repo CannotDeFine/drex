@@ -58,6 +58,11 @@ def run_device(channel, plan):
         return experiment.run_experiment(config, experiment_path, root, workload,
                                          Path(plan["cgroup_root"]).resolve(), plan["strict"], session=session), session
     build = Path(plan["device_build"])
+    if plan["device"] == "cpu-e2e":
+        workload = experiment_path / "build/cpu-end-to-end-workload"
+        experiment.check_files(root, build, workload)
+        return experiment.run_experiment(config, experiment_path, root, build, workload,
+                                         plan["strict"], session=session), session
     workload = experiment_path / ("build/gpu-utilization-workload" if plan["device"] == "gpu"
                                   else "build/runtime-share-workload")
     if config.get("workload_mode") != "event-pipeline-v2":

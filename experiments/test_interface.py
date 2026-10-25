@@ -34,7 +34,7 @@ class CommandTest(unittest.TestCase):
 
     def test_build_check_and_analysis_dispatch_to_only_the_selected_experiment(self):
         root = Path("/fixture/experiments")
-        for device in ("cpu", "gpu", "gpu-switch"):
+        for device in cli.EXPERIMENTS:
             directory = root / cli.EXPERIMENTS[device]
             self.assertEqual(cli.command_for(device, "build", ["-DFIXTURE=a b;literal"], root, 1003, 1003),
                              ["bash", str(directory / "build.sh"), "-DFIXTURE=a b;literal"])
@@ -50,7 +50,7 @@ class CommandTest(unittest.TestCase):
 
     def test_every_run_uses_the_same_role_separated_entrypoint(self):
         arguments = ["--duration-seconds=120", "--config=/a b;literal/config.json"]
-        for device in ("cpu", "gpu", "gpu-switch"):
+        for device in cli.EXPERIMENTS:
             command = cli.command_for(device, "run", arguments, Path("/fixture"), 1003, 1004)
             self.assertEqual(command[-3:], [device, *arguments])
             self.assertEqual(command[2], "/fixture/topology.py")

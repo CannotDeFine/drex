@@ -19,6 +19,11 @@ CPU cores exclusively; two DReX tasks cannot reserve the same core. This runner
 does not bypass or change that production rule. Its console, metadata, and
 analysis explicitly distinguish the backend-only evidence.
 
+For product-level CPU quota enforcement and lifecycle validation, use
+[experiment 04](../04-cpu-end-to-end/README.md), selector `cpu-e2e`. It exercises
+the public Client, Controller and Agent on exclusive cores and checks CPU time
+against requested quotas. The two experiments answer different questions.
+
 The workloads perform identical dependent integer operations. They do not sleep
 to emulate utilization during measurement. Before either workload executes,
 the runner sets `cpuset.cpus` to the same CPU ID in both groups, and `cpu.max`

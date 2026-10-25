@@ -1,0 +1,8 @@
+{
+  "duration_seconds": 75,
+  "window_seconds": 5,
+  "low_share": 25,
+  "high_share": 75,
+  "memory_bytes": 67108864,
+  "relative_tolerance": 0.05
+}
