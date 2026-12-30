@@ -49,3 +49,45 @@ if [[ "$output" != *"generated or local artifact must not be committed"* ]]; the
     printf '%s\n' "$output" >&2
     exit 1
 fi
+
+# A pull request build checks out a generated merge commit. Its long subject
+# must be accepted while authored commits remain subject to the policy.
+run_policy() {
+    (
+        cd "$worktree"
+        DREX_COMMIT_BASE="$1" DREX_FORMAT_BASE="$1" \
+            ./scripts/check.sh --repository-only 2>&1
+    )
+}
+merge_onto_base() {
+    git -C "$worktree" reset --quiet --hard "$base"
+    cp "$repository_root/scripts/check.sh" "$worktree/scripts/check.sh"
+    git -C "$worktree" commit --quiet --allow-empty -m "$1"
+    local head
+    head="$(git -C "$worktree" rev-parse HEAD)"
+    local tree
+    tree="$(git -C "$worktree" rev-parse 'HEAD^{tree}')"
+    git -C "$worktree" update-ref HEAD "$(
+        git -C "$worktree" commit-tree "$tree" -p "$base" -p "$head" \
+            -m "Merge $head into $base"
+    )"
+}
+
+merge_onto_base "[test]: add authored commit fixture"
+if ! output="$(run_policy "$base")" ||
+    [[ "$output" != *"commit policy: 1 commit(s) passed"* ]]; then
+    echo "repository policy rejected a generated merge commit" >&2
+    printf '%s\n' "$output" >&2
+    exit 1
+fi
+
+merge_onto_base "invalid authored subject"
+if output="$(run_policy "$base")"; then
+    echo "repository policy accepted an invalid authored commit in a merge" >&2
+    exit 1
+fi
+if [[ "$output" != *"expected '[<type>]: <lowercase imperative summary>'"* ]]; then
+    echo "repository policy failed for an unexpected reason" >&2
+    printf '%s\n' "$output" >&2
+    exit 1
+fi
