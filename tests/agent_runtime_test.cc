@@ -618,7 +618,7 @@ bool TestTaskStateReportingOverBrpc() {
         controller.Allocate(task.task_id, 30s, monotonic_now);
     ok &= Expect(allocation.status.ok() && allocation.allocation.has_value(),
                  "CPU-only report task should be allocated");
-    if (!ok) {
+    if (!ok || !allocation.allocation) {
         return false;
     }
 

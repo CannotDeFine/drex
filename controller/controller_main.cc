@@ -16,6 +16,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <iostream>
 #include <mutex>
 #include <string>
@@ -126,7 +127,7 @@ bool RunController(const std::string &listen_address, std::chrono::milliseconds 
 
 } // namespace
 
-int main(int argc, char **argv) {
+int main(int argc, char **argv) try {
     absl::SetProgramUsageMessage(std::string(kUsage));
     absl::ParseCommandLine(argc, argv);
     absl::InitializeLog();
@@ -151,4 +152,10 @@ int main(int argc, char **argv) {
                          std::chrono::milliseconds(maintenance_interval_ms))
                ? 0
                : 1;
+} catch (const std::exception &error) {
+    std::cerr << "controller_main: " << error.what() << '\n';
+    return 1;
+} catch (...) {
+    std::cerr << "controller_main: unknown exception\n";
+    return 1;
 }

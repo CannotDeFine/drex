@@ -43,6 +43,7 @@ struct TaskLeaseStepResult {
     ControllerCallResult call;
     std::size_t attempted_leases{0};
     std::size_t renewed_leases{0};
+    std::size_t active_leases{0};
 };
 
 struct TaskLeaseRuntimeSnapshot {
