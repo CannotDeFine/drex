@@ -60,3 +60,34 @@ target_link_libraries(drex_agent_v1_proto
         project_paths
         ${PROTOBUF_LIB_TARGET}
 )
+
+set(compute_v1_proto "${CMAKE_CURRENT_SOURCE_DIR}/drex/compute/v1/compute.proto")
+set(compute_v1_generated_dir "${CMAKE_CURRENT_BINARY_DIR}/drex/compute/v1")
+set(compute_v1_proto_srcs "${compute_v1_generated_dir}/compute.pb.cc")
+set(compute_v1_proto_hdrs "${compute_v1_generated_dir}/compute.pb.h")
+add_custom_command(
+    OUTPUT
+        "${compute_v1_proto_srcs}"
+        "${compute_v1_proto_hdrs}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${compute_v1_generated_dir}"
+    COMMAND ${_PROTOBUF_PROTOC}
+    ARGS --cpp_out "${CMAKE_CURRENT_BINARY_DIR}"
+         -I "${CMAKE_CURRENT_SOURCE_DIR}"
+         "${compute_v1_proto}"
+    DEPENDS "${compute_v1_proto}"
+)
+
+add_library(drex_compute_v1_proto
+    ${compute_v1_proto_srcs}
+    ${compute_v1_proto_hdrs}
+)
+target_include_directories(drex_compute_v1_proto
+    PUBLIC
+        "${CMAKE_CURRENT_BINARY_DIR}"
+)
+target_link_libraries(drex_compute_v1_proto
+    PUBLIC
+        project_options
+        project_paths
+        ${PROTOBUF_LIB_TARGET}
+)

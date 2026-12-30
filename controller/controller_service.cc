@@ -1,6 +1,7 @@
 #include "controller/controller_service.h"
 
 #include "common/compute_wire.h"
+
 #include "common/control_limits.h"
 
 #include <brpc/closure_guard.h>
@@ -121,6 +122,15 @@ bool FitsListResponse(std::size_t current_bytes,
         control_limits::kMaximumListResponseBytes -
         kResponseFramingReserve;
     return current_bytes <= budget && record_bytes <= budget - current_bytes;
+}
+
+template <typename Response>
+void MarkComputeSample(Response &response, std::int64_t started_unix_ms, TimePoint started, TimePoint now) {
+    response.set_controller_started_unix_ms(started_unix_ms);
+    if (now >= started) {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - started);
+        response.set_sample_elapsed_ms(static_cast<std::uint64_t>(elapsed.count()));
+    }
 }
 
 std::string ShortEnumName(std::string name) {
@@ -389,6 +399,7 @@ Status NodeFromProto(const api::NodeDescriptor &input, NodeDescriptor *output) {
                                 input.cpu_core_ids().end());
     output->memory_bytes = input.memory_bytes();
     output->accepts_tasks = input.accepts_tasks();
+    output->compute_sessions_only = input.compute_sessions_only();
     for (const auto &input_resource : input.compute_resources()) {
         ComputeResourceDescriptor resource;
         resource.resource_id = input_resource.resource_id();
@@ -429,11 +440,15 @@ Status NodeFromProto(const api::NodeDescriptor &input, NodeDescriptor *output) {
 
 Status TaskFromProto(const api::TaskSpec &input, TaskSpec *output) {
     output->task_id = input.task_id();
+    output->compute_priority = input.compute_priority();
+    output->compute_queue_seconds = input.compute_queue_seconds();
+    output->compute_idle_only = input.compute_idle_only();
     output->process.argv.assign(input.process().argv().begin(),
                                 input.process().argv().end());
     output->process.environment.insert(input.process().environment().begin(),
                                        input.process().environment().end());
     output->process.working_directory = input.process().working_directory();
+    output->process.compute_session_digest = input.process().compute_session_digest();
     output->cpu_core_count = input.resources().cpu_core_count();
     output->cpu_utilization_percent = input.resources().cpu_utilization_percent();
     output->memory_bytes = input.resources().memory_bytes();
@@ -503,9 +518,13 @@ bool NetworkRequirementEqual(const NetworkRequirement &left, const NetworkRequir
 }
 
 bool TaskSpecEqual(const TaskSpec &left, const TaskSpec &right) {
-    if (left.task_id != right.task_id || left.process.argv != right.process.argv ||
+    if (left.task_id != right.task_id || left.compute_priority != right.compute_priority ||
+        left.compute_queue_seconds != right.compute_queue_seconds ||
+        left.compute_idle_only != right.compute_idle_only ||
+        left.process.argv != right.process.argv ||
         left.process.environment != right.process.environment ||
         left.process.working_directory != right.process.working_directory ||
+        left.process.compute_session_digest != right.process.compute_session_digest ||
         left.cpu_core_count != right.cpu_core_count || left.memory_bytes != right.memory_bytes ||
         left.cpu_utilization_percent != right.cpu_utilization_percent ||
         left.compute_resources.size() != right.compute_resources.size() || left.network.has_value() != right.network.has_value()) {
@@ -571,6 +590,17 @@ bool NodeToProto(const NodeSnapshot &input, TimePoint monotonic_now, std::int64_
     }
     node->set_memory_bytes(input.descriptor.memory_bytes);
     node->set_accepts_tasks(input.descriptor.accepts_tasks);
+    node->set_compute_sessions_only(input.descriptor.compute_sessions_only);
+    output->set_compute_retired(input.compute_retired);
+    output->set_compute_drain_requested(input.compute_drain_requested);
+    for (const auto &resource : input.compute_resources) {
+        auto &usage = *output->add_compute_reservations();
+        usage.set_resource_id(resource.descriptor.resource_id);
+        auto *reserved = usage.mutable_reserved();
+        reserved->set_memory_bytes(resource.used.memory_bytes);
+        reserved->set_compute_units(resource.used.compute_units);
+        reserved->set_utilization_percent(resource.used.utilization_percent);
+    }
     for (const auto &resource : input.descriptor.compute_resources) {
         ComputeDescriptorToProto(resource, node->add_compute_resources());
     }
@@ -593,6 +623,9 @@ bool NodeToProto(const NodeSnapshot &input, TimePoint monotonic_now, std::int64_
 
 void TaskSpecToProto(const TaskSpec &input, api::TaskSpec *output) {
     output->set_task_id(input.task_id);
+    output->set_compute_priority(input.compute_priority);
+    output->set_compute_queue_seconds(input.compute_queue_seconds);
+    output->set_compute_idle_only(input.compute_idle_only);
     auto *process = output->mutable_process();
     for (const auto &argument : input.process.argv) {
         process->add_argv(argument);
@@ -600,6 +633,7 @@ void TaskSpecToProto(const TaskSpec &input, api::TaskSpec *output) {
     process->mutable_environment()->insert(input.process.environment.begin(),
                                            input.process.environment.end());
     process->set_working_directory(input.process.working_directory);
+    process->set_compute_session_digest(input.process.compute_session_digest);
     auto *resources = output->mutable_resources();
     resources->set_cpu_core_count(input.cpu_core_count);
     resources->set_cpu_utilization_percent(input.cpu_utilization_percent);
@@ -723,6 +757,7 @@ void NodeCommandToProto(const NodeCommand &input, TimePoint monotonic_now,
         process->mutable_environment()->insert(input.process.environment.begin(),
                                                input.process.environment.end());
         process->set_working_directory(input.process.working_directory);
+        process->set_compute_session_digest(input.process.compute_session_digest);
         return;
     }
     if (input.kind == NodeCommandKind::kUpdateComputeShare) {
@@ -761,6 +796,20 @@ void TaskToProto(const TaskSnapshot &input, TimePoint monotonic_now, std::int64_
         PlacementToProto(*placement, output->mutable_placement());
     }
     output->set_status_message(input.status_message);
+    if (!input.spec.process.compute_session_digest.empty()) {
+        auto &stats = *output->mutable_compute_progress();
+        stats.set_input_bytes(input.compute_progress.input_bytes);
+        stats.set_completed_batches(input.compute_progress.completed_batches);
+        stats.set_slices(input.compute_progress.slices);
+        stats.set_compute_ns(input.compute_progress.compute_ns);
+        if (input.compute_progress.contended_ns) {
+            stats.set_contended_ns(*input.compute_progress.contended_ns);
+        }
+        if (input.compute_progress.macs) {
+            stats.set_macs(*input.compute_progress.macs);
+        }
+        stats.set_timer(input.compute_progress.timer);
+    }
     if (input.compute_share_update.has_value()) {
         const TaskComputeShareUpdate &update =
             *input.compute_share_update;
@@ -798,6 +847,7 @@ ControllerServiceImpl::ControllerServiceImpl(ResourceController &controller, Con
     if (!clock_.unix_now_ms) {
         clock_.unix_now_ms = system_clock.unix_now_ms;
     }
+    started_ = Now();
 }
 
 void ControllerServiceImpl::Maintain(
@@ -904,11 +954,17 @@ void ControllerServiceImpl::Heartbeat(google::protobuf::RpcController *rpc_contr
         accepts_tasks = request->runtime_status().accepts_tasks();
         workload_health_error = request->runtime_status().health_error();
     }
-    const Status status = controller_.Heartbeat(
-        request->node_id(), request->agent_instance_id(),
-        request->heartbeat_generation(), now.monotonic, accepts_tasks,
-        std::move(workload_health_error),
-        DeviceStatusFromProto(request->runtime_status()));
+    if (request->retire_compute() && accepts_tasks.value_or(true)) {
+        FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT, "final compute heartbeat must disable admission");
+        return;
+    }
+    const Status status = request->retire_compute()
+                              ? controller_.RetireComputeNode(request->node_id(), request->agent_instance_id(),
+                                                              request->heartbeat_generation(), now.monotonic)
+                              : controller_.Heartbeat(request->node_id(), request->agent_instance_id(),
+                                                      request->heartbeat_generation(), now.monotonic, accepts_tasks,
+                                                      std::move(workload_health_error),
+                                                      DeviceStatusFromProto(request->runtime_status()));
     if (!status.ok()) {
         FailRpc(rpc_controller, status);
         return;
@@ -929,6 +985,74 @@ void ControllerServiceImpl::Heartbeat(google::protobuf::RpcController *rpc_contr
                        << (snapshot->workload_health_error.empty()
                                ? "none"
                                : snapshot->workload_health_error);
+    }
+}
+
+void ControllerServiceImpl::GetComputePool(google::protobuf::RpcController *rpc_controller,
+                                           const api::GetComputePoolRequest *request,
+                                           api::GetComputePoolResponse *response,
+                                           google::protobuf::Closure *done) {
+    brpc::ClosureGuard done_guard(done);
+    if (request == nullptr || response == nullptr) {
+        FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT, "compute pool request and response are required");
+        return;
+    }
+    const auto now = Now();
+    MarkComputeSample(*response, started_.unix_ms, started_.monotonic, now.monotonic);
+    for (const auto &item : controller_.GetComputePool(now.monotonic)) {
+        auto &row = *response->add_groups();
+        row.set_kind(wire::ToProto(item.kind));
+        row.set_reference(item.reference);
+        row.set_registered_devices(item.registered_devices);
+        row.set_ready_low(item.ready_low);
+        row.set_ready_medium(item.ready_medium);
+        row.set_ready_high(item.ready_high);
+        row.set_slots(item.slots);
+        row.set_reserved_slots(item.reserved_slots);
+        row.set_reserved_weight(item.reserved_weight);
+        row.set_max_available_weight(item.max_available_weight);
+        row.set_pending_sessions(item.pending_sessions);
+        row.set_pending_weight(item.pending_weight);
+        row.set_highest_pending_priority(item.highest_pending_priority);
+        row.set_completed_batches_total(item.completed_batches_total);
+        auto *service = row.mutable_service();
+        service->set_timed_batches(item.service.timed_batches);
+        service->set_compute_ns(item.service.compute_ns);
+        service->set_contention_samples(item.service.contention_samples);
+        service->set_contended_ns(item.service.contended_ns);
+        if (item.highest_requested_tier) {
+            row.set_highest_requested_tier(wire::ToProto(*item.highest_requested_tier));
+        }
+    }
+}
+
+void ControllerServiceImpl::ComputeAdmission(google::protobuf::RpcController *rpc_controller,
+                                             const api::ComputeAdmissionRequest *request,
+                                             api::ComputeAdmissionResponse *response,
+                                             google::protobuf::Closure *done) {
+    brpc::ClosureGuard done_guard(done);
+    if (request == nullptr || response == nullptr || !control_limits::IsStableIdentifier(request->node_id())) {
+        FailRpc(rpc_controller, api::ERROR_CODE_INVALID_ARGUMENT, "a compute node ID is required");
+        return;
+    }
+    std::optional<bool> drain;
+    if (request->has_drain()) {
+        drain = request->drain();
+    }
+    const auto result = controller_.ComputeAdmission(request->node_id(), drain);
+    if (!result.status.ok()) {
+        FailRpc(rpc_controller, result.status);
+        return;
+    }
+    const auto now = Now();
+    if (!NodeToProto(result.node, now.monotonic, now.unix_ms, response->mutable_node())) {
+        FailInternal(rpc_controller, "compute node could not be serialized");
+        return;
+    }
+    response->set_idle(result.idle);
+    if (request->has_drain()) {
+        ABSL_LOG(INFO) << "compute.admission node=" << request->node_id()
+                       << " operator_drain=" << request->drain() << " idle=" << result.idle;
     }
 }
 
@@ -1039,6 +1163,7 @@ void ControllerServiceImpl::SubmitTask(google::protobuf::RpcController *rpc_cont
         return;
     }
 
+    coordinator_.TryAcquireCompute(*snapshot, now.monotonic);
     snapshot = controller_.GetTask(task.task_id);
     if (!snapshot.has_value()) {
         FailInternal(rpc_controller, "submitted task is missing after scheduling");
@@ -1095,7 +1220,11 @@ void ControllerServiceImpl::ListTasks(
     }
     const CurrentTime now = Now();
     const TaskSnapshotPage page =
-        controller_.ListTasksPage(request->page_token(), page_size);
+        controller_.ListTasksPage(request->page_token(), page_size, request->active_compute_only());
+    response->set_active_compute_only(request->active_compute_only());
+    if (request->active_compute_only()) {
+        MarkComputeSample(*response, started_.unix_ms, started_.monotonic, now.monotonic);
+    }
     std::size_t response_bytes = 0;
     std::string last_task_id;
     bool byte_limited = false;
@@ -1132,37 +1261,20 @@ void ControllerServiceImpl::CancelTask(google::protobuf::RpcController *rpc_cont
                 "cancel-task request, response, and bounded task_id are required");
         return;
     }
-    const auto task_before_cancel = controller_.GetTask(request->task_id());
-    std::optional<Allocation> allocation;
-    std::string agent_instance_id;
-    if (task_before_cancel.has_value() && task_before_cancel->allocation.has_value()) {
-        allocation = task_before_cancel->allocation;
-        const auto node = controller_.GetNode(allocation->node_id);
-        if (node.has_value()) {
-            agent_instance_id = node->agent_instance_id;
-        }
-    }
-    const Status status = controller_.CancelTask(
-        {request->task_id(), "canceled by client"});
+    TaskCancellationSnapshot receipt;
+    const Status status = controller_.CancelTask({request->task_id(), "canceled by client"}, &receipt);
     if (!status.ok()) {
         FailRpc(rpc_controller, status);
         return;
     }
-    if (allocation.has_value() && !agent_instance_id.empty()) {
-        command_queue_.EnqueueCancel(*allocation, agent_instance_id);
+    if (receipt.task.allocation && !receipt.agent_instance_id.empty()) {
+        command_queue_.EnqueueCancel(*receipt.task.allocation, receipt.agent_instance_id);
     }
     const CurrentTime now = Now();
-    const auto snapshot = controller_.GetTask(request->task_id());
-    if (!snapshot.has_value()) {
-        FailInternal(rpc_controller, "canceled task is missing from controller state");
-        return;
-    }
-    TaskToProto(*snapshot, now.monotonic, now.unix_ms, response->mutable_task());
+    TaskToProto(receipt.task, now.monotonic, now.unix_ms, response->mutable_task());
     coordinator_.Reconcile(now.monotonic);
     ABSL_LOG(INFO) << "task.cancel_requested task=" << request->task_id()
-                   << " state="
-                   << ShortEnumName(
-                          api::TaskState_Name(ToProto(snapshot->state)));
+                   << " state=" << ShortEnumName(api::TaskState_Name(ToProto(receipt.task.state)));
 }
 
 void ControllerServiceImpl::UpdateTaskComputeShare(
@@ -1223,6 +1335,14 @@ void ControllerServiceImpl::UpdateTaskComputeShare(
     if (!snapshot.has_value()) {
         FailInternal(rpc_controller,
                      "updated task is missing after command creation");
+        return;
+    }
+    if (!snapshot->compute_share_update ||
+        snapshot->compute_share_update->revision != result.update->revision) {
+        // A fast acknowledgement and another writer may have raced the
+        // reply. Never tell the first writer to follow the second revision.
+        FailRpc(rpc_controller, api::ERROR_CODE_FAILED_PRECONDITION,
+                "compute-share revision changed before confirmation; check task status");
         return;
     }
     TaskToProto(*snapshot, request_time.monotonic, request_time.unix_ms,
@@ -1418,6 +1538,14 @@ void ControllerServiceImpl::PollNodeCommands(
                 continue;
             }
             delivery.allocation = *task->allocation;
+        } else if (command.kind == NodeCommandKind::kCancelTask && command.allocation.compute_session) {
+            // The lease may have expired while this long poll was returning.
+            const auto task = controller_.GetTask(command.allocation.task_id);
+            if (!task || task->state != TaskState::kCanceling || !task->allocation ||
+                task->allocation->allocation_id != command.allocation.allocation_id) {
+                command_queue_.Discard(command.command_id);
+                continue;
+            }
         } else if (command.kind ==
                    NodeCommandKind::kUpdateComputeShare) {
             const auto task =

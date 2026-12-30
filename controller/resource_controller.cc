@@ -1,15 +1,59 @@
 #include "controller/resource_controller.h"
 
 #include "common/control_limits.h"
+#include "compute/shape.h"
 #include "controller/placement_policy.h"
+#include "controller/sequence.h"
 
 #include <algorithm>
+#include <cctype>
 #include <limits>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 namespace drex::controller {
 namespace {
+
+std::string NormalizedUuid(std::string value) {
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return value;
+}
+
+// The NVML provider uses both gpu:<UUID> and labels["uuid"]. Legacy
+// process inventories may use local names alone, which are not global IDs.
+std::string GpuUuid(const ComputeResourceDescriptor &resource) {
+    if (resource.kind != ComputeKind::kGpu) {
+        return {};
+    }
+    const auto label = resource.labels.find("uuid");
+    if (label != resource.labels.end()) {
+        return NormalizedUuid(label->second);
+    }
+    if (resource.resource_id.rfind("gpu:GPU-", 0) == 0) {
+        return NormalizedUuid(resource.resource_id.substr(4));
+    }
+    return {};
+}
+
+using DeviceKey = std::tuple<ComputeKind, std::string, std::string>;
+
+std::optional<DeviceKey> PhysicalIdentity(const ComputeResourceDescriptor &resource) {
+    if (resource.kind == ComputeKind::kGpu) {
+        const auto uuid = GpuUuid(resource);
+        return uuid.empty() ? std::nullopt : std::optional<DeviceKey>{{resource.kind, {}, uuid}};
+    }
+    const auto physical = resource.labels.find("hardware_backed");
+    const auto uid = resource.labels.find("drex.device.uid");
+    if (resource.kind != ComputeKind::kCpu && !resource.vendor.empty() &&
+        physical != resource.labels.end() && physical->second == "true" &&
+        uid != resource.labels.end() && control_limits::IsStableIdentifier(uid->second)) {
+        return DeviceKey{resource.kind, resource.vendor, uid->second};
+    }
+    return std::nullopt;
+}
 
 bool IsBoundedIdentifier(std::string_view value) {
     return control_limits::IsStableIdentifier(value);
@@ -106,6 +150,46 @@ bool HasRequiredLabels(const std::map<std::string, std::string> &available,
     });
 }
 
+bool IsSessionProfile(const std::string &profile) {
+    return profile == compute::kProfile || profile == compute::kReferenceProfile;
+}
+
+bool HasConsistentSessionMode(const ComputeResourceDescriptor &descriptor) {
+    const auto simulated = descriptor.labels.find("simulated");
+    const auto physical = descriptor.labels.find("hardware_backed");
+    const bool builtin = descriptor.kind == ComputeKind::kCpu || descriptor.kind == ComputeKind::kGpu;
+    if (descriptor.profile == compute::kReferenceProfile) {
+        return !builtin && simulated != descriptor.labels.end() && simulated->second == "true" &&
+               (physical == descriptor.labels.end() || physical->second == "false");
+    }
+    // Native CPU and CUDA Agents predate the explicit mode labels.
+    return (simulated == descriptor.labels.end() || simulated->second == "false") &&
+           (physical == descriptor.labels.end() ? builtin : physical->second == "true");
+}
+
+bool SupportsSessionSharing(const ComputeResourceDescriptor &descriptor) {
+    const auto mode = descriptor.labels.find(compute::kSharingLabel);
+    return IsSessionProfile(descriptor.profile) && mode != descriptor.labels.end() &&
+           mode->second == compute::kSharingMode && descriptor.capacity.compute_units > 1;
+}
+
+bool MatchesSessionMode(const ComputeResourceDescriptor &descriptor, const ComputeRequirement &requirement) {
+    const auto label = descriptor.labels.find("simulated");
+    const bool simulated = label != descriptor.labels.end() && label->second == "true";
+    const bool reference = requirement.profile == compute::kReferenceProfile;
+    if (reference != simulated || reference != (descriptor.profile == compute::kReferenceProfile)) {
+        return false;
+    }
+    if (requirement.utilization_percent < 100 && !SupportsSessionSharing(descriptor)) {
+        return false;
+    }
+    if (!reference && descriptor.kind != ComputeKind::kCpu && descriptor.kind != ComputeKind::kGpu) {
+        const auto physical = descriptor.labels.find("hardware_backed");
+        return physical != descriptor.labels.end() && physical->second == "true";
+    }
+    return true;
+}
+
 bool FitsComputeResource(const ComputeResourceDescriptor &descriptor, const ComputeUsage &used,
                          const ComputeRequirement &requirement) {
     return !WouldExceed(descriptor.capacity.memory_bytes, used.memory_bytes, requirement.memory_bytes) &&
@@ -123,6 +207,71 @@ bool MatchesComputeResource(const ComputeResourceDescriptor &descriptor, const C
         return false;
     }
     return FitsComputeResource(descriptor, used, requirement);
+}
+
+// Retain the furthest point reached by any candidate in the actual scan.
+// Do not expose arbitrary worker labels or trigger a second inventory RPC.
+enum class SessionMatch : std::uint8_t { kNone,
+                                         kKind,
+                                         kTier,
+                                         kSharing,
+                                         kFeatures,
+                                         kCompatible };
+
+SessionMatch MatchDepth(const ComputeResourceDescriptor &slot, const ComputeRequirement &request) {
+    const auto node = request.required_labels.find(compute::kNodeLabel);
+    if (node != request.required_labels.end()) {
+        const auto actual = slot.labels.find(compute::kNodeLabel);
+        if (actual == slot.labels.end() || actual->second != node->second) {
+            return SessionMatch::kNone;
+        }
+    }
+    if (slot.kind != request.kind || (!request.profile.empty() && slot.profile != request.profile)) {
+        return SessionMatch::kNone;
+    }
+    if (request.minimum_tier && TierRank(slot.tier) < TierRank(*request.minimum_tier)) {
+        return SessionMatch::kKind;
+    }
+    if (!MatchesSessionMode(slot, request)) {
+        return SessionMatch::kTier;
+    }
+    if (!HasRequiredLabels(slot.labels, request.required_labels)) {
+        return SessionMatch::kSharing;
+    }
+    return FitsComputeResource(slot, {}, request) ? SessionMatch::kCompatible : SessionMatch::kFeatures;
+}
+
+std::string WaitingFor(SessionMatch depth, const ComputeRequirement &request) {
+    switch (depth) {
+    case SessionMatch::kNone:
+        if (request.required_labels.count(compute::kNodeLabel)) {
+            return "no ready Agent advertises the requested node, device and mode (check drex nodes)";
+        }
+        return "no ready Agent for the requested device and mode (check drex nodes)";
+    case SessionMatch::kKind:
+        return "no matching Agent meets the minimum tier (check drex capacity)";
+    case SessionMatch::kTier:
+        return "weighted sharing requires a compatible Agent with --max_sessions >= 2";
+    case SessionMatch::kSharing: {
+        std::string message = "no matching Agent advertises all required features";
+        for (const auto *key : {compute::kIterateLabel, compute::kLeaseLabel, compute::kRankingLabel,
+                                compute::kQueryBatchLabel}) {
+            if (request.required_labels.count(key) != 0) {
+                message += " " + std::string(key);
+            }
+        }
+        return message + " (check drex nodes --output=json)";
+    }
+    case SessionMatch::kFeatures:
+        return "matching device too small for the requested compute session";
+    case SessionMatch::kCompatible:
+        return "waiting for a free slot or sufficient weight (check drex capacity)";
+    }
+    return "waiting for a compatible compute session";
+}
+
+std::string AcquisitionTimeout(const std::string &reason) {
+    return reason.empty() ? "compute acquisition timed out" : "compute acquisition timed out: " + reason;
 }
 
 bool MatchesNetworkChannel(const NetworkChannelDescriptor &descriptor, std::uint64_t used_bandwidth_mbps,
@@ -155,6 +304,7 @@ bool NetworkDescriptorEqual(const NetworkChannelDescriptor &left, const NetworkC
 bool NodeInventoryEqual(const NodeDescriptor &left, const NodeDescriptor &right) {
     if (left.node_id != right.node_id || left.endpoint != right.endpoint ||
         left.execution_model_version != right.execution_model_version ||
+        left.compute_sessions_only != right.compute_sessions_only ||
         left.cpu_core_count != right.cpu_core_count ||
         left.cpu_core_ids != right.cpu_core_ids ||
         left.memory_bytes != right.memory_bytes ||
@@ -223,6 +373,49 @@ bool DeviceAcceptsTasks(
                        });
 }
 
+std::uint32_t ReservedShare(const ComputeAllocation &slot, const std::optional<TaskComputeShareUpdate> &share) {
+    if (share && share->state == TaskComputeShareUpdateState::kPending && share->resource_id == slot.resource_id &&
+        share->target_utilization_percent > share->previous_utilization_percent) {
+        return slot.utilization_percent + (share->target_utilization_percent - share->previous_utilization_percent);
+    }
+    return slot.utilization_percent;
+}
+
+struct YieldOffer {
+    const Allocation *allocation;
+    std::uint32_t share;
+    std::uint32_t priority;
+};
+
+std::uint32_t SelectVolunteers(const std::vector<YieldOffer> &offers, std::uint32_t needed) {
+    // At most 255 nonempty subsets on an eight-session Agent. Minimize
+    // interruptions, then excess share, then the priority of affected jobs.
+    static_assert(compute::kMaxSessions <= 8);
+    if (offers.empty() || offers.size() > compute::kMaxSessions) {
+        return 0;
+    }
+    std::uint32_t selected = 0;
+    std::tuple<std::uint32_t, std::uint32_t, std::uint32_t> best{};
+    for (std::uint32_t mask = 1; mask < (1U << offers.size()); ++mask) {
+        std::uint32_t count = 0;
+        std::uint32_t total = 0;
+        std::uint32_t priority = 0;
+        for (std::size_t i = 0; i < offers.size(); ++i) {
+            if ((mask & (1U << i)) != 0) {
+                ++count;
+                total += offers[i].share;
+                priority += offers[i].priority;
+            }
+        }
+        const auto score = std::make_tuple(count, total, priority);
+        if (total >= needed && (selected == 0 || score < best)) {
+            selected = mask;
+            best = score;
+        }
+    }
+    return selected;
+}
+
 } // namespace
 
 ResourceController::ResourceController(
@@ -230,8 +423,9 @@ ResourceController::ResourceController(
     std::shared_ptr<const PlacementPolicy> placement_policy)
     : max_terminal_tasks_(std::max<std::size_t>(max_terminal_tasks, 1)),
       placement_policy_(placement_policy == nullptr
-                            ? MakeFirstFitPlacementPolicy()
-                            : std::move(placement_policy)) {}
+                            ? MakeDefaultPlacementPolicy()
+                            : std::move(placement_policy)),
+      next_allocation_generation_(NewSequenceBase()) {}
 
 Status::Status(StatusCode code, std::string message) : code_(code), message_(std::move(message)) {}
 
@@ -309,6 +503,7 @@ Status ResourceController::ValidateNode(const NodeDescriptor &node, const std::s
     }
 
     std::set<std::string> resource_ids;
+    std::set<DeviceKey> devices;
     for (const auto &resource : node.compute_resources) {
         if (!IsBoundedIdentifier(resource.resource_id)) {
             return Status::Error(StatusCode::kInvalidArgument,
@@ -322,6 +517,31 @@ Status ResourceController::ValidateNode(const NodeDescriptor &node, const std::s
         }
         if (!resource_ids.insert(resource.resource_id).second) {
             return Status::Error(StatusCode::kInvalidArgument, "compute resource_id must be unique within a node");
+        }
+        if (resource.kind == ComputeKind::kGpu) {
+            const auto uuid = GpuUuid(resource);
+            if ((node.compute_sessions_only && uuid.empty()) ||
+                (resource.resource_id.rfind("gpu:GPU-", 0) == 0 &&
+                 uuid != NormalizedUuid(resource.resource_id.substr(4)))) {
+                return Status::Error(StatusCode::kInvalidArgument, "missing or inconsistent GPU UUID");
+            }
+        }
+        const auto identity_label = resource.labels.find(compute::kNodeLabel);
+        if (node.compute_sessions_only && identity_label != resource.labels.end() &&
+            identity_label->second != node.node_id) {
+            return Status::Error(StatusCode::kInvalidArgument, "compute node label must equal node_id");
+        }
+        if (node.compute_sessions_only && IsSessionProfile(resource.profile) &&
+            (resource.kind == ComputeKind::kCustom || !HasConsistentSessionMode(resource))) {
+            return Status::Error(StatusCode::kInvalidArgument, "compute session profile and device mode disagree");
+        }
+        const auto identity = PhysicalIdentity(resource);
+        if (identity && !devices.insert(*identity).second) {
+            return Status::Error(StatusCode::kInvalidArgument, "duplicate physical device within a node");
+        }
+        if (node.compute_sessions_only && resource.profile == compute::kProfile &&
+            resource.kind != ComputeKind::kCpu && !identity) {
+            return Status::Error(StatusCode::kInvalidArgument, "physical accelerator session requires a device identity");
         }
         if (!IsBoundedIdentifier(resource.profile) ||
             TierRank(resource.tier) == 0) {
@@ -393,10 +613,37 @@ Status ResourceController::ValidateNode(const NodeDescriptor &node, const std::s
     return Status::Ok();
 }
 
-Status ResourceController::ValidateTask(const TaskSpec &task) {
-    if (!IsBoundedIdentifier(task.task_id)) {
-        return Status::Error(StatusCode::kInvalidArgument,
-                             "task_id must contain 1 to 255 bytes");
+static bool ValidSessionSlot(const TaskSpec &task) {
+    const auto &slot = task.compute_resources.front();
+    if (slot.count != 1 || slot.kind == ComputeKind::kCustom) {
+        return false;
+    }
+    const bool native = slot.kind == ComputeKind::kCpu || slot.kind == ComputeKind::kGpu;
+    if (!IsSessionProfile(slot.profile)) {
+        // Preserve exclusive legacy CPU/GPU sessions. They cannot target a
+        // reference device, even using an empty profile as a wildcard.
+        return native && slot.utilization_percent == 100;
+    }
+    if (slot.profile == compute::kReferenceProfile) {
+        const auto simulation = slot.required_labels.find("simulated");
+        if (native || simulation == slot.required_labels.end() || simulation->second != "true") {
+            return false;
+        }
+    }
+    return slot.compute_units == 1 && slot.memory_bytes == compute::kSessionBytes &&
+           task.cpu_core_count == 1 && task.memory_bytes == compute::kHostBytes;
+}
+
+static Status ValidateExecution(const TaskSpec &task) {
+    if (!task.process.compute_session_digest.empty()) {
+        if (task.process.compute_session_digest.size() != 32 ||
+            !task.process.argv.empty() || !task.process.environment.empty() ||
+            !task.process.working_directory.empty() ||
+            task.compute_resources.size() != 1 || !ValidSessionSlot(task)) {
+            return Status::Error(StatusCode::kInvalidArgument,
+                                 "compute sessions require a 32-byte digest, one valid compute slot and no executable");
+        }
+        return Status::Ok();
     }
     if (task.process.argv.empty() ||
         task.process.argv.size() > control_limits::kMaximumArguments ||
@@ -441,6 +688,29 @@ Status ResourceController::ValidateTask(const TaskSpec &task) {
     if (process_bytes > control_limits::kMaximumProcessBytes) {
         return Status::Error(StatusCode::kInvalidArgument,
                              "process specification exceeds 65536 bytes");
+    }
+    return Status::Ok();
+}
+
+Status ResourceController::ValidateTask(const TaskSpec &task) {
+    if (task.compute_idle_only && (task.process.compute_session_digest.empty() || task.compute_queue_seconds != 0)) {
+        return Status::Error(StatusCode::kInvalidArgument, "idle-only admission requires a compute session without a queue wait");
+    }
+    if (task.compute_priority > compute::kMaxAdmissionPriority ||
+        (task.compute_priority != 0 && task.process.compute_session_digest.empty())) {
+        return Status::Error(StatusCode::kInvalidArgument, "priority 1..9 is only available for compute sessions");
+    }
+    if (task.compute_queue_seconds > compute::kMaxQueueSeconds ||
+        (task.compute_queue_seconds != 0 && task.process.compute_session_digest.empty())) {
+        return Status::Error(StatusCode::kInvalidArgument, "queue wait 1..300 seconds is only available for compute sessions");
+    }
+    if (!IsBoundedIdentifier(task.task_id)) {
+        return Status::Error(StatusCode::kInvalidArgument,
+                             "task_id must contain 1 to 255 bytes");
+    }
+    auto execution = ValidateExecution(task);
+    if (!execution.ok()) {
+        return execution;
     }
     const bool has_accelerator = std::any_of(
         task.compute_resources.begin(), task.compute_resources.end(),
@@ -578,6 +848,31 @@ bool ResourceController::CanReportTransition(TaskStateTransition transition) {
     return false;
 }
 
+Status ResourceController::CheckDeviceOwnershipLocked(const NodeDescriptor &node) const {
+    std::set<DeviceKey> requested;
+    for (const auto &resource : node.compute_resources) {
+        if (const auto identity = PhysicalIdentity(resource)) {
+            requested.insert(*identity);
+        }
+    }
+    if (requested.empty()) {
+        return Status::Ok();
+    }
+    for (const auto &[id, owner] : nodes_) {
+        if (id == node.node_id ||
+            (owner.health == NodeHealth::kStale && !HasActiveAllocations(owner))) {
+            continue;
+        }
+        for (const auto &resource : owner.descriptor.compute_resources) {
+            const auto identity = PhysicalIdentity(resource);
+            if (identity && requested.count(*identity) != 0) {
+                return Status::Error(StatusCode::kFailedPrecondition, "physical device already owned by node " + id);
+            }
+        }
+    }
+    return Status::Ok();
+}
+
 Status ResourceController::RegisterNode(
     const NodeDescriptor &node, const std::string &agent_instance_id,
     std::uint64_t heartbeat_generation, TimePoint now,
@@ -598,10 +893,17 @@ Status ResourceController::RegisterNode(
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
+    auto ownership = CheckDeviceOwnershipLocked(node);
+    if (!ownership.ok()) {
+        return ownership;
+    }
     auto existing = nodes_.find(node.node_id);
     if (existing != nodes_.end()) {
         NodeRecord &record = existing->second;
         const bool same_instance = record.agent_instance_id == agent_instance_id;
+        if (record.compute_retired && same_instance) {
+            return Status::Error(StatusCode::kFailedPrecondition, "compute instance already retired");
+        }
         if (same_instance && heartbeat_generation < record.heartbeat_generation) {
             return Status::Error(StatusCode::kFailedPrecondition, "heartbeat generation moved backwards");
         }
@@ -627,6 +929,10 @@ Status ResourceController::RegisterNode(
             }
         }
         record.descriptor.accepts_tasks = node.accepts_tasks;
+        record.compute_retired = false;
+        if (!node.compute_sessions_only) {
+            record.compute_drain_requested = false;
+        }
         record.agent_instance_id = agent_instance_id;
         record.heartbeat_generation = heartbeat_generation;
         record.last_heartbeat = now;
@@ -674,14 +980,21 @@ Status ResourceController::Heartbeat(
     if (node == nodes_.end()) {
         return Status::Error(StatusCode::kNotFound, "node is not registered");
     }
-    if (agent_instance_id != node->second.agent_instance_id) {
+    if (agent_instance_id != node->second.agent_instance_id || node->second.compute_retired) {
         return Status::Error(StatusCode::kFailedPrecondition,
-                             "heartbeat belongs to a different agent instance");
+                             "heartbeat belongs to a different or retired agent instance");
     }
     if (heartbeat_generation < node->second.heartbeat_generation) {
         return Status::Error(StatusCode::kFailedPrecondition, "heartbeat generation moved backwards");
     }
 
+    // A stale node may have lost its physical devices to a new owner.
+    if (node->second.health == NodeHealth::kStale) {
+        auto ownership = CheckDeviceOwnershipLocked(node->second.descriptor);
+        if (!ownership.ok()) {
+            return ownership;
+        }
+    }
     Status validation = ValidateDeviceStatus(node->second.descriptor, device_status);
     if (!validation.ok()) {
         return validation;
@@ -694,6 +1007,71 @@ Status ResourceController::Heartbeat(
     if (accepts_tasks.has_value()) {
         node->second.descriptor.accepts_tasks = *accepts_tasks;
         node->second.workload_health_error = std::move(workload_health_error);
+    }
+    return Status::Ok();
+}
+
+ComputeAdmissionResult ResourceController::ComputeAdmission(const std::string &node_id, std::optional<bool> drain) {
+    if (!IsBoundedIdentifier(node_id)) {
+        return {Status::Error(StatusCode::kInvalidArgument, "a bounded node ID is required"), {}, false};
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto node = nodes_.find(node_id);
+    if (node == nodes_.end()) {
+        return {Status::Error(StatusCode::kNotFound, "node is not registered"), {}, false};
+    }
+    auto &record = node->second;
+    if (!record.descriptor.compute_sessions_only) {
+        return {Status::Error(StatusCode::kFailedPrecondition, "expected a dedicated compute node"), {}, false};
+    }
+    if (drain.has_value()) {
+        record.compute_drain_requested = *drain;
+    }
+    return {Status::Ok(), MakeNodeSnapshot(record), !HasActiveAllocations(record)};
+}
+
+Status ResourceController::RetireComputeNode(const std::string &node_id,
+                                             const std::string &agent_instance_id,
+                                             std::uint64_t heartbeat_generation, TimePoint now) {
+    if (!IsBoundedIdentifier(node_id) || !IsBoundedIdentifier(agent_instance_id) || heartbeat_generation == 0) {
+        return Status::Error(StatusCode::kInvalidArgument, "invalid compute retirement identity or generation");
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto node = nodes_.find(node_id);
+    if (node == nodes_.end()) {
+        return Status::Error(StatusCode::kNotFound, "node is not registered");
+    }
+    auto &record = node->second;
+    if (!record.descriptor.compute_sessions_only || record.agent_instance_id != agent_instance_id) {
+        return Status::Error(StatusCode::kFailedPrecondition, "not the owning compute instance");
+    }
+    if (record.compute_retired && heartbeat_generation == record.heartbeat_generation) {
+        return Status::Ok();
+    }
+    if (record.compute_retired || heartbeat_generation <= record.heartbeat_generation) {
+        return Status::Error(StatusCode::kFailedPrecondition, "invalid final heartbeat generation");
+    }
+
+    // The Agent has already stopped execution. Close all reservations under
+    // the same lock that gates new placement and replacement registration.
+    record.compute_retired = true;
+    record.heartbeat_generation = heartbeat_generation;
+    record.last_heartbeat = now;
+    record.health = NodeHealth::kStale;
+    record.descriptor.accepts_tasks = false;
+    record.workload_health_error = "compute Agent stopped";
+    for (auto &[id, task] : tasks_) {
+        (void)id;
+        if (!task.allocation || task.allocation->node_id != node_id) {
+            continue;
+        }
+        if (task.allocation->lease.expires_at <= now) {
+            FinishTask(&task, TaskState::kExpired, "allocation lease expired before compute Agent stopped");
+        } else if (task.state == TaskState::kCanceling) {
+            FinishTask(&task, TaskState::kCanceled, "compute Agent stopped during cancellation");
+        } else {
+            FinishTask(&task, TaskState::kFailed, "compute Agent stopped before session release");
+        }
     }
     return Status::Ok();
 }
@@ -740,7 +1118,7 @@ std::size_t ResourceController::MarkStaleNodes(TimePoint now, std::chrono::milli
 }
 
 Status ResourceController::SubmitTask(
-    const TaskSpec &task, std::chrono::milliseconds lease_duration) {
+    const TaskSpec &task, std::chrono::milliseconds lease_duration, TimePoint submitted_at) {
     Status validation = ValidateTask(task);
     if (!validation.ok()) {
         return validation;
@@ -750,6 +1128,9 @@ Status ResourceController::SubmitTask(
         return Status::Error(StatusCode::kInvalidArgument,
                              "task lease duration must be positive");
     }
+    if (!task.process.compute_session_digest.empty() && lease_duration > compute::kMaxSessionLease) {
+        return Status::Error(StatusCode::kInvalidArgument, "compute session lease exceeds 60 seconds");
+    }
 
     std::lock_guard<std::mutex> lock(mutex_);
     if (tasks_.find(task.task_id) != tasks_.end()) {
@@ -758,12 +1139,21 @@ Status ResourceController::SubmitTask(
     TaskRecord record;
     record.spec = task;
     record.lease_duration = lease_duration;
+    if (!task.process.compute_session_digest.empty()) {
+        const auto wait = task.compute_queue_seconds == 0
+                              ? compute::kAcquisitionTimeout
+                              : std::chrono::seconds(task.compute_queue_seconds);
+        record.queue_limit = submitted_at + wait;
+        record.queue_deadline = std::min(record.queue_limit, submitted_at + compute::kAcquisitionTimeout);
+        pending_sessions_.insert(task.task_id);
+    }
     tasks_.emplace(task.task_id, std::move(record));
     return Status::Ok();
 }
 
 bool ResourceController::TryCreateAllocation(const NodeRecord &node, const TaskSpec &task, Allocation *allocation) const {
-    if (node.health != NodeHealth::kHealthy || !node.descriptor.accepts_tasks ||
+    if (node.health != NodeHealth::kHealthy || !node.AcceptsTasks() ||
+        node.descriptor.compute_sessions_only != !task.process.compute_session_digest.empty() ||
         allocation == nullptr) {
         return false;
     }
@@ -837,6 +1227,8 @@ bool ResourceController::TryCreateAllocation(const NodeRecord &node, const TaskS
         for (const auto &[resource_id, resource] : node.compute_resources) {
             if (selected_resources.find(resource_id) != selected_resources.end() ||
                 !DeviceAcceptsTasks(node.descriptor, node.device_status, resource_id) ||
+                (task.compute_idle_only && resource.used.compute_units != 0) ||
+                (node.descriptor.compute_sessions_only && !MatchesSessionMode(resource.descriptor, requirement)) ||
                 !MatchesComputeResource(resource.descriptor, resource.used, requirement)) {
                 continue;
             }
@@ -896,6 +1288,42 @@ void ResourceController::ReserveAllocation(NodeRecord *node, const Allocation &a
     }
 }
 
+bool ResourceController::HasPriorClaimLocked(const NodeRecord &node, const TaskRecord &request, TimePoint now) const {
+    if (!request.claim_until) {
+        return false;
+    }
+    for (const auto &id : pending_sessions_) {
+        const auto &other = tasks_.at(id);
+        if (!other.claim_until || *other.claim_until <= now) {
+            continue;
+        }
+        // Opportunistic admissions never jump ahead of regular claims,
+        // even when the job that is borrowing has a higher priority.
+        if (other.spec.compute_idle_only != request.spec.compute_idle_only) {
+            if (other.spec.compute_idle_only) {
+                continue;
+            }
+        } else if (other.spec.compute_priority < request.spec.compute_priority ||
+                   (other.spec.compute_priority == request.spec.compute_priority && other.claim_order >= request.claim_order)) {
+            continue;
+        }
+        // Protect partial releases only during a planned handoff. Without
+        // this, lower-priority work could take the first volunteer's share.
+        if (other.handoff && other.handoff->node_id == node.descriptor.node_id && other.handoff->until > now &&
+            other.spec.compute_resources.front().kind == request.spec.compute_resources.front().kind &&
+            other.spec.compute_resources.front().profile == request.spec.compute_resources.front().profile) {
+            return true;
+        }
+        // An unavailable tier, an incompatible mode or a weight that does
+        // not fit must not block another client from using this device.
+        Allocation proposal;
+        if (TryCreateAllocation(node, other.spec, &proposal)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 AllocationResult ResourceController::Allocate(const std::string &task_id, std::chrono::milliseconds lease_duration, TimePoint now) {
     if (!IsBoundedIdentifier(task_id) ||
         lease_duration <= std::chrono::milliseconds::zero()) {
@@ -918,7 +1346,26 @@ AllocationResult ResourceController::Allocate(const std::string &task_id, std::c
                                   "only a pending task can be allocated"),
                     std::nullopt};
         }
-        task_spec = task->second.spec;
+        if (now >= task->second.queue_deadline.value_or(TimePoint::max())) {
+            const auto message = AcquisitionTimeout(task->second.status_message);
+            FinishTask(&task->second, TaskState::kExpired, message);
+            return {Status::Error(StatusCode::kFailedPrecondition, message),
+                    std::nullopt};
+        }
+        auto &record = task->second;
+        if (record.queue_deadline) {
+            // Long waits require an active claimant. Retried allocation
+            // attempts extend only the idle deadline, never the total limit.
+            record.queue_deadline = std::min(record.queue_limit, now + compute::kAcquisitionTimeout);
+            // Only a client attempting to acquire a slot can keep a place
+            // in line. Neither status lookups nor reconciliation do so.
+            if (!record.claim_until || *record.claim_until <= now) {
+                record.claim_order = next_claim_order_++;
+                record.handoff.reset();
+            }
+            record.claim_until = std::min(*record.queue_deadline, now + compute::kClaimWindow);
+        }
+        task_spec = record.spec;
         placement_policy = placement_policy_;
         if (!nodes_.empty()) {
             scan_end_node_id = nodes_.rbegin()->first;
@@ -926,10 +1373,13 @@ AllocationResult ResourceController::Allocate(const std::string &task_id, std::c
     }
 
     std::optional<PlacementCandidate> selected_candidate;
+    const bool session = !task_spec.process.compute_session_digest.empty();
+    auto match = SessionMatch::kNone;
     std::string after_node_id;
     bool scan_complete = scan_end_node_id.empty();
     while (!scan_complete) {
-        std::optional<PlacementCandidate> candidate;
+        PlacementCandidate candidate;
+        bool feasible = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             const auto task = tasks_.find(task_id);
@@ -952,12 +1402,20 @@ AllocationResult ResourceController::Allocate(const std::string &task_id, std::c
                    node->first <= scan_end_node_id) {
                 after_node_id = node->first;
                 Allocation proposed_allocation;
-                if (TryCreateAllocation(node->second, task_spec,
-                                        &proposed_allocation)) {
+                if (TryCreateAllocation(node->second, task_spec, &proposed_allocation) &&
+                    !HasPriorClaimLocked(node->second, task->second, now)) {
                     candidate = PlacementCandidate{
                         MakeNodeSnapshot(node->second),
                         std::move(proposed_allocation)};
+                    feasible = true;
                     break;
+                }
+                const auto &record = node->second;
+                if (session && match != SessionMatch::kCompatible && record.health == NodeHealth::kHealthy &&
+                    record.AcceptsTasks() && record.descriptor.compute_sessions_only) {
+                    for (const auto &slot : record.descriptor.compute_resources) {
+                        match = std::max(match, MatchDepth(slot, task_spec.compute_resources.front()));
+                    }
                 }
                 ++node;
             }
@@ -965,13 +1423,13 @@ AllocationResult ResourceController::Allocate(const std::string &task_id, std::c
                             after_node_id >= scan_end_node_id;
         }
 
-        if (!candidate.has_value()) {
+        if (!feasible) {
             continue;
         }
         PlacementDecision decision{PlacementDecision::kKeepCurrent};
         try {
             decision = placement_policy->Consider(
-                task_spec, *candidate,
+                task_spec, candidate,
                 selected_candidate.has_value() ? &*selected_candidate
                                                : nullptr);
         } catch (...) {
@@ -990,6 +1448,14 @@ AllocationResult ResourceController::Allocate(const std::string &task_id, std::c
         }
     }
     if (!selected_candidate.has_value()) {
+        if (session) {
+            const auto reason = WaitingFor(match, task_spec.compute_resources.front());
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto task = tasks_.find(task_id);
+            if (task != tasks_.end() && task->second.state == TaskState::kPending) {
+                task->second.status_message = reason;
+            }
+        }
         return {Status::Error(StatusCode::kResourceExhausted,
                               "no healthy node satisfies the task requirements"),
                 std::nullopt};
@@ -1012,8 +1478,8 @@ AllocationResult ResourceController::Allocate(const std::string &task_id, std::c
     auto selected_node = nodes_.find(selected_node_id);
     Allocation allocation;
     if (selected_node == nodes_.end() ||
-        !TryCreateAllocation(selected_node->second, task->second.spec,
-                             &allocation)) {
+        !TryCreateAllocation(selected_node->second, task->second.spec, &allocation) ||
+        HasPriorClaimLocked(selected_node->second, task->second, now)) {
         return {Status::Error(
                     StatusCode::kResourceExhausted,
                     "selected node changed before its allocation was reserved"),
@@ -1025,9 +1491,14 @@ AllocationResult ResourceController::Allocate(const std::string &task_id, std::c
     allocation.lease.lease_id = "lease-" + std::to_string(generation);
     allocation.lease.generation = generation;
     allocation.lease.expires_at = now + lease_duration;
+    allocation.compute_session = !task->second.spec.process.compute_session_digest.empty();
     ReserveAllocation(&node, allocation);
 
     task->second.state = TaskState::kAllocated;
+    pending_sessions_.erase(task_id);
+    task->second.claim_until.reset();
+    task->second.handoff.reset();
+    task->second.queue_deadline.reset();
     task->second.allocation = allocation;
     task->second.last_allocation_generation = generation;
     task->second.status_message.clear();
@@ -1046,6 +1517,29 @@ void ResourceController::SupersedePendingComputeShareUpdate(
     task->compute_share_update->message = std::move(message);
 }
 
+void ResourceController::UnreserveAllocation(NodeRecord &node, const Allocation &allocation,
+                                             const std::optional<TaskComputeShareUpdate> &share) {
+    for (const std::uint32_t core : allocation.cpu_core_ids) {
+        node.allocated_cpu_cores.erase(core);
+    }
+    node.used_memory_bytes -= allocation.memory_bytes;
+    for (const auto &allocation_resource : allocation.compute_resources) {
+        auto resource = node.compute_resources.find(allocation_resource.resource_id);
+        if (resource == node.compute_resources.end()) {
+            continue;
+        }
+        resource->second.used.memory_bytes -= allocation_resource.memory_bytes;
+        resource->second.used.compute_units -= allocation_resource.compute_units;
+        resource->second.used.utilization_percent -= ReservedShare(allocation_resource, share);
+    }
+    if (allocation.network.has_value()) {
+        auto channel = node.network_channels.find(allocation.network->channel_id);
+        if (channel != node.network_channels.end()) {
+            channel->second.used_bandwidth_mbps -= allocation.network->bandwidth_mbps;
+        }
+    }
+}
+
 void ResourceController::ReleaseAllocation(TaskRecord *task) {
     if (!task->allocation.has_value()) {
         return;
@@ -1054,38 +1548,8 @@ void ResourceController::ReleaseAllocation(TaskRecord *task) {
     const Allocation &allocation = *task->allocation;
     auto node = nodes_.find(allocation.node_id);
     if (node != nodes_.end()) {
-        for (const std::uint32_t core : allocation.cpu_core_ids) {
-            node->second.allocated_cpu_cores.erase(core);
-        }
-        node->second.used_memory_bytes -= allocation.memory_bytes;
-        for (const auto &allocation_resource : allocation.compute_resources) {
-            auto resource = node->second.compute_resources.find(allocation_resource.resource_id);
-            if (resource == node->second.compute_resources.end()) {
-                continue;
-            }
-            resource->second.used.memory_bytes -= allocation_resource.memory_bytes;
-            resource->second.used.compute_units -= allocation_resource.compute_units;
-            std::uint32_t reserved_share =
-                allocation_resource.utilization_percent;
-            if (task->compute_share_update.has_value()) {
-                const auto &update = *task->compute_share_update;
-                if (update.state == TaskComputeShareUpdateState::kPending &&
-                    update.resource_id == allocation_resource.resource_id &&
-                    update.target_utilization_percent >
-                        update.previous_utilization_percent) {
-                    reserved_share +=
-                        update.target_utilization_percent -
-                        update.previous_utilization_percent;
-                }
-            }
-            resource->second.used.utilization_percent -= reserved_share;
-        }
-        if (allocation.network.has_value()) {
-            auto channel = node->second.network_channels.find(allocation.network->channel_id);
-            if (channel != node->second.network_channels.end()) {
-                channel->second.used_bandwidth_mbps -= allocation.network->bandwidth_mbps;
-            }
-        }
+        node->second.volunteers.erase(allocation.allocation_id);
+        UnreserveAllocation(node->second, allocation, task->compute_share_update);
     }
     task->last_allocation = allocation;
     task->allocation.reset();
@@ -1105,6 +1569,10 @@ Status ResourceController::FinishTask(TaskRecord *task, TaskState state, std::st
     }
 
     ReleaseAllocation(task);
+    pending_sessions_.erase(task->spec.task_id);
+    task->queue_deadline.reset();
+    task->claim_until.reset();
+    task->handoff.reset();
     task->state = state;
     task->status_message = std::move(message);
     terminal_task_order_.push_back(task->spec.task_id);
@@ -1144,25 +1612,31 @@ LeaseResult ResourceController::RenewLease(const std::string &task_id, std::uint
     if (task == tasks_.end()) {
         return {Status::Error(StatusCode::kNotFound, "task is not submitted"), std::nullopt};
     }
-    if (!task->second.allocation.has_value()) {
+    auto &record = task->second;
+    if (!record.allocation.has_value()) {
         return {Status::Error(StatusCode::kFailedPrecondition, "task has no active allocation"), std::nullopt};
     }
-    if (task->second.allocation->lease.generation != generation) {
+    if (record.allocation->lease.generation != generation) {
         return {Status::Error(StatusCode::kFailedPrecondition, "lease generation does not match"), std::nullopt};
     }
-    if (now >= task->second.allocation->lease.expires_at) {
-        FinishTask(&task->second, TaskState::kExpired, "allocation lease expired before renewal");
+    if (now >= record.allocation->lease.expires_at) {
+        FinishTask(&record, TaskState::kExpired, "allocation lease expired before renewal");
         return {Status::Error(StatusCode::kFailedPrecondition, "allocation lease has expired"), std::nullopt};
     }
 
-    if (task->second.state == TaskState::kCanceling) {
+    if (!record.spec.process.compute_session_digest.empty()) {
+        return {Status::Error(StatusCode::kFailedPrecondition,
+                              "compute sessions cannot use Agent lease renewal"),
+                std::nullopt};
+    }
+    if (record.state == TaskState::kCanceling) {
         return {Status::Error(StatusCode::kFailedPrecondition,
                               "cannot renew a lease while cancellation is pending"),
                 std::nullopt};
     }
-    task->second.allocation->lease.expires_at = std::max(
-        task->second.allocation->lease.expires_at, now + lease_duration);
-    return {Status::Ok(), task->second.allocation->lease};
+    record.allocation->lease.expires_at = std::max(
+        record.allocation->lease.expires_at, now + lease_duration);
+    return {Status::Ok(), record.allocation->lease};
 }
 
 Status ResourceController::ReportTaskState(const std::string &task_id, std::uint64_t generation, TaskState state, TimePoint now,
@@ -1185,21 +1659,22 @@ Status ResourceController::ReportTaskState(const std::string &task_id, std::uint
     if (task == tasks_.end()) {
         return Status::Error(StatusCode::kNotFound, "task is not submitted");
     }
-    if (task->second.last_allocation_generation != generation) {
+    auto &record = task->second;
+    if (record.last_allocation_generation != generation) {
         return Status::Error(StatusCode::kFailedPrecondition, "allocation generation does not match");
     }
-    if (IsTerminal(task->second.state)) {
-        if (task->second.state == state) {
+    if (IsTerminal(record.state)) {
+        if (record.state == state) {
             return Status::Ok();
         }
         return Status::Error(StatusCode::kFailedPrecondition, "terminal task state cannot change");
     }
-    if (!task->second.allocation.has_value()) {
+    if (!record.allocation.has_value()) {
         return Status::Error(StatusCode::kFailedPrecondition, "task has no active allocation");
     }
-    if (now >= task->second.allocation->lease.expires_at) {
+    if (now >= record.allocation->lease.expires_at) {
         Status expiration = FinishTask(
-            &task->second, TaskState::kExpired,
+            &record, TaskState::kExpired,
             state == TaskState::kExpired
                 ? std::move(message)
                 : "allocation lease expired before task state report");
@@ -1212,22 +1687,218 @@ Status ResourceController::ReportTaskState(const std::string &task_id, std::uint
         return Status::Error(StatusCode::kRetryLater,
                              "allocation lease has not expired");
     }
-    if (task->second.state == state) {
+    if (record.state == state) {
         return Status::Ok();
     }
-    if (!CanReportTransition({task->second.state, state})) {
+    if (!CanReportTransition({record.state, state})) {
         return Status::Error(StatusCode::kFailedPrecondition, "invalid task state transition");
     }
 
     if (IsTerminal(state)) {
-        return FinishTask(&task->second, state, std::move(message));
+        return FinishTask(&record, state, std::move(message));
     }
-    task->second.state = state;
-    task->second.status_message = std::move(message);
+    record.state = state;
+    record.status_message = std::move(message);
     return Status::Ok();
 }
 
-Status ResourceController::CancelTask(TaskCancellationRequest request) {
+ResourceController::TaskRecord *ResourceController::ActiveSessionLocked(const Allocation &allocation, TimePoint now) {
+    const auto task = tasks_.find(allocation.task_id);
+    if (task == tasks_.end()) {
+        return nullptr;
+    }
+    auto &record = task->second;
+    const auto &active = record.allocation;
+    if (record.state != TaskState::kRunning || record.spec.process.compute_session_digest.empty() ||
+        !active || active->allocation_id != allocation.allocation_id ||
+        active->lease.generation != allocation.lease.generation || now >= active->lease.expires_at) {
+        return nullptr;
+    }
+    return &record;
+}
+
+std::optional<TimePoint> ResourceController::RefreshComputeLease(const Allocation &allocation, TimePoint now) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto *record = ActiveSessionLocked(allocation, now);
+    if (record == nullptr || !record->allocation || record->lease_duration < compute::kMinRenewableLease) {
+        return std::nullopt;
+    }
+    const auto &required = record->spec.compute_resources.front().required_labels;
+    const auto mode = required.find(compute::kLeaseLabel);
+    if (mode == required.end() || mode->second != compute::kLeaseMode) {
+        return std::nullopt;
+    }
+    auto &expiry = record->allocation->lease.expires_at;
+    expiry = std::max(expiry, now + record->lease_duration);
+    return expiry;
+}
+
+const Allocation *ResourceController::FirstVolunteerLocked(const NodeRecord &node, const TaskRecord &waiter,
+                                                           const Allocation &active, TimePoint now) const {
+    Allocation proposal;
+    if (TryCreateAllocation(node, waiter.spec, &proposal)) {
+        return nullptr;
+    }
+    // Consider only currently running sessions on this particular node,
+    // never its retained task history. Declaring willingness is opt-in.
+    const auto &slot = node.compute_resources.at(active.compute_resources.front().resource_id);
+    const auto &requirement = waiter.spec.compute_resources.front();
+    if (MatchDepth(slot.descriptor, requirement) != SessionMatch::kCompatible) {
+        return nullptr;
+    }
+    std::vector<YieldOffer> offers;
+    for (const auto &[id, offer] : node.volunteers) {
+        if (offer.until <= now) {
+            continue;
+        }
+        const auto &owner = tasks_.at(offer.task_id);
+        if (owner.state == TaskState::kRunning && owner.allocation && owner.allocation->allocation_id == id &&
+            owner.allocation->compute_resources.front().resource_id == active.compute_resources.front().resource_id &&
+            owner.allocation->lease.expires_at > now && owner.spec.compute_priority < waiter.spec.compute_priority) {
+            const auto share = ReservedShare(owner.allocation->compute_resources.front(), owner.compute_share_update);
+            offers.push_back({&*owner.allocation, share, owner.spec.compute_priority});
+        }
+    }
+
+    const auto free = slot.descriptor.capacity.utilization_percent - slot.used.utilization_percent;
+    const auto needed = requirement.utilization_percent - std::min(free, requirement.utilization_percent);
+    const auto selected = SelectVolunteers(offers, needed);
+    if (selected == 0) {
+        return nullptr;
+    }
+    const YieldOffer *first = nullptr;
+    auto released = node;
+    for (std::size_t i = 0; i < offers.size(); ++i) {
+        if ((selected & (1U << i)) == 0) {
+            continue;
+        }
+        const auto &offer = offers[i];
+        UnreserveAllocation(released, *offer.allocation, tasks_.at(offer.allocation->task_id).compute_share_update);
+        if (first == nullptr || offer.share > first->share) {
+            first = &offer;
+        }
+    }
+    return first && TryCreateAllocation(released, waiter.spec, &proposal) ? first->allocation : nullptr;
+}
+
+ComputeYield ResourceController::YieldHintLocked(TaskRecord &active, const Allocation &allocation, TimePoint now) {
+    auto &node = nodes_.at(allocation.node_id);
+    if (!node.AcceptsTasks()) {
+        return ComputeYield::kDrain;
+    }
+    auto &offer = node.volunteers[allocation.allocation_id];
+    offer.task_id = allocation.task_id;
+    offer.until = now + compute::kClaimWindow;
+    if (pending_sessions_.empty() || active.next_yield_check > now) {
+        return ComputeYield::kNone;
+    }
+    active.next_yield_check = now + std::chrono::milliseconds(20);
+    TaskRecord *best = nullptr;
+    const Allocation *first = nullptr;
+    for (const auto &id : pending_sessions_) {
+        auto &other = tasks_.at(id);
+        if (!other.claim_until || *other.claim_until <= now || !other.queue_deadline || *other.queue_deadline <= now ||
+            other.spec.compute_idle_only || other.spec.compute_priority <= active.spec.compute_priority ||
+            other.spec.compute_resources.front().kind != active.spec.compute_resources.front().kind) {
+            continue;
+        }
+        if (other.handoff && other.handoff->until > now) {
+            if (other.handoff->node_id != allocation.node_id) {
+                continue;
+            }
+            // The previous worker has the advice but still owns the
+            // reservation. Wait for its release before choosing another.
+            if (node.volunteers.count(other.handoff->allocation_id)) {
+                return ComputeYield::kNone;
+            }
+        }
+        if (best && (best->spec.compute_priority > other.spec.compute_priority ||
+                     (best->spec.compute_priority == other.spec.compute_priority && best->claim_order < other.claim_order))) {
+            continue;
+        }
+        if (const auto *candidate = FirstVolunteerLocked(node, other, allocation, now)) {
+            first = candidate;
+            best = &other;
+        }
+    }
+    if (!best || first->allocation_id != allocation.allocation_id) {
+        return ComputeYield::kNone;
+    }
+    best->handoff = TaskRecord::Handoff{allocation.node_id, allocation.allocation_id, now + compute::kClaimWindow};
+    return ComputeYield::kPriority;
+}
+
+bool ResourceController::RecordComputeProgress(const Allocation &allocation, const ComputeProgress &delta, TimePoint now,
+                                               ComputeYield *hint) {
+    constexpr auto max_macs = std::uint64_t{compute::kMaxSteps} * compute::kMaxElements * compute::kMaxDimension;
+    static_assert(compute::kMaxScoreBuffers <= compute::kMaxSteps);
+    if (delta.completed_batches > 1 || delta.input_bytes > compute::kMaxElements * sizeof(float) ||
+        (delta.macs && (delta.completed_batches == 0 || *delta.macs == 0 || *delta.macs > max_macs)) ||
+        delta.slices > compute::kMaxScoreBuffers * compute::kMaxDimension ||
+        delta.compute_ns > 60'000'000'000ULL ||
+        (delta.contended_ns && (*delta.contended_ns > delta.compute_ns || delta.completed_batches == 0 ||
+                                delta.timer.empty())) ||
+        (!delta.timer.empty() && delta.timer != "host" && delta.timer != "cuda-event" && delta.timer != "device-event")) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto *record = ActiveSessionLocked(allocation, now);
+    if (record == nullptr || !record->allocation) {
+        return false;
+    }
+    auto &progress = record->compute_progress;
+    if (!delta.timer.empty()) {
+        if (!progress.timer.empty() && progress.timer != delta.timer) {
+            return false;
+        }
+        progress.timer = delta.timer;
+    }
+    progress.input_bytes += delta.input_bytes;
+    if (delta.completed_batches != 0) {
+        const auto &slot = record->spec.compute_resources.front();
+        if (IsSessionProfile(slot.profile)) {
+            auto &group = activity_[{slot.kind, slot.profile == compute::kReferenceProfile}];
+            ++group.batches;
+            if (!delta.timer.empty()) {
+                ++group.service.timed_batches;
+                group.service.compute_ns += delta.compute_ns;
+                if (delta.contended_ns) {
+                    ++group.service.contention_samples;
+                    group.service.contended_ns += *delta.contended_ns;
+                }
+            }
+        }
+        // A missing measurement or an unrepresentable cumulative total
+        // must stay unknown for the rest of this session.
+        if (progress.completed_batches == 0) {
+            progress.macs = delta.macs;
+        } else if (progress.macs && delta.macs &&
+                   *delta.macs <= std::numeric_limits<std::uint64_t>::max() - *progress.macs) {
+            *progress.macs += *delta.macs;
+        } else {
+            progress.macs.reset();
+        }
+        if (progress.completed_batches == 0) {
+            progress.contended_ns = delta.contended_ns;
+        } else if (progress.contended_ns && delta.contended_ns) {
+            *progress.contended_ns += *delta.contended_ns;
+        } else {
+            // Do not report a partial sum as the total for a mixed history.
+            progress.contended_ns.reset();
+        }
+    }
+    progress.completed_batches += delta.completed_batches;
+    progress.slices += delta.slices;
+    progress.compute_ns += delta.compute_ns;
+    if (hint != nullptr) {
+        *hint = delta.completed_batches == 0 ? ComputeYield::kNone : YieldHintLocked(*record, *record->allocation, now);
+    } else if (delta.completed_batches) {
+        nodes_.at(allocation.node_id).volunteers.erase(allocation.allocation_id);
+    }
+    return true;
+}
+
+Status ResourceController::CancelTask(TaskCancellationRequest request, TaskCancellationSnapshot *receipt) {
     if (!IsBoundedIdentifier(request.task_id)) {
         return Status::Error(StatusCode::kInvalidArgument,
                              "task_id must contain 1 to 255 bytes");
@@ -1242,22 +1913,28 @@ Status ResourceController::CancelTask(TaskCancellationRequest request) {
     if (task == tasks_.end()) {
         return Status::Error(StatusCode::kNotFound, "task is not submitted");
     }
-    if (task->second.state == TaskState::kCanceled) {
-        return Status::Ok();
+    auto &record = task->second;
+    if (record.state != TaskState::kCanceled && record.state != TaskState::kCanceling) {
+        if (IsTerminal(record.state)) {
+            return Status::Error(StatusCode::kFailedPrecondition, "terminal task cannot be canceled");
+        }
+        if (record.allocation) {
+            record.state = TaskState::kCanceling;
+            record.status_message = std::move(request.message);
+        } else {
+            const auto status = FinishTask(&record, TaskState::kCanceled, std::move(request.message));
+            if (!status.ok()) {
+                return status;
+            }
+        }
     }
-    if (task->second.state == TaskState::kCanceling) {
-        return Status::Ok();
+    // A pending session may have acquired its slot immediately before
+    // cancellation. Capture the exact owner with this state transition.
+    if (receipt != nullptr) {
+        receipt->task = MakeTaskSnapshot(record);
+        receipt->agent_instance_id = record.allocation ? nodes_.at(record.allocation->node_id).agent_instance_id : "";
     }
-    if (IsTerminal(task->second.state)) {
-        return Status::Error(StatusCode::kFailedPrecondition, "terminal task cannot be canceled");
-    }
-    if (task->second.allocation.has_value()) {
-        task->second.state = TaskState::kCanceling;
-        task->second.status_message = std::move(request.message);
-        return Status::Ok();
-    }
-    return FinishTask(&task->second, TaskState::kCanceled,
-                      std::move(request.message));
+    return Status::Ok();
 }
 
 TaskComputeShareUpdateResult
@@ -1280,27 +1957,29 @@ ResourceController::StageTaskComputeShareUpdate(
                               "task is not submitted"),
                 std::nullopt, false};
     }
-    if (task->second.state != TaskState::kRunning ||
-        !task->second.allocation.has_value()) {
+    auto &record = task->second;
+    if (record.state != TaskState::kRunning ||
+        !record.allocation.has_value()) {
         return {Status::Error(
                     StatusCode::kFailedPrecondition,
                     "compute share can be changed only for a running task"),
                 std::nullopt, false};
     }
-    if (now >= task->second.allocation->lease.expires_at) {
+    if (now >= record.allocation->lease.expires_at) {
         FinishTask(
-            &task->second, TaskState::kExpired,
+            &record, TaskState::kExpired,
             "allocation lease expired before compute-share request");
         return {Status::Error(StatusCode::kFailedPrecondition,
                               "allocation lease has expired"),
                 std::nullopt, false};
     }
 
-    Allocation &allocation = *task->second.allocation;
+    const bool session = !record.spec.process.compute_session_digest.empty();
+    Allocation &allocation = *record.allocation;
     auto selected = allocation.compute_resources.end();
     for (auto resource = allocation.compute_resources.begin();
          resource != allocation.compute_resources.end(); ++resource) {
-        if (resource->kind == ComputeKind::kCpu ||
+        if ((!session && resource->kind == ComputeKind::kCpu) ||
             (!request.resource_id.empty() &&
              resource->resource_id != request.resource_id)) {
             continue;
@@ -1320,10 +1999,19 @@ ResourceController::StageTaskComputeShareUpdate(
                 std::nullopt, false};
     }
 
-    if (task->second.compute_share_update.has_value() &&
-        task->second.compute_share_update->state ==
+    if (session) {
+        const auto node = nodes_.find(allocation.node_id);
+        if (node == nodes_.end() || node->second.compute_resources.count(selected->resource_id) == 0 ||
+            !SupportsSessionSharing(node->second.compute_resources.at(selected->resource_id).descriptor)) {
+            return {Status::Error(StatusCode::kFailedPrecondition,
+                                  "compute Agent does not advertise weighted sharing"),
+                    std::nullopt, false};
+        }
+    }
+    if (record.compute_share_update.has_value() &&
+        record.compute_share_update->state ==
             TaskComputeShareUpdateState::kPending) {
-        const auto &pending = *task->second.compute_share_update;
+        const auto &pending = *record.compute_share_update;
         const bool same_resource =
             selected->resource_id == pending.resource_id;
         if (same_resource &&
@@ -1338,8 +2026,8 @@ ResourceController::StageTaskComputeShareUpdate(
     }
 
     const std::uint64_t latest_revision =
-        task->second.compute_share_update.has_value()
-            ? task->second.compute_share_update->revision
+        record.compute_share_update.has_value()
+            ? record.compute_share_update->revision
             : 0;
     if (request.expected_revision != 0 &&
         request.expected_revision != latest_revision) {
@@ -1369,7 +2057,7 @@ ResourceController::StageTaskComputeShareUpdate(
         update.previous_utilization_percent) {
         update.state = TaskComputeShareUpdateState::kApplied;
         update.message = "compute scheduling share is already applied";
-        task->second.compute_share_update = update;
+        record.compute_share_update = update;
         return {Status::Ok(), std::move(update), false};
     }
 
@@ -1402,7 +2090,7 @@ ResourceController::StageTaskComputeShareUpdate(
         resource->second.used.utilization_percent += increase;
     }
 
-    task->second.compute_share_update = update;
+    record.compute_share_update = update;
     return {Status::Ok(), std::move(update), true};
 }
 
@@ -1424,15 +2112,16 @@ Status ResourceController::ResolveTaskComputeShareUpdate(
         return Status::Error(StatusCode::kNotFound,
                              "task is not submitted");
     }
-    if (!task->second.compute_share_update.has_value() ||
-        task->second.compute_share_update->revision != revision ||
-        task->second.compute_share_update->allocation_id != allocation_id) {
+    auto &record = task->second;
+    if (!record.compute_share_update.has_value() ||
+        record.compute_share_update->revision != revision ||
+        record.compute_share_update->allocation_id != allocation_id) {
         return Status::Error(StatusCode::kFailedPrecondition,
                              "compute-share update is not current");
     }
 
     TaskComputeShareUpdate &update =
-        *task->second.compute_share_update;
+        *record.compute_share_update;
     if (update.state == TaskComputeShareUpdateState::kSuperseded) {
         return Status::Ok();
     }
@@ -1448,19 +2137,19 @@ Status ResourceController::ResolveTaskComputeShareUpdate(
                          StatusCode::kFailedPrecondition,
                          "compute-share update outcome conflicts with its resolved state");
     }
-    if (!task->second.allocation.has_value() ||
-        task->second.allocation->allocation_id != allocation_id) {
+    if (!record.allocation.has_value() ||
+        record.allocation->allocation_id != allocation_id) {
         update.state = TaskComputeShareUpdateState::kSuperseded;
         update.message = "allocation ended before compute-share update acknowledgement";
         return Status::Ok();
     }
-    if (now >= task->second.allocation->lease.expires_at) {
+    if (now >= record.allocation->lease.expires_at) {
         return FinishTask(
-            &task->second, TaskState::kExpired,
+            &record, TaskState::kExpired,
             "allocation lease expired before compute-share acknowledgement");
     }
 
-    Allocation &allocation = *task->second.allocation;
+    Allocation &allocation = *record.allocation;
     auto allocation_resource = std::find_if(
         allocation.compute_resources.begin(),
         allocation.compute_resources.end(), [&update](const auto &resource) {
@@ -1514,12 +2203,26 @@ std::size_t ResourceController::ExpireLeases(TimePoint now) {
     std::size_t expired_count = 0;
     for (auto &[task_id, task] : tasks_) {
         (void)task_id;
-        if (task.allocation.has_value() && now >= task.allocation->lease.expires_at) {
+        if (task.state == TaskState::kPending && task.queue_deadline && now >= *task.queue_deadline) {
+            FinishTask(&task, TaskState::kExpired, AcquisitionTimeout(task.status_message));
+            ++expired_count;
+        } else if (task.allocation.has_value() && now >= task.allocation->lease.expires_at) {
             FinishTask(&task, TaskState::kExpired, "allocation lease expired");
             ++expired_count;
         }
     }
     return expired_count;
+}
+
+std::optional<std::string> ResourceController::ComputeAgentInstance(const std::string &node_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto node = nodes_.find(node_id);
+    if (node == nodes_.end() || node->second.health != NodeHealth::kHealthy ||
+        !node->second.descriptor.compute_sessions_only) {
+        return std::nullopt;
+    }
+    // Draining only prevents new reservations, not traffic for active leases.
+    return node->second.agent_instance_id;
 }
 
 std::optional<NodeSnapshot> ResourceController::GetNode(const std::string &node_id) const {
@@ -1558,7 +2261,10 @@ NodeSnapshotPage ResourceController::ListNodesPage(
 
 NodeSnapshot ResourceController::MakeNodeSnapshot(const NodeRecord &node) {
     NodeSnapshot snapshot;
+    snapshot.compute_retired = node.compute_retired;
+    snapshot.compute_drain_requested = node.compute_drain_requested;
     snapshot.descriptor = node.descriptor;
+    snapshot.descriptor.accepts_tasks = node.AcceptsTasks();
     snapshot.agent_instance_id = node.agent_instance_id;
     snapshot.health = node.health;
     snapshot.heartbeat_generation = node.heartbeat_generation;
@@ -1578,6 +2284,87 @@ NodeSnapshot ResourceController::MakeNodeSnapshot(const NodeRecord &node) {
     return snapshot;
 }
 
+std::vector<ComputePoolGroup> ResourceController::GetComputePool(TimePoint now) const {
+    std::map<std::pair<ComputeKind, bool>, ComputePoolGroup> groups;
+    auto group = [&](ComputeKind kind, const std::string &profile) -> ComputePoolGroup & {
+        const bool reference = profile == compute::kReferenceProfile;
+        auto &result = groups[{kind, reference}];
+        result.kind = kind;
+        result.reference = reference;
+        return result;
+    };
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto &entry : nodes_) {
+        const auto &node = entry.second;
+        const auto &host = node.descriptor;
+        if (!host.compute_sessions_only) {
+            continue;
+        }
+        for (const auto &item : node.compute_resources) {
+            const auto &[slot, used] = item.second;
+            if (!IsSessionProfile(slot.profile) || slot.kind == ComputeKind::kCustom) {
+                continue;
+            }
+            auto &row = group(slot.kind, slot.profile);
+            ++row.registered_devices;
+            row.slots += slot.capacity.compute_units;
+            row.reserved_slots += used.compute_units;
+            row.reserved_weight += used.utilization_percent;
+            if (node.health != NodeHealth::kHealthy || !node.AcceptsTasks()) {
+                continue;
+            }
+            switch (slot.tier) {
+            case ComputeTier::kLow:
+                ++row.ready_low;
+                break;
+            case ComputeTier::kMedium:
+                ++row.ready_medium;
+                break;
+            case ComputeTier::kHigh:
+                ++row.ready_high;
+                break;
+            }
+            const auto &cap = slot.capacity;
+            if (node.allocated_cpu_cores.size() >= host.cpu_core_count ||
+                WouldExceed(host.memory_bytes, node.used_memory_bytes, compute::kHostBytes) ||
+                used.compute_units >= cap.compute_units || used.utilization_percent >= cap.utilization_percent ||
+                WouldExceed(cap.memory_bytes, used.memory_bytes, compute::kSessionBytes)) {
+                continue;
+            }
+            const auto free = cap.utilization_percent - used.utilization_percent;
+            if (free == 100 || SupportsSessionSharing(slot)) {
+                row.max_available_weight = std::max(row.max_available_weight, free);
+            }
+        }
+    }
+    for (const auto &id : pending_sessions_) {
+        const auto &task = tasks_.at(id);
+        if (task.state != TaskState::kPending || !task.queue_deadline || now >= *task.queue_deadline) {
+            continue;
+        }
+        const auto &slot = task.spec.compute_resources.front();
+        if (!IsSessionProfile(slot.profile)) {
+            continue;
+        }
+        auto &row = group(slot.kind, slot.profile);
+        ++row.pending_sessions;
+        row.pending_weight += slot.utilization_percent;
+        row.highest_pending_priority = std::max(row.highest_pending_priority, task.spec.compute_priority);
+        row.highest_requested_tier = std::max(row.highest_requested_tier, slot.minimum_tier);
+    }
+    std::vector<ComputePoolGroup> result;
+    result.reserve(groups.size());
+    for (const auto &entry : groups) {
+        result.push_back(entry.second);
+        const auto activity = activity_.find(entry.first);
+        if (activity != activity_.end()) {
+            result.back().completed_batches_total = activity->second.batches;
+            result.back().service = activity->second.service;
+        }
+    }
+    return result;
+}
+
 std::optional<TaskSnapshot> ResourceController::GetTask(const std::string &task_id) const {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto task = tasks_.find(task_id);
@@ -1588,7 +2375,7 @@ std::optional<TaskSnapshot> ResourceController::GetTask(const std::string &task_
 }
 
 TaskSnapshotPage ResourceController::ListTasksPage(
-    std::string_view after_task_id, std::size_t page_size) const {
+    std::string_view after_task_id, std::size_t page_size, bool active_compute_only) const {
     std::lock_guard<std::mutex> lock(mutex_);
     TaskSnapshotPage page;
     const std::size_t bounded_page_size =
@@ -1601,13 +2388,16 @@ TaskSnapshotPage ResourceController::ListTasksPage(
                     ? tasks_.begin()
                     : tasks_.upper_bound(std::string(after_task_id));
     page.tasks.reserve(std::min(bounded_page_size, tasks_.size()));
-    while (task != tasks_.end() &&
-           page.tasks.size() < bounded_page_size) {
+    for (; task != tasks_.end(); ++task) {
+        if (active_compute_only && (task->second.spec.process.compute_session_digest.empty() ||
+                                    IsTerminal(task->second.state))) {
+            continue;
+        }
+        if (page.tasks.size() == bounded_page_size) {
+            page.next_task_id = page.tasks.back().spec.task_id;
+            break;
+        }
         page.tasks.push_back(MakeTaskSnapshot(task->second));
-        ++task;
-    }
-    if (task != tasks_.end() && !page.tasks.empty()) {
-        page.next_task_id = page.tasks.back().spec.task_id;
     }
     return page;
 }
@@ -1616,7 +2406,7 @@ TaskSnapshot ResourceController::MakeTaskSnapshot(const TaskRecord &task) {
     return TaskSnapshot{task.spec, task.state, task.allocation,
                         task.last_allocation,
                         task.last_allocation_generation, task.lease_duration,
-                        task.status_message, task.compute_share_update};
+                        task.status_message, task.compute_share_update, task.compute_progress};
 }
 
 } // namespace drex::controller

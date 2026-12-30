@@ -43,4 +43,8 @@ class FirstFitPlacementPolicy final : public PlacementPolicy {
 [[nodiscard]] std::shared_ptr<const PlacementPolicy>
 MakeFirstFitPlacementPolicy();
 
+// Preserve deterministic process placement; spread compute sessions across
+// compatible devices using the Controller's current reservations.
+[[nodiscard]] std::shared_ptr<const PlacementPolicy> MakeDefaultPlacementPolicy();
+
 } // namespace drex::controller

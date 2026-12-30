@@ -254,7 +254,8 @@ void NodeCommandQueue::Discard(const std::string &command_id) {
             commands.begin(), commands.end(), [&command_id](const PendingCommand &candidate) {
                 return candidate.command.command_id == command_id;
             });
-        if (pending != commands.end()) {
+        if (pending != commands.end() &&
+            !(pending->command.allocation.compute_session && pending->acknowledgement_in_progress)) {
             commands.erase(pending);
             known_command_ids_.erase(command_id);
             if (commands.empty()) {
@@ -276,16 +277,42 @@ NodeCommandQueue::Snapshot NodeCommandQueue::GetSnapshot() const {
             known_command_ids_.size()};
 }
 
-std::set<std::string> NodeCommandQueue::ReferencedTaskIds() const {
+NodeCommandQueue::References NodeCommandQueue::PendingReferences() const {
     std::lock_guard<bthread::Mutex> lock(mutex_);
-    std::set<std::string> task_ids;
+    References referenced;
     for (const auto &[node_id, commands] : pending_by_node_) {
         (void)node_id;
         for (const auto &pending : commands) {
-            task_ids.insert(pending.command.allocation.task_id);
+            const auto &allocation = pending.command.allocation;
+            referenced.tasks.insert(allocation.task_id);
+            if (allocation.compute_session && !pending.acknowledgement_in_progress) {
+                referenced.sessions.emplace(allocation.allocation_id, allocation.task_id);
+            }
         }
     }
-    return task_ids;
+    return referenced;
+}
+
+void NodeCommandQueue::DiscardEndedSessions(const std::set<std::string> &allocations) {
+    std::lock_guard<bthread::Mutex> lock(mutex_);
+    for (auto node = pending_by_node_.begin(); node != pending_by_node_.end();) {
+        auto &commands = node->second;
+        const auto ended = [&](const PendingCommand &pending) {
+            const auto &allocation = pending.command.allocation;
+            if (!allocation.compute_session || pending.acknowledgement_in_progress ||
+                allocations.count(allocation.allocation_id) == 0) {
+                return false;
+            }
+            known_command_ids_.erase(pending.command.command_id);
+            return true;
+        };
+        commands.erase(std::remove_if(commands.begin(), commands.end(), ended), commands.end());
+        if (commands.empty()) {
+            node = pending_by_node_.erase(node);
+        } else {
+            ++node;
+        }
+    }
 }
 
 } // namespace drex::controller

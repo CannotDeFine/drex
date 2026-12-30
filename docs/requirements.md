@@ -94,6 +94,66 @@ execution are revisioned and idempotent. For XSched UP, all XQueues belonging
 to the workload process group eventually receive the latest relative weight,
 including queues created after the Client request.
 
+For primitive compute sessions, an operator must be able to distinguish a
+reservation from completed work. Status exposes completed batches, FP32
+input bytes and available device timing without requiring raw input data.
+Canceling, releasing or expiring a session freezes these counters.
+Pool snapshots must keep hardware and reference capacity separate, and
+show waiting demand alongside current reservations. When multiple clients
+compete for a released slot, prefer higher-priority eligible requests, then
+arrival order among active claimants. Do not interrupt running work or
+allow an absent waiter to block the slot indefinitely.
+
+For DReX-managed work, one native dispatcher per device must be able to
+choose between ready queues using measured service cost and relative weights,
+without XSched. Admission and runtime changes still go through the Controller.
+The executor check uses CPU work and all six logical kinds. The three-node
+loopback check must distinguish optional CUDA execution from software-only
+roles, verify placement, progress, live GPU weight changes and release, and
+keep the simulated DPU pair as an unchanged reference. Neither check
+qualifies a vendor driver or establishes kernel preemption.
+
+Native matrix sessions must retain default exclusivity and require an
+explicitly advertised sharing mode for fractional allocations. Integration
+tests must run separate clients with distinct resident inputs, reject excess
+shares, change weights online, cancel one session without affecting another,
+and immediately reuse released capacity. Check numerical output independently
+of timing. Report measured slice durations separately from RPC latency.
+Renewable sessions must reject late, stale or invalid grants, keep working
+while actively refreshed, and return capacity when idle. A resident
+transform must handle full-sized inputs, full-sized outputs and partial
+final slices in both the fused and existing multi-operation path.
+
+The compute Agent accepts an operator-declared tier; the SDK and CLI can
+request a minimum. The loopback acceptance test uses four CPU-reference
+device kinds, each with three declared tiers. It verifies selected identity
+and result, and checks that a native request does not silently acquire the
+reference slot. These twelve combinations are software paths, not twelve
+devices or independent performance measurements.
+
+For a practical data-only workload, a local client must be able to rank
+resident FP32 vectors against successive queries. Upload candidates once,
+split oversized dimensions into bounded matrix products, and return just
+the requested top matches. Compare to a local cosine oracle including
+ties, partial tiles, zero-norm rejection and malformed input. Selection is
+an Agent-side CPU operation, separate from the measured device products.
+For a bank too large for one session, verify row partitioning across
+multiple Agents, global tie ordering, per-session byte counts, and safe
+release when one shard is canceled. Never present partial hits as the
+global top matches.
+
+Raw inner-product queries must retain vector magnitude, accept zero
+vectors and reject non-finite products. When ranking model outputs, apply
+all bias terms before local top-K selection and combine shard hits in
+global output order on ties. Only numeric coefficients and features go
+to the Agents. Verify against an independent full-score calculation.
+
+Batch queries must rank independently even across candidate and dimension
+tiles. Preserve input order and return exactly K results per real query,
+including a partial Python batch. Validate the full buffer plan before
+upload, reject incompatible Agents, and count every transmitted FP32 value
+(including padding) but only one completed batch per fused operation.
+
 ## Heterogeneous network acceptance
 
 RPC transport is independently configurable as TCP (default) or optional bRPC
@@ -143,7 +203,10 @@ accelerator kinds or three physical models for three kinds. Therefore:
   and device; it is not full GPU execution hardware validation, and an explicit
   skip is not a validation claim;
 - NPU, FPGA, DPU, and ASIC hardware-validation claims remain pending until
-  suitable devices or remote test agents are available;
+  suitable devices or remote test agents are available. The native provider
+  v1 contract covers local device registration, opaque buffer ownership,
+  sliced execution, startup checks and timing. A CPU-only fixture validates
+  the adapter boundary, not those hardware backends;
 - non-Ethernet channel enforcement remains pending until a corresponding
   fabric or a controlled emulator is available;
 - cgroup v2 file operations and failure paths are validated with an

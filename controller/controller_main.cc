@@ -1,3 +1,4 @@
+#include "controller/compute_relay.h"
 #include "controller/controller_service.h"
 #include "controller/resource_controller.h"
 #include "common/runtime_log.h"
@@ -100,9 +101,11 @@ bool RunController(const std::string &listen_address, std::chrono::milliseconds 
     }
     drex::controller::ResourceController controller;
     drex::controller::ControllerServiceImpl service(controller);
+    drex::controller::ComputeRelay compute(controller);
 
     brpc::Server server;
-    if (server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE) != 0) {
+    if (server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE) != 0 ||
+        server.AddService(&compute, brpc::SERVER_DOESNT_OWN_SERVICE) != 0) {
         std::cerr << "failed to register drex.control.v1.ControllerService\n";
         return false;
     }

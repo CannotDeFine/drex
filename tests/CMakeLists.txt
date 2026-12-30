@@ -190,6 +190,16 @@ drex_enable_static_analysis(controller_service_test)
 
 add_test(NAME controller_service_test COMMAND controller_service_test)
 set_tests_properties(controller_service_test PROPERTIES TIMEOUT 15 LABELS integration)
+set_property(TEST resource_controller_test controller_service_test APPEND PROPERTY LABELS compute)
+
+add_executable(compute_relay_test compute_relay_test.cc)
+target_link_libraries(compute_relay_test PRIVATE
+    project_options project_warnings drex::controller_service
+    ${BRPC_LIB} ${BRPC_DEPS} ${ABSL_LIBRARIES}
+)
+drex_enable_static_analysis(compute_relay_test)
+add_test(NAME compute_relay_test COMMAND compute_relay_test)
+set_tests_properties(compute_relay_test PROPERTIES TIMEOUT 15 LABELS "compute;integration")
 
 add_executable(agent_runtime_test
     agent_runtime_test.cc
