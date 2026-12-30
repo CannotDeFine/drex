@@ -210,13 +210,14 @@ class ExitRecorder {
 struct RecoverableCleanupState {
     std::atomic<bool> allow_cleanup{false};
     std::atomic<std::size_t> attempts{0};
+    std::string unblock_on;
 };
 
 class RecoverableCleanupIsolation final
     : public drex::agent::PreparedTaskIsolation {
   public:
-    RecoverableCleanupIsolation(int attach_file, RecoverableCleanupState *state)
-        : attach_file_(attach_file), state_(state) {}
+    RecoverableCleanupIsolation(int attach_file, RecoverableCleanupState *state, bool unblock)
+        : attach_file_(attach_file), state_(state), unblock_(unblock) {}
 
     ~RecoverableCleanupIsolation() override { CloseAttachFile(); }
 
@@ -236,6 +237,9 @@ class RecoverableCleanupIsolation final
     [[nodiscard]] drex::agent::TaskIsolationCleanupResult Cleanup() override {
         CloseAttachFile();
         state_->attempts.fetch_add(1);
+        if (unblock_) {
+            state_->allow_cleanup.store(true);
+        }
         if (!state_->allow_cleanup.load()) {
             return drex::agent::TaskIsolationCleanupResult::Failed(
                 "injected cleanup failure");
@@ -246,6 +250,7 @@ class RecoverableCleanupIsolation final
   private:
     int attach_file_{-1};
     RecoverableCleanupState *state_;
+    bool unblock_;
 };
 
 class RecoverableCleanupIsolator final : public drex::agent::TaskIsolator {
@@ -254,14 +259,14 @@ class RecoverableCleanupIsolator final : public drex::agent::TaskIsolator {
         : state_(state) {}
 
     [[nodiscard]] drex::agent::TaskIsolationPrepareResult Prepare(
-        const drex::agent::TaskIsolationRequest &) override {
+        const drex::agent::TaskIsolationRequest &request) override {
         const int attach_file = open("/dev/null", O_WRONLY | O_CLOEXEC);
         if (attach_file < 0) {
             return drex::agent::TaskIsolationPrepareResult::Failure(
                 "failed to open test task isolation sink");
         }
         return drex::agent::TaskIsolationPrepareResult::Success(
-            std::make_unique<RecoverableCleanupIsolation>(attach_file, state_));
+            std::make_unique<RecoverableCleanupIsolation>(attach_file, state_, request.allocation_id == state_->unblock_on));
     }
 
   private:
@@ -743,6 +748,36 @@ bool TestAcceleratorWithoutCgroup(const std::filesystem::path &self) {
     return ok;
 }
 
+bool TestCancelDuringHistoryEviction(const std::filesystem::path &self) {
+    RecoverableCleanupState state;
+    state.unblock_on = "a";
+    RecoverableCleanupIsolator isolator(&state);
+    LocalProcessExecutorOptions options;
+    options.workspace_root = self.parent_path();
+    options.executable_roots.push_back(self.parent_path());
+    options.max_retained_processes = 1;
+    options.reap_interval = 5ms;
+    options.task_isolator = &isolator;
+    options.unix_now_ms = [] { return 0; };
+    LocalProcessExecutor executor(MakeInventory(), std::move(options));
+    const auto first = MakeLaunch({"a", "first", 1, 10'000, self, self.parent_path(), "--child-wait"});
+    auto second = MakeLaunch({"b", "second", 2, 10'000, self, self.parent_path(), "--child-check"});
+    second.mutable_allocation()->set_cpu_core_ids(0, 1);
+    bool ok = Expect(executor.Launch(first).applied() && executor.Launch(second).applied(), "launch two children");
+    // Hold B's cleanup until A exits. The same reaper pass completes A,
+    // completes B and evicts A before the cancellation waiter can wake.
+    const auto limit = std::chrono::steady_clock::now() + 3s;
+    while (state.attempts.load() == 0 && std::chrono::steady_clock::now() < limit) {
+        std::this_thread::sleep_for(5ms);
+    }
+    ok &= Expect(state.attempts.load() != 0, "second child must be waiting for cleanup");
+    ok &= Expect(executor.Cancel(MakeCancellation(first)).applied(), "evicted completion must satisfy cancellation");
+    state.allow_cleanup.store(true);
+    ok &= Expect(executor.Snapshot().retained_processes <= 1 && executor.Cancel(MakeCancellation(first)).applied(),
+                 "history stays bounded and cancellation is idempotent");
+    return ok;
+}
+
 bool TestCleanupFailureBlocksAdmission(const std::filesystem::path &self) {
     char directory_template[] = "/tmp/drex-process-cleanup.XXXXXX";
     char *created_directory = mkdtemp(directory_template);
@@ -785,6 +820,8 @@ bool TestCleanupFailureBlocksAdmission(const std::filesystem::path &self) {
         }
         ok &= Expect(cleanup_state.attempts.load() > 0 && exits.size() == 0,
                      "cleanup failure must retain the terminal event");
+        ok &= Expect(!executor.Cancel(MakeCancellation(blocked)).applied(),
+                     "cancellation must not report success while cleanup is blocked");
 
         const api::LaunchTaskCommand held = MakeLaunch(
             {"allocation-cleanup-held", "task-cleanup-held", 11,
@@ -824,7 +861,7 @@ int main(int argc, char **argv) {
     const bool ok = Expect(!error, "test executable path should resolve") &&
                     TestLocalProcessLifecycle(self) &&
                     TestAcceleratorWithoutCgroup(self) &&
-                    TestCleanupFailureBlocksAdmission(self);
+                    TestCleanupFailureBlocksAdmission(self) && TestCancelDuringHistoryEviction(self);
     if (ok) {
         std::cout << "local_process_executor_test: PASS\n";
         return 0;
