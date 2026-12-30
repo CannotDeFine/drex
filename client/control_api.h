@@ -29,16 +29,29 @@ struct NodeListCallResult {
     ::drex::control::v1::ListNodesResponse response;
 };
 
+struct ComputeAdmissionCallResult {
+    ControllerCallStatus call;
+    ::drex::control::v1::ComputeAdmissionResponse response;
+};
+
+struct ComputePoolCallResult {
+    ControllerCallStatus call;
+    ::drex::control::v1::GetComputePoolResponse response;
+};
+
 struct TaskListCallResult {
     ControllerCallStatus call;
     ::drex::control::v1::ListTasksResponse response;
 };
 
-// Client-to-Controller API only; implementations never contact Agents directly.
-// Results separate RPC/application failure from the returned protobuf payload.
 class ControllerClient {
   public:
     virtual ~ControllerClient() = default;
+    [[nodiscard]] virtual ComputePoolCallResult GetComputePool() = 0;
+    [[nodiscard]] virtual ComputeAdmissionCallResult ComputeAdmission(
+        const ::drex::control::v1::ComputeAdmissionRequest &) {
+        return {ControllerCallStatus::Failure(-1, "compute admission control is not supported"), {}};
+    }
 
     [[nodiscard]] virtual TaskCallResult SubmitTask(
         const ::drex::control::v1::SubmitTaskRequest &request) = 0;

@@ -37,6 +37,13 @@ ctest --preset standard
 UndefinedBehaviorSanitizer. LeakSanitizer is disabled in the shared preset
 because it cannot run under ptrace-based managed environments; enable
 `detect_leaks=1` explicitly on a compatible release-validation host.
+When investigating server shutdown reports, check the full allocation
+stack. In the pinned bRPC source, `Server::StartInternal` allocates a
+`bthread_keytable_pool_t` and `Server::Join` destroys its contents but
+intentionally keeps the descriptor alive for late bthreads. An uninstrumented
+bRPC dependency can report that allocation once per server start under
+LeakSanitizer. Compare runs with different batch counts and inspect other
+stacks independently; this is not a blanket exemption for server leaks.
 
 ```sh
 cmake --preset sanitizer
@@ -63,6 +70,21 @@ preset runs the explicitly labelled `tsan` suite: deterministic first-party
 tests that do not start the bRPC runtime. bRPC integration tests remain outside
 this suite because the pinned external bRPC/Protobuf binaries are not validated
 as ThreadSanitizer-clean.
+
+On this WSL setup GCC's ThreadSanitizer can fail before main with
+`unexpected memory mapping`. To use an independent build with Clang 18
+and GCC-built Abseil, the following preserves the older C++ symbol mangling
+for Abseil's constrained log operators. It does not disable race checks.
+
+```sh
+cmake --preset thread-sanitizer -B build/tsan-clang18 -DCMAKE_C_COMPILER=clang-18 -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_CXX_FLAGS=-fclang-abi-compat=17
+cmake --build build/tsan-clang18 -j 3
+ctest --test-dir build/tsan-clang18 -L tsan --output-on-failure
+```
+
+Keep the compute executor's value types independent of the bRPC transport.
+Pulling the bRPC worker into the unit test links its pthread hooks, which
+can interfere with ThreadSanitizer's own synchronization instrumentation.
 
 ```sh
 cmake --preset thread-sanitizer

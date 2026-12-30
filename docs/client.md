@@ -26,7 +26,7 @@ Client can run on a different host from every device Agent. It never chooses or
 contacts a device node directly: the Controller selects a healthy Agent, and
 that Agent pulls launch, runtime-share, and cancellation commands.
 
-All commands accept `--controller_address`, `--rpc_timeout_ms`,
+All commands accept `--controller_address`. Task management commands also accept `--rpc_timeout_ms`,
 `--rpc_max_retry`, and `--output`. The default Controller address is
 `127.0.0.1:8070`. DReX currently has no transport authentication, so these
 endpoints must remain on a trusted network.
@@ -75,6 +75,103 @@ address bypasses it. Config JSON is an object with `controller_address`.
 The legacy `--task_id=ID` spelling remains supported. If both are supplied,
 they must match. IDs beginning with a hyphen can use `--task_id`.
 Submission retains its existing flags and shell-free executable argument rules.
+
+For remote math on local inputs, see [compute sessions](compute.md). With a
+compute Agent registered, `drex compute gpu` checks a two-step example.
+`sim-*` uses CPU arithmetic.
+Use `drex apply` to reuse a remote matrix across many input blocks.
+Use `drex search` for repeated cosine top-K queries, or `--metric=dot`
+for raw inner products. For long input streams,
+add `--renew_seconds=30` for [active lease refresh](compute.md#long-running-input-streams).
+`drex status TASK_ID` and `drex watch TASK_ID` show completed batches,
+FP32 bytes received and available device timing.
+
+For dedicated compute Agents, `drex nodes --details` shows occupied / total session
+slots, device model, declared tier, reserved weight and the weight available
+to a new session. This last value is zero
+when all slots are occupied, the node is draining or its heartbeat is stale,
+even if the existing sessions reserve less than 100. It is not a utilization
+percentage and actual capacity is rechecked at submission. A question mark
+means the Controller did not report current reservations. `(sim)` is a CPU
+reference, not a board. For example, `NPU (sim) / weight 40` in `drex tasks`
+is a reference session; the weight is requested while pending, assigned while
+running and last assigned after release.
+
+Use `drex sessions` for a compact list of compute sessions without
+completed tasks or ordinary process jobs. Add `--follow` for live updates.
+Copy a task ID to `drex watch ID` for its input bytes, compute time and
+status message. WT is the requested or reserved share, P is admission
+priority, and BATCH counts completed batches (not rows). At 100,000 or
+more, counts use decimal suffixes rounded down; JSON is exact. A `sim-*`
+target is a CPU reference. Use `drex tasks` for retained history.
+
+The active filter runs before pagination. `--page_size` (1..64, default 32)
+and `--page_token` apply to the active view; following refreshes that
+page, not the entire pool. For scripts, `drex sessions --follow --output=json`
+prints one response per line. It samples every 500 ms by default (minimum
+50 ms); use `--wait_timeout_ms` to bound the observation window. An older
+Controller without the filter is an error, not an empty list.
+
+In a following table, B/S counts completed batches per second. MAC/S
+shows [logical multiply-accumulates](controller-api.md#compute-progress)
+per wall second (decimal k, M, G, T). This includes repeated products
+and padded rows. It does not measure device peak performance. MS/S
+is their measured compute milliseconds per second, and C-MS/S is the
+portion dispatched with at least one other session runnable on the
+same device. These are rates of completed work, not utilization or
+reserved weights. A dash means no comparable sample yet, missing timing
+coverage or an older Controller. Rates use only two consecutive pages
+containing the same running allocation. The first sample has no rate.
+For a more stable view of long batches use `--poll_interval_ms=2000`.
+Within one device, compare C-MS/S between constantly competing workers.
+Compare B/S only for equal work. `drex status ID` includes the timer
+and the total MAC count when available.
+
+When a live sessions or capacity panel would wrap or scroll on a rich
+terminal, it drops decoration, then secondary columns. If necessary it
+shows only the first rows and a count of hidden records on that page.
+Widen the window, omit `--follow` or use JSON for full records.
+
+`drex capacity` summarizes primitive sessions across the pool. READY is
+healthy and accepting devices / registered devices, L/M/H shows their
+declared tiers, SLOTS is reserved / registered, and MAX FREE is the largest
+weight available **on one device**, not a sum. WAITING counts pending
+requests and expands with total requested weight, highest minimum tier
+and highest admission priority.
+Native and `sim-*` rows never share capacity. A target with pending demand
+but no registered hardware appears with zero devices. Use
+`drex capacity --output=json` for scripts.
+
+Use `drex capacity --follow` to refresh in place on a rich terminal.
+`BATCH/S` shows successful completions per second since the previous
+Controller sample, including tasks that ended in between. `MS/S` sums
+measured compute milliseconds per second of completed batches. `CONTEND`
+is the fraction of that compute time dispatched with another session
+runnable on the same device. It is undefined when there is no measured
+service. A dash means unavailable, including on the first sample,
+incomplete timing coverage or a Controller restart. A batch counts at
+completion, not continuously as it runs. Multiple Agents or work spanning
+sample boundaries can produce more than 1,000 ms/s. These are **not**
+hardware utilization readings. Different batch shapes are not equal work.
+The default refresh interval is 500 ms (minimum 50 ms); Ctrl+C stops it.
+For a bounded line-delimited JSON series:
+
+```bash
+drex capacity --follow --poll_interval_ms=500 --wait_timeout_ms=5000 --output=json
+```
+
+Every line is a normal snapshot, not a computed rate. See the
+[counter definitions](controller-api.md#compute-progress).
+
+For `compute`, `apply` and `search`, use `--priority=8` to put an
+interactive request ahead of lower-priority requests when a compatible
+slot opens. Priorities range from 0 (default) to 9. This does not
+interrupt active work. Use `--weight` to control the share after admission.
+
+`drex matmul gpu 2 3 2` reads two matrices from standard input and writes the
+product to standard output. Neither command needs a working directory.
+
+Compute commands use the same Controller resolution as task commands.
 
 Set `DREX_WORKDIR` to the **Agent's** existing working directory to reuse it
 across `run` commands. Only `run` uses `DREX_WORKDIR`, and an explicit `--dir` or `--working_directory` takes priority.
@@ -231,6 +328,27 @@ The Controller can return fewer records than requested to keep a serialized
 response within 8 MiB, so clients must follow the token rather than infer the
 last page from its record count.
 
+## Compute node maintenance
+
+```bash
+drex drain gpu-1
+drex drain gpu-1 --follow --wait_timeout_ms=60000
+drex resume gpu-1
+```
+
+`drain NODE` pauses **new** sessions on one dedicated compute Agent. Existing
+sessions keep working. `--follow` also waits for outstanding reservations
+to reach zero. It applies the hold once and then only reads status (500 ms
+interval, 50 ms minimum, no timeout by default). Another operator resuming
+the node or an Agent replacement during the wait causes exit 3. A timeout
+or Ctrl+C does not release the hold. `resume` only releases the operator
+hold; it cannot override Agent health. `--output=json` returns a single
+`ComputeAdmissionResponse` containing `node` and `idle` on success.
+
+Use only in a trusted pool. Holds are in memory, survive compute Agent
+restart with the same name, and disappear on Controller restart. See
+[planned maintenance](compute.md#stopping-and-replacing-an-agent).
+
 ## Runtime compute share
 
 Change the logical scheduling share of a running accelerator allocation:
@@ -279,7 +397,8 @@ drex share "$TASK_A" 25 --follow && drex share "$TASK_B" 75 --follow
 ```
 
 These are separate changes, not a transaction. Another session could
-claim the released capacity between them.
+claim the released capacity between them. This also works for CPU
+primitive sessions when the Agent explicitly supports sharing.
 
 ## Query, cancel, and wait
 
@@ -372,10 +491,11 @@ When executable accelerator inventory carries DReX control
 labels, an `accelerator` field summarizes the backend, policy, share
 type, granularity, and absence of hardware isolation. Task details similarly
 show each accelerator's allocated logical compute share, such as `GPU=40/100`.
-Device models, profiles, tiers, capacities, resource IDs, and the exact
-capability-label map remain available in JSON rather than being compressed into
-the table. Automation must use those labels instead of parsing the presentation
-text.
+Dedicated compute Agents instead show slots and a scheduler line for shared
+devices (including the service timer). Their internal host reservations in JSON
+are accounting units, not physical cores or RAM. Full models, profiles, tiers,
+capacities, resource IDs, and the exact capability-label map are available in
+JSON. Automation must use those labels instead of parsing the presentation text.
 
 Diagnostics go to standard error. The command exit statuses are stable for
 scripting:
@@ -385,9 +505,10 @@ scripting:
 | 0 | RPC/local config operation succeeded, or `wait` observed `TASK_STATE_SUCCEEDED`. |
 | 1 | Command-line usage, validation, or local configuration error. |
 | 2 | Controller application error or bRPC transport failure. |
-| 3 | Unsuccessful task or unconfirmed share revision. |
-| 4 | Task or share confirmation wait reached its timeout. |
+| 3 | Unsuccessful task, unconfirmed share revision, or superseded drain. |
+| 4 | Task, share confirmation or drain wait reached its timeout. |
 | 5 | The Controller response could not be serialized or written. |
+| 6 | An immediate compute placement with `--try_now` returned pending. |
 
 Controller application errors include their stable numeric
 `drex.control.v1.ErrorCode`. Transport errors use bRPC or operating-system error

@@ -109,7 +109,7 @@ An explicit admission attempt holds a 350 ms claim, bounded by the current
 queue deadline. Retrying within that window refreshes the claim and
 preserves its order. On each candidate node, the Controller defers to an
 earlier equal-priority or higher-priority live claim if it fits on that
-node now. The exception is a voluntary handoff:
+node now. The exception is a [voluntary handoff](compute.md#reuse-a-resident-matrix-and-share-a-device):
 after the Controller verifies that recent volunteers could make room,
 it can protect the partially released capacity from lower-ranked requests
 for the same kind and profile on that node. Protection ends when the claim
@@ -639,7 +639,7 @@ and share, including pending increases. Previously deployed Controllers omit
 this field, which means unknown reservation state, not an idle device. The
 read-only records are not part of the immutable node descriptor.
 
-The compute prototype adds
+The [compute prototype](compute.md#protocol-and-compatibility) adds
 `NodeDescriptor.compute_sessions_only` (10) and
 `ProcessSpec.compute_session_digest` (4). The latter selects a non-process
 task with empty argv, environment and working directory. The default is a

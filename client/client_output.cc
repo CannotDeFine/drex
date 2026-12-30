@@ -1,6 +1,9 @@
 #include "client/client_output.h"
 
+#include "client/compute_output.h"
+#include "client/output_style.h"
 #include "common/diagnostic_text.h"
+#include "compute/shape.h"
 
 #include <google/protobuf/util/json_util.h>
 
@@ -31,28 +34,9 @@ struct TablePresentation {
     std::string_view empty_message;
 };
 
-enum class TableTone {
-    kDefault,
-    kAccent,
-    kSuccess,
-    kWarning,
-    kError,
-    kDim,
-};
-
-struct TableCell {
-    std::string text;
-    TableTone tone{TableTone::kDefault};
-    bool formatted{false};
-};
-
 struct TableRow {
     std::vector<TableCell> cells;
 };
-
-TableCell Cell(std::string text, TableTone tone = TableTone::kDefault) {
-    return {std::move(text), tone};
-}
 
 std::string TableText(std::string_view text) {
     std::string escaped(text);
@@ -62,37 +46,6 @@ std::string TableText(std::string_view text) {
         escaped.replace(position, 1, "[pipe]");
     }
     return escaped;
-}
-
-const char *ToneColor(TableTone tone) {
-    switch (tone) {
-    case TableTone::kDefault:
-        return "";
-    case TableTone::kAccent:
-        return "\033[1;36m";
-    case TableTone::kSuccess:
-        return "\033[1;32m";
-    case TableTone::kWarning:
-        return "\033[1;33m";
-    case TableTone::kError:
-        return "\033[1;31m";
-    case TableTone::kDim:
-        return "\033[2m";
-    }
-    return "";
-}
-
-void WriteCell(std::ostream &output, std::string_view text, TableTone tone,
-               std::size_t width, bool rich_output) {
-    if (rich_output && tone != TableTone::kDefault) {
-        output << ToneColor(tone) << text << "\033[0m";
-    } else {
-        output << text;
-    }
-    const std::size_t display_width = diagnostics::DisplayWidth(text);
-    if (display_width < width) {
-        output << std::string(width - display_width, ' ');
-    }
 }
 
 void WriteRule(std::ostream &output, const std::vector<std::size_t> &widths) {
@@ -238,33 +191,6 @@ bool PrintDetails(std::string_view title, const DetailFields &fields,
                       rows, options, output, error);
 }
 
-std::string LowerEnumName(std::string name, std::string_view prefix) {
-    if (name.rfind(prefix, 0) == 0) {
-        name.erase(0, prefix.size());
-    }
-    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char ch) {
-        return static_cast<char>(std::tolower(ch));
-    });
-    return name;
-}
-
-std::string HumanBytes(std::uint64_t bytes) {
-    if (bytes == 0) {
-        return "-";
-    }
-    constexpr const char *units[] = {"B", "KiB", "MiB", "GiB", "TiB"};
-    double value = static_cast<double>(bytes);
-    std::size_t unit = 0;
-    while (value >= 1'024.0 && unit + 1 < std::size(units)) {
-        value /= 1'024.0;
-        ++unit;
-    }
-    std::ostringstream output;
-    output << std::fixed << std::setprecision(value < 10.0 && unit != 0 ? 1 : 0)
-           << value << ' ' << units[unit];
-    return output.str();
-}
-
 std::string Endpoint(const api::AgentEndpoint &endpoint) {
     if (endpoint.host().empty() || endpoint.port() == 0) {
         return "-";
@@ -307,7 +233,9 @@ std::string ComputeKindLabel(api::ComputeKind kind,
 std::string DeviceInventory(const api::NodeDescriptor &node) {
     std::map<std::string, std::size_t> counts;
     for (const auto &resource : node.compute_resources()) {
-        ++counts[ComputeKindLabel(resource.kind(), resource.custom_kind())];
+        const auto simulated = resource.labels().find("simulated");
+        const std::string suffix = simulated != resource.labels().end() && simulated->second == "true" ? " (sim)" : "";
+        ++counts[ComputeKindLabel(resource.kind(), resource.custom_kind()) + suffix];
     }
     if (counts.empty()) {
         return "-";
@@ -348,7 +276,7 @@ std::string DeviceAvailability(const api::NodeRecord &record) {
 
 std::string AcceleratorControl(const api::NodeDescriptor &node) {
     for (const auto &resource : node.compute_resources()) {
-        if (resource.kind() == api::COMPUTE_KIND_CPU) {
+        if (resource.kind() == api::COMPUTE_KIND_CPU && !node.compute_sessions_only()) {
             continue;
         }
         const auto backend = resource.labels().find("drex.control.backend");
@@ -359,16 +287,24 @@ std::string AcceleratorControl(const api::NodeDescriptor &node) {
         const auto granularity =
             resource.labels().find("drex.control.granularity");
         const auto sharing = resource.labels().find("drex.control.share");
-        std::string summary = backend->second;
-        if (policy != resource.labels().end()) {
+        const bool weighted_session = node.compute_sessions_only() && backend->second == "drex-native" &&
+                                      policy != resource.labels().end() && policy->second == "weighted-service";
+        std::string summary = weighted_session ? "weighted service" : backend->second;
+        if (weighted_session) {
+            const auto timer = resource.labels().find("drex.control.timer");
+            if (timer != resource.labels().end()) {
+                summary.append(" / ");
+                summary.append(timer->second);
+            }
+        } else if (policy != resource.labels().end()) {
             summary.append(" / ");
             summary.append(policy->second);
         }
-        if (sharing != resource.labels().end()) {
+        if (!weighted_session && sharing != resource.labels().end()) {
             summary.append(" / ");
             summary.append(sharing->second);
         }
-        if (granularity != resource.labels().end()) {
+        if (!weighted_session && granularity != resource.labels().end()) {
             summary.push_back(' ');
             summary.append(granularity->second);
         }
@@ -429,16 +365,6 @@ std::string PlacedTaskResources(const Placement &placement) {
     return output.str();
 }
 
-std::string TaskNode(const api::TaskRecord &task) {
-    if (task.has_allocation()) {
-        return task.allocation().node_id();
-    }
-    if (task.has_placement()) {
-        return task.placement().node_id();
-    }
-    return "-";
-}
-
 template <typename ComputeResources>
 std::string ComputeShareSummary(const ComputeResources &resources) {
     std::ostringstream output;
@@ -458,7 +384,51 @@ std::string ComputeShareSummary(const ComputeResources &resources) {
     return output.str();
 }
 
+std::string SessionLabel(const api::TaskRecord &task) {
+    const auto &slot = task.spec().resources().compute_resources(0);
+    std::string label = ComputeKindLabel(slot.kind(), slot.custom_kind());
+    if (slot.profile() == compute::kReferenceProfile) {
+        label += " (sim)";
+    }
+    auto weight = slot.utilization_percent();
+    if (task.has_allocation() && task.allocation().compute_resources_size() == 1) {
+        weight = task.allocation().compute_resources(0).utilization_percent();
+    } else if (task.has_placement() && task.placement().compute_resources_size() == 1) {
+        weight = task.placement().compute_resources(0).utilization_percent();
+    }
+    return label + " / weight " + std::to_string(weight);
+}
+
+struct SessionCapacity {
+    std::string slots;
+    std::string weight;
+};
+
+SessionCapacity DescribeSessionCapacity(const api::NodeRecord &record, bool ready) {
+    const auto &device = record.node().compute_resources(0);
+    const auto &capacity = device.capacity();
+    const auto total = "/" + std::to_string(capacity.compute_units()) + " slots";
+    for (const auto &reservation : record.compute_reservations()) {
+        if (!reservation.has_reserved() || reservation.resource_id() != device.resource_id()) {
+            continue;
+        }
+        const auto &used = reservation.reserved();
+        const bool available = ready && used.compute_units() < capacity.compute_units() &&
+                               used.memory_bytes() < capacity.memory_bytes() &&
+                               used.utilization_percent() < capacity.utilization_percent();
+        const auto free = available ? capacity.utilization_percent() - used.utilization_percent() : 0;
+        std::ostringstream line;
+        line << "reserved " << used.utilization_percent() << '/' << capacity.utilization_percent()
+             << " / available weight " << free;
+        return {std::to_string(used.compute_units()) + total, line.str()};
+    }
+    return {"?" + total, "reservation unknown"};
+}
+
 std::string TaskComputeShares(const api::TaskRecord &task) {
+    if (IsComputeSession(task)) {
+        return SessionLabel(task);
+    }
     std::uint32_t cpu_utilization = task.spec().resources().cpu_utilization_percent();
     std::string accelerator_shares;
     if (task.has_allocation()) {
@@ -512,6 +482,9 @@ std::string LeaseRemaining(const api::TaskRecord &task) {
 }
 
 std::string NodeStatus(const api::NodeRecord &record) {
+    if (record.compute_retired()) {
+        return "offline";
+    }
     if (record.health() == api::NODE_HEALTH_STALE) {
         return "stale";
     }
@@ -525,6 +498,9 @@ std::string NodeStatus(const api::NodeRecord &record) {
 }
 
 std::string NodeReason(const api::NodeRecord &record) {
+    if (record.compute_retired()) {
+        return "compute Agent stopped";
+    }
     if (record.health() == api::NODE_HEALTH_STALE) {
         return "heartbeat timed out";
     }
@@ -533,6 +509,9 @@ std::string NodeReason(const api::NodeRecord &record) {
     }
     if (record.health() != api::NODE_HEALTH_HEALTHY) {
         return "heartbeat health is unknown";
+    }
+    if (record.compute_drain_requested()) {
+        return "admission paused by operator";
     }
     return record.node().accepts_tasks() ? "" : "not accepting new tasks";
 }
@@ -546,41 +525,30 @@ bool PrintNodeDetails(const api::NodeRecord &record, const ClientTableOptions &o
                                   "NODE_HEALTH_")},
          {"admission", record.node().accepts_tasks() ? "accepting" : "draining"},
          {"endpoint", Endpoint(record.node().endpoint())},
-         {"CPU allocatable", std::to_string(record.node().cpu_core_count()) +
-                                 " cores / " + HumanBytes(record.node().memory_bytes())},
          {"devices", DeviceInventory(record.node())},
          {"last heartbeat", UnixMillis(record.last_heartbeat_unix_ms())},
-         {"accelerator", AcceleratorControl(record.node())},
+         {record.node().compute_sessions_only() ? "scheduler" : "accelerator", AcceleratorControl(record.node())},
          {"diagnostic", record.workload_health_error().empty()
                             ? NodeReason(record)
                             : record.workload_health_error()}};
+    if (record.node().compute_sessions_only() && record.node().compute_resources_size() == 1) {
+        // Session slots are not host cores, even for a CPU compute Agent.
+        const auto &device = record.node().compute_resources(0);
+        auto sessions = DescribeSessionCapacity(record, NodeStatus(record) == "ready");
+        fields.emplace_back("model", device.model());
+        fields.emplace_back("tier", LowerEnumName(api::ComputeTier_Name(device.tier()), "COMPUTE_TIER_"));
+        fields.emplace_back("sessions", std::move(sessions.slots));
+        fields.emplace_back("weight", std::move(sessions.weight));
+    } else {
+        fields.emplace_back("CPU allocatable", std::to_string(record.node().cpu_core_count()) +
+                                                   " cores / " + HumanBytes(record.node().memory_bytes()));
+    }
     for (const auto &device : record.compute_resources()) {
         fields.emplace_back(device.resource_id(),
                             std::string(device.accepts_tasks() ? "ready" : "unavailable") +
                                 (device.health_error().empty() ? "" : ": " + device.health_error()));
     }
     return PrintDetails("Node details", fields, options, output, error);
-}
-
-TableTone TaskStateTone(api::TaskState state) {
-    switch (state) {
-    case api::TASK_STATE_SUCCEEDED:
-        return TableTone::kSuccess;
-    case api::TASK_STATE_PENDING:
-    case api::TASK_STATE_CANCELING:
-        return TableTone::kWarning;
-    case api::TASK_STATE_FAILED:
-    case api::TASK_STATE_CANCELED:
-    case api::TASK_STATE_EXPIRED:
-        return TableTone::kError;
-    case api::TASK_STATE_ALLOCATED:
-    case api::TASK_STATE_RUNNING:
-        return TableTone::kAccent;
-    case api::TASK_STATE_UNSPECIFIED:
-        return TableTone::kDim;
-    default:
-        return TableTone::kDefault;
-    }
 }
 
 std::string TaskReason(const api::TaskRecord &task) {
@@ -628,8 +596,35 @@ void AddPlacementDetails(const Placement &placement, DetailFields *fields) {
     }
 }
 
+bool PrintSessionDetails(const api::TaskRecord &task, const ClientTableOptions &options,
+                         std::ostream &output, std::string *error) {
+    DetailFields fields{
+        {"task", task.spec().task_id()},
+        {"state", LowerEnumName(api::TaskState_Name(task.state()), "TASK_STATE_")},
+        {"node", TaskNode(task)},
+        {"session", SessionLabel(task)}};
+    std::string admission = "priority " + std::to_string(task.spec().compute_priority());
+    if (task.spec().compute_idle_only()) {
+        admission += " / idle only";
+    }
+    if (task.spec().compute_queue_seconds() != 0) {
+        admission += " / queue limit " + std::to_string(task.spec().compute_queue_seconds()) + "s";
+    }
+    fields.emplace_back("admission", std::move(admission));
+    if (task.has_compute_progress()) {
+        fields.emplace_back("progress", ComputeProgressSummary(task.compute_progress()));
+    }
+    fields.emplace_back("lease remaining", LeaseRemaining(task));
+    fields.emplace_back("share update", TaskComputeShareUpdate(task));
+    fields.emplace_back("status", task.status_message());
+    return PrintDetails("Session details", fields, options, output, error);
+}
+
 bool PrintTaskDetails(const api::TaskRecord &task, const ClientTableOptions &options,
                       std::ostream &output, std::string *error) {
+    if (IsComputeSession(task)) {
+        return PrintSessionDetails(task, options, output, error);
+    }
     DetailFields fields{
         {"task", task.spec().task_id()},
         {"state", LowerEnumName(api::TaskState_Name(task.state()), "TASK_STATE_")},
@@ -674,7 +669,15 @@ std::string TaskProgress(const api::TaskRecord &task) {
              << ' ' << update.previous_utilization_percent() << "→" << update.target_utilization_percent()
              << "  r" << update.revision();
     }
+    if (task.has_compute_progress()) {
+        line << "  " << ComputeProgressSummary(task.compute_progress());
+    }
     return diagnostics::FormatValue(line.str(), 1024);
+}
+
+bool IsComputeSession(const api::TaskRecord &task) {
+    return task.spec().resources().compute_resources_size() == 1 &&
+           (task.has_compute_progress() || !task.spec().process().compute_session_digest().empty());
 }
 
 bool PrintNodesTable(const api::ListNodesResponse &response,
@@ -774,9 +777,9 @@ bool PrintTasksTable(const std::vector<const api::TaskRecord *> &tasks,
 }
 
 bool PrintMessage(const google::protobuf::Message &message,
-                  std::ostream &output, std::string *error) {
+                  std::ostream &output, std::string *error, bool pretty) {
     google::protobuf::util::JsonPrintOptions options;
-    options.add_whitespace = true;
+    options.add_whitespace = pretty;
     options.preserve_proto_field_names = true;
     std::string json;
     const auto status =

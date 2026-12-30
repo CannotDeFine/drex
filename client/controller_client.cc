@@ -115,6 +115,29 @@ TaskCallResult BrpcControllerClient::GetTask(const std::string &task_id) {
     return {std::move(call), std::move(*response.mutable_task())};
 }
 
+ComputePoolCallResult BrpcControllerClient::GetComputePool() {
+    if (!ready()) {
+        return {ControllerCallStatus::Failure(-1, initialization_error_), {}};
+    }
+    api::GetComputePoolRequest request;
+    api::GetComputePoolResponse response;
+    brpc::Controller rpc;
+    api::ControllerService_Stub stub(&channel_);
+    stub.GetComputePool(&rpc, &request, &response, nullptr);
+    return {RpcStatus(rpc), std::move(response)};
+}
+
+ComputeAdmissionCallResult BrpcControllerClient::ComputeAdmission(const api::ComputeAdmissionRequest &request) {
+    if (!ready()) {
+        return {ControllerCallStatus::Failure(-1, initialization_error_), {}};
+    }
+    api::ComputeAdmissionResponse response;
+    brpc::Controller rpc;
+    api::ControllerService_Stub stub(&channel_);
+    stub.ComputeAdmission(&rpc, &request, &response, nullptr);
+    return {RpcStatus(rpc), std::move(response)};
+}
+
 NodeListCallResult BrpcControllerClient::ListNodes(
     const api::ListNodesRequest &request) {
     if (!ready()) {

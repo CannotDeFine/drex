@@ -114,7 +114,7 @@ batch's service cost divided by the queue weight. Only ready queues compete.
 New queues start at the current service frontier. Resumed queues normally
 keep debt but not idle credit. A short, bounded exception for synchronous
 FPGA matrix refills accounts for service received by a peer between
-replies (see FPGA sharing). This is
+replies (see [FPGA sharing](compute.md#fpga-refill-accounting)). This is
 cooperative scheduling, not interception of arbitrary processes. The private
 sharing benchmark and compute Agent use the same dispatcher. Compute Agents
 are exclusive by default. Among eligible nodes, primitive sessions prefer the
