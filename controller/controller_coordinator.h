@@ -3,9 +3,10 @@
 #include "controller/node_command_queue.h"
 #include "controller/resource_controller.h"
 
+#include <bthread/mutex.h>
+
 #include <chrono>
 #include <deque>
-#include <mutex>
 #include <set>
 #include <string>
 
@@ -25,6 +26,8 @@ class ControllerCoordinator {
     // the service's replay checks while still allowing reconciliation.
     Status SubmitTask(const TaskSpec &task,
                       std::chrono::milliseconds lease_duration, TimePoint now);
+    // Only a live client's matching submission may claim a compute slot.
+    void TryAcquireCompute(const TaskSnapshot &task, TimePoint now);
     // Retry pending placement and reconcile command/history retention. Calls
     // serialize through the coordinator; this operation performs no node RPC.
     void Reconcile(TimePoint now);
@@ -37,7 +40,9 @@ class ControllerCoordinator {
 
     ResourceController &controller_;
     NodeCommandQueue &command_queue_;
-    std::mutex mutex_;
+    // Enqueue and history pruning can suspend on NodeCommandQueue's
+    // bthread mutex. Contenders must leave workers free to resume its owner.
+    bthread::Mutex mutex_;
     std::deque<std::string> pending_order_;
     std::set<std::string> pending_task_ids_;
 };

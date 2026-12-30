@@ -58,6 +58,7 @@ struct AgentHeartbeat {
     std::string agent_instance_id;
     std::uint64_t generation{0};
     AgentAdmissionStatus admission;
+    bool retire_compute{false};
 };
 
 // Agent's outbound control-plane boundary. Callers may invoke registration,

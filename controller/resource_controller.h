@@ -98,6 +98,7 @@ struct ProcessSpec {
     std::vector<std::string> argv;
     std::map<std::string, std::string> environment;
     std::string working_directory;
+    std::string compute_session_digest{};
 };
 
 struct TaskSpec {
@@ -108,6 +109,9 @@ struct TaskSpec {
     std::vector<ComputeRequirement> compute_resources;
     std::optional<NetworkRequirement> network;
     std::uint32_t cpu_utilization_percent{0};
+    std::uint32_t compute_priority{0};
+    std::uint32_t compute_queue_seconds{0};
+    bool compute_idle_only{false};
 };
 
 struct ComputeAllocation {
@@ -145,12 +149,41 @@ struct Allocation {
     std::optional<NetworkAllocation> network;
     Lease lease;
     std::uint32_t cpu_utilization_percent{0};
+    // Controller-only provenance for commands that carry no ProcessSpec
+    // (cancel and share updates). Not part of the Agent wire allocation.
+    bool compute_session{false};
 };
 
 struct ComputeUsage {
     std::uint64_t memory_bytes{0};
     std::uint32_t compute_units{0};
     std::uint32_t utilization_percent{0};
+};
+
+struct ComputeServiceTotals {
+    std::uint64_t timed_batches{0};
+    std::uint64_t compute_ns{0};
+    std::uint64_t contention_samples{0};
+    std::uint64_t contended_ns{0};
+};
+
+struct ComputePoolGroup {
+    ComputeKind kind{ComputeKind::kCustom};
+    bool reference{false};
+    std::uint64_t registered_devices{0};
+    std::uint64_t ready_low{0};
+    std::uint64_t ready_medium{0};
+    std::uint64_t ready_high{0};
+    std::uint64_t slots{0};
+    std::uint64_t reserved_slots{0};
+    std::uint64_t reserved_weight{0};
+    std::uint32_t max_available_weight{0};
+    std::uint64_t pending_sessions{0};
+    std::uint64_t pending_weight{0};
+    std::optional<ComputeTier> highest_requested_tier;
+    std::uint32_t highest_pending_priority{0};
+    std::uint64_t completed_batches_total{0};
+    ComputeServiceTotals service;
 };
 
 struct ComputeResourceSnapshot {
@@ -175,6 +208,14 @@ struct NodeSnapshot {
     std::vector<resource::ComputeResourceStatus> device_status;
     std::vector<ComputeResourceSnapshot> compute_resources;
     std::vector<NetworkChannelSnapshot> network_channels;
+    bool compute_retired{false};
+    bool compute_drain_requested{false};
+};
+
+struct ComputeAdmissionResult {
+    Status status;
+    NodeSnapshot node;
+    bool idle{false};
 };
 
 enum class TaskComputeShareUpdateState : std::uint8_t {
@@ -195,6 +236,20 @@ struct TaskComputeShareUpdate {
     std::string message;
 };
 
+enum class ComputeYield : std::uint8_t { kNone,
+                                         kDrain,
+                                         kPriority };
+
+struct ComputeProgress {
+    std::uint64_t input_bytes{0};
+    std::uint64_t completed_batches{0};
+    std::uint64_t slices{0};
+    std::uint64_t compute_ns{0};
+    std::string timer;
+    std::optional<std::uint64_t> contended_ns{};
+    std::optional<std::uint64_t> macs{};
+};
+
 struct TaskSnapshot {
     TaskSpec spec;
     TaskState state{TaskState::kPending};
@@ -204,6 +259,7 @@ struct TaskSnapshot {
     std::chrono::milliseconds lease_duration{30'000};
     std::string status_message;
     std::optional<TaskComputeShareUpdate> compute_share_update;
+    ComputeProgress compute_progress{};
 };
 
 struct NodeSnapshotPage {
@@ -229,6 +285,11 @@ struct LeaseResult {
 struct TaskCancellationRequest {
     std::string task_id;
     std::string message;
+};
+
+struct TaskCancellationSnapshot {
+    TaskSnapshot task;
+    std::string agent_instance_id;
 };
 
 struct TaskComputeShareUpdateRequest {
@@ -266,6 +327,10 @@ class ResourceController {
                      std::optional<bool> accepts_tasks = std::nullopt,
                      std::string workload_health_error = {},
                      std::vector<resource::ComputeResourceStatus> device_status = {});
+    // Final compute-only heartbeat: retire the instance and free its leases.
+    Status RetireComputeNode(const std::string &node_id, const std::string &agent_instance_id,
+                             std::uint64_t heartbeat_generation, TimePoint now);
+    [[nodiscard]] ComputeAdmissionResult ComputeAdmission(const std::string &node_id, std::optional<bool> drain);
     // Command polling and acknowledgements require the current healthy owner.
     [[nodiscard]] Status ValidateAgentSession(const std::string &node_id,
                                               const std::string &agent_instance_id) const;
@@ -277,7 +342,8 @@ class ResourceController {
     // equivalence rather than replacing an existing specification here.
     Status SubmitTask(
         const TaskSpec &task,
-        std::chrono::milliseconds lease_duration = std::chrono::milliseconds(30'000));
+        std::chrono::milliseconds lease_duration = std::chrono::milliseconds(30'000),
+        TimePoint submitted_at = MonotonicClock::now());
     // Evaluate placement outside the state lock, then revalidate and reserve
     // atomically. Failure leaves the task pending rather than overcommitting.
     AllocationResult Allocate(const std::string &task_id, std::chrono::milliseconds lease_duration, TimePoint now);
@@ -288,7 +354,11 @@ class ResourceController {
     Status ReportTaskState(const std::string &task_id, std::uint64_t generation, TaskState state, TimePoint now, std::string message = {});
     // Pending work can finish immediately; active work enters cancellation and
     // keeps its reservation until acknowledgement or lease expiry.
-    Status CancelTask(TaskCancellationRequest request);
+    Status CancelTask(TaskCancellationRequest request, TaskCancellationSnapshot *receipt = nullptr);
+    bool RecordComputeProgress(const Allocation &allocation, const ComputeProgress &delta, TimePoint now,
+                               ComputeYield *hint = nullptr);
+    // Only for the capability-checked compute relay, not Agent RenewLease.
+    std::optional<TimePoint> RefreshComputeLease(const Allocation &allocation, TimePoint now);
     // Stage a revisioned desired share. Reserve increases before delivery and
     // retain the previous reservation for decreases until acknowledgement.
     TaskComputeShareUpdateResult StageTaskComputeShareUpdate(
@@ -310,9 +380,12 @@ class ResourceController {
     [[nodiscard]] NodeSnapshotPage ListNodesPage(
         std::string_view after_node_id, std::size_t page_size) const;
     [[nodiscard]] std::optional<TaskSnapshot> GetTask(const std::string &task_id) const;
+    [[nodiscard]] std::vector<ComputePoolGroup> GetComputePool(TimePoint now) const;
+    // Narrow routing lookup on the hot path; never copy inventory per operation.
+    [[nodiscard]] std::optional<std::string> ComputeAgentInstance(const std::string &node_id) const;
     // Same exclusive-cursor semantics as ListNodesPage, ordered by task ID.
     [[nodiscard]] TaskSnapshotPage ListTasksPage(
-        std::string_view after_task_id, std::size_t page_size) const;
+        std::string_view after_task_id, std::size_t page_size, bool active_compute_only = false) const;
 
   private:
     struct ComputeResourceRecord {
@@ -337,6 +410,16 @@ class ResourceController {
         std::vector<resource::ComputeResourceStatus> device_status;
         std::map<std::string, ComputeResourceRecord> compute_resources;
         std::map<std::string, NetworkChannelRecord> network_channels;
+        bool compute_retired{false};
+        bool compute_drain_requested{false};
+        // Active allocation ID -> last opt-in for cooperative handoff.
+        struct Volunteer {
+            std::string task_id;
+            TimePoint until;
+        };
+        std::map<std::string, Volunteer> volunteers;
+
+        [[nodiscard]] bool AcceptsTasks() const { return descriptor.accepts_tasks && !compute_drain_requested; }
     };
 
     struct TaskRecord {
@@ -346,8 +429,20 @@ class ResourceController {
         std::optional<Allocation> last_allocation;
         std::uint64_t last_allocation_generation{0};
         std::chrono::milliseconds lease_duration{30'000};
+        std::optional<TimePoint> queue_deadline;
+        TimePoint queue_limit{};
+        std::optional<TimePoint> claim_until;
+        std::uint64_t claim_order{0};
+        TimePoint next_yield_check{};
+        struct Handoff {
+            std::string node_id;
+            std::string allocation_id;
+            TimePoint until;
+        };
+        std::optional<Handoff> handoff;
         std::string status_message;
         std::optional<TaskComputeShareUpdate> compute_share_update;
+        ComputeProgress compute_progress{};
     };
 
     struct TaskStateTransition {
@@ -359,13 +454,21 @@ class ResourceController {
                                std::uint64_t heartbeat_generation);
     static Status ValidateTask(const TaskSpec &task);
     static bool HasActiveAllocations(const NodeRecord &node);
+    Status CheckDeviceOwnershipLocked(const NodeDescriptor &node) const;
     static bool IsTerminal(TaskState state);
     static bool CanReportTransition(TaskStateTransition transition);
     static NodeSnapshot MakeNodeSnapshot(const NodeRecord &node);
     static TaskSnapshot MakeTaskSnapshot(const TaskRecord &task);
+    TaskRecord *ActiveSessionLocked(const Allocation &allocation, TimePoint now);
 
     bool TryCreateAllocation(const NodeRecord &node, const TaskSpec &task, Allocation *allocation) const;
+    bool HasPriorClaimLocked(const NodeRecord &node, const TaskRecord &request, TimePoint now) const;
     void ReserveAllocation(NodeRecord *node, const Allocation &allocation);
+    static void UnreserveAllocation(NodeRecord &node, const Allocation &allocation,
+                                    const std::optional<TaskComputeShareUpdate> &share);
+    ComputeYield YieldHintLocked(TaskRecord &active, const Allocation &allocation, TimePoint now);
+    const Allocation *FirstVolunteerLocked(const NodeRecord &node, const TaskRecord &waiter,
+                                           const Allocation &active, TimePoint now) const;
     void SupersedePendingComputeShareUpdate(TaskRecord *task,
                                             std::string message);
     void ReleaseAllocation(TaskRecord *task);
@@ -373,10 +476,19 @@ class ResourceController {
     mutable std::mutex mutex_;
     std::map<std::string, NodeRecord> nodes_;
     std::map<std::string, TaskRecord> tasks_;
+    std::set<std::string> pending_sessions_;
+    // One counter per supported (kind, reference) pair, independent of
+    // task-history retention and session churn.
+    struct GroupActivity {
+        std::uint64_t batches{0};
+        ComputeServiceTotals service;
+    };
+    std::map<std::pair<ComputeKind, bool>, GroupActivity> activity_;
+    std::uint64_t next_claim_order_{1};
     std::deque<std::string> terminal_task_order_;
     std::size_t max_terminal_tasks_{4'096};
     std::shared_ptr<const PlacementPolicy> placement_policy_;
-    std::uint64_t next_allocation_generation_{1};
+    std::uint64_t next_allocation_generation_;
     std::uint64_t next_compute_share_update_revision_{1};
 };
 

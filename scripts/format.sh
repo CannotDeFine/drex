@@ -38,7 +38,7 @@ fi
 is_managed_source() {
     local path="$1"
     case "$path" in
-    controller/* | agent/* | common/* | adapters/* | tests/* | experiments/*)
+    controller/* | agent/* | common/* | compute/* | python/* | application/* | adapters/* | tests/* | experiments/*)
         case "$path" in
         *.c | *.cc | *.cpp | *.h | *.hpp | *.cu | *.cuh)
             return 0
@@ -62,7 +62,7 @@ cd "$DREX_ROOT"
 if ((all_files)); then
     # Experiment sources are managed independently from generated builds and
     # results. CUDA compilation is checked separately by check_cuda.sh.
-    source_roots=(controller agent common adapters tests experiments)
+    source_roots=(controller agent common compute python application adapters tests experiments)
     existing_roots=()
     for root in "${source_roots[@]}"; do
         if [[ -d "$root" ]]; then

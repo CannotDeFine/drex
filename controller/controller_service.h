@@ -32,6 +32,14 @@ class ControllerServiceImpl final : public ::drex::control::v1::ControllerServic
                    const ::drex::control::v1::HeartbeatRequest *request,
                    ::drex::control::v1::HeartbeatResponse *response,
                    google::protobuf::Closure *done) override;
+    void GetComputePool(google::protobuf::RpcController *rpc_controller,
+                        const ::drex::control::v1::GetComputePoolRequest *request,
+                        ::drex::control::v1::GetComputePoolResponse *response,
+                        google::protobuf::Closure *done) override;
+    void ComputeAdmission(google::protobuf::RpcController *rpc_controller,
+                          const ::drex::control::v1::ComputeAdmissionRequest *request,
+                          ::drex::control::v1::ComputeAdmissionResponse *response,
+                          google::protobuf::Closure *done) override;
     void ListNodes(google::protobuf::RpcController *rpc_controller,
                    const ::drex::control::v1::ListNodesRequest *request,
                    ::drex::control::v1::ListNodesResponse *response,
@@ -88,6 +96,7 @@ class ControllerServiceImpl final : public ::drex::control::v1::ControllerServic
 
     ResourceController &controller_;
     ControllerServiceClock clock_;
+    CurrentTime started_;
     NodeCommandQueue command_queue_;
     ControllerCoordinator coordinator_;
 };

@@ -1,0 +1,146 @@
+syntax = "proto3";
+
+package drex.compute.v1;
+
+option cc_enable_arenas = true;
+option cc_generic_services = true;
+
+// Data operations only. The Controller's launch command creates the session.
+service ComputeService {
+    // All endpoints live on the Controller. Only the selected Agent polls.
+    rpc Invoke(ComputeRequest) returns (ComputeResponse);
+    rpc Poll(PollRequest) returns (Work);
+    rpc Complete(Completion) returns (CompletionAck);
+}
+
+message Allocate { uint32 elements = 1; }
+message Upload {
+    uint32 buffer = 1;
+    repeated float values = 2;
+}
+message Matmul {
+    uint32 left = 1;
+    uint32 right = 2;
+    uint32 output = 3;
+    uint32 rows = 4;
+    uint32 inner = 5;
+    uint32 columns = 6;
+}
+message Wait { uint64 event = 1; }
+// Supply the variable left operand, reuse an initialized right operand
+// and return the entire output after the product's scheduled slices finish.
+message Apply {
+    Matmul product = 1;
+    repeated float values = 2;
+}
+// Apply one resident square matrix repeatedly without a host round trip
+// between steps. Both the input and the output are scratch buffers.
+message Iterate {
+    Apply initial = 1;
+    uint32 steps = 2;
+}
+message Download { uint32 buffer = 1; }
+message Release {}
+// The caller requests only the originally approved interval, never a new duration.
+message Refresh {}
+// Score buffers are grouped in candidate order, with parts equally sized
+// partial vectors per group. Adjacent groups represent distinct candidates.
+message TopK {
+    repeated uint32 buffers = 1;
+    uint32 parts = 2;
+    uint32 count = 3;
+}
+
+message Match {
+    uint32 index = 1;
+    float score = 2;
+}
+
+// Queries over already allocated, row-major bank tiles. The client
+// normalizes both operands for cosine; raw dot products use them as-is.
+// Candidates and rank.buffers use matching group-major, part-minor order.
+// Each query buffer holds a contiguous part of values: a row-major
+// width-by-query_count block. Each score buffer is height-by-query_count.
+message Search {
+    repeated uint32 candidates = 1;
+    repeated uint32 query_buffers = 2;
+    repeated float values = 3;
+    TopK rank = 4;
+    // Absent means one query. Values >1 require the Agent's batch label.
+    // Results contain rank.count matches per query, in query order.
+    optional uint32 query_count = 5;
+}
+
+message ComputeRequest {
+    string allocation_id = 1;
+    uint64 lease_generation = 2;
+    bytes capability = 3;
+    string task_id = 4;
+    // Opt in to a Controller hint, not revocation or an Agent operation.
+    bool request_yield_hint = 5;
+    oneof operation {
+        Allocate allocate = 10;
+        Upload upload = 11;
+        Matmul matmul = 12;
+        Wait wait = 13;
+        Download download = 14;
+        Release release = 15;
+        TopK top_k = 16;
+        Search search = 17;
+        Refresh refresh = 18;
+        Apply apply = 19;
+        Iterate iterate = 20;
+    }
+}
+
+message ComputeResponse {
+    uint32 buffer = 1;
+    uint64 event = 2;
+    repeated float values = 3;
+    // Present on successful Wait or Search. Older Agents leave this absent.
+    ExecutionMetrics metrics = 4;
+    repeated Match matches = 5;
+    // True only after the Agent has applied a Refresh grant.
+    bool refreshed = 6;
+    YieldHint yield_hint = 7;
+}
+
+enum YieldHint {
+    YIELD_HINT_NONE = 0;
+    YIELD_HINT_DRAIN = 1;
+    YIELD_HINT_PRIORITY = 2;
+}
+
+message ExecutionMetrics {
+    // Sum of device slice durations, excluding queueing, RPCs and transfers.
+    uint64 compute_ns = 1;
+    uint32 slices = 2;
+    string timer = 3;
+    // Subset of compute_ns dispatched with at least two runnable sessions.
+    // Absent on older Agents. This is not wall-clock overlap.
+    optional uint64 contended_ns = 4;
+    // Dense multiply-accumulates across all completed product tiles and
+    // iterations. Logical work, not a hardware performance counter.
+    optional uint64 macs = 5;
+}
+
+message PollRequest {
+    string node_id = 1;
+    string agent_instance_id = 2;
+}
+
+message Work {
+    uint64 operation_id = 1;
+    ComputeRequest request = 2;
+    // Only the Controller can attach a lease grant, and only to Refresh.
+    uint32 remaining_lease_ms = 3;
+}
+
+message Completion {
+    PollRequest agent = 1;
+    uint64 operation_id = 2;
+    ComputeResponse result = 3;
+    string error = 4;
+}
+
+message CompletionAck {}

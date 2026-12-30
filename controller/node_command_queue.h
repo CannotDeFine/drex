@@ -103,7 +103,13 @@ class NodeCommandQueue {
     };
 
     [[nodiscard]] Snapshot GetSnapshot() const;
-    [[nodiscard]] std::set<std::string> ReferencedTaskIds() const;
+    struct References {
+        std::set<std::string> tasks;
+        // Compute allocation ID -> task ID, including cancel/share commands.
+        std::map<std::string, std::string> sessions;
+    };
+    [[nodiscard]] References PendingReferences() const;
+    void DiscardEndedSessions(const std::set<std::string> &allocations);
 
   private:
     struct PendingCommand {

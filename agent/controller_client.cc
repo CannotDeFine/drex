@@ -84,6 +84,7 @@ bool NodeToProto(const resource::NodeDescriptor &input, api::NodeDescriptor *out
     }
     output->set_memory_bytes(input.memory_bytes);
     output->set_accepts_tasks(input.accepts_tasks);
+    output->set_compute_sessions_only(input.compute_sessions_only);
     for (const auto &resource : input.compute_resources) {
         auto *proto_resource = output->add_compute_resources();
         proto_resource->set_resource_id(resource.resource_id);
@@ -188,6 +189,11 @@ ControllerCallResult BrpcControllerClient::RegisterNode(const resource::NodeDesc
         return ControllerCallResult::Failure(api::ERROR_CODE_FAILED_PRECONDITION,
                                              "Controller does not support this Agent execution model; upgrade Controller first");
     }
+    if (!rpc.Failed() && node.compute_sessions_only &&
+        !response.node().node().compute_sessions_only()) {
+        return ControllerCallResult::Failure(api::ERROR_CODE_FAILED_PRECONDITION,
+                                             "Controller does not support compute sessions");
+    }
     return RpcResult(rpc);
 }
 
@@ -201,6 +207,7 @@ ControllerCallResult BrpcControllerClient::Heartbeat(
     request.set_node_id(heartbeat.node_id);
     request.set_agent_instance_id(heartbeat.agent_instance_id);
     request.set_heartbeat_generation(heartbeat.generation);
+    request.set_retire_compute(heartbeat.retire_compute);
     request.mutable_runtime_status()->set_accepts_tasks(
         heartbeat.admission.accepts_tasks);
     request.mutable_runtime_status()->set_health_error(

@@ -1,6 +1,9 @@
 #include "controller/controller_service.h"
 
 #include "common/control_limits.h"
+#include "compute/capability.h"
+#include "controller/compute_relay.h"
+#include "controller/placement_policy.h"
 
 #include <brpc/channel.h>
 #include <brpc/controller.h>
@@ -9,6 +12,7 @@
 #include <chrono>
 #include <cstdint>
 #include <future>
+#include <exception>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -257,7 +261,8 @@ bool TestControllerServiceLifecycle() {
                          submit_request.task().resources().memory_bytes() &&
                      submit_response.task().placement().compute_resources_size() == 1,
                  "task placement should expose assigned resources without lease authority");
-    ok &= Expect(submit_response.task().allocation().lease().generation() == 1 &&
+    const auto generation = submit_response.task().allocation().lease().generation();
+    ok &= Expect(generation != 0 &&
                      submit_response.task().allocation().lease().expires_at_unix_ms() == unix_now_ms + 30'000 &&
                      submit_response.task().allocation().lease().remaining_duration_ms() == 30'000,
                  "allocation should expose generation and both lease deadline forms");
@@ -341,7 +346,7 @@ bool TestControllerServiceLifecycle() {
     unix_now_ms += 5'000;
     api::RenewLeaseRequest renew_request;
     renew_request.set_task_id("task-a");
-    renew_request.set_lease_generation(1);
+    renew_request.set_lease_generation(generation);
     renew_request.set_lease_duration_ms(40'000);
     api::RenewLeaseResponse renew_response;
     brpc::Controller renew_rpc;
@@ -353,7 +358,7 @@ bool TestControllerServiceLifecycle() {
 
     api::ReportTaskStateRequest running_request;
     running_request.set_task_id("task-a");
-    running_request.set_lease_generation(1);
+    running_request.set_lease_generation(generation);
     running_request.set_state(api::TASK_STATE_RUNNING);
     running_request.set_message("agent started task");
     api::ReportTaskStateRequest oversized_running_request = running_request;
@@ -1197,6 +1202,331 @@ bool TestHeartbeatReconcilesPendingTask() {
     return ok;
 }
 
+bool TestComputeCommandPruning() {
+    namespace ctl = drex::controller;
+    ctl::NodeCommandQueue queue;
+    const ctl::NodeCommandTarget target{"node-a", "agent-a"};
+    ctl::Allocation old;
+    old.compute_session = true;
+    old.allocation_id = "old";
+    old.task_id = "reused";
+    old.node_id = target.node_id;
+    old.lease.generation = 1;
+    ctl::TaskComputeShareUpdate update;
+    update.revision = 1;
+    queue.EnqueueComputeShareUpdate(old, update, target.agent_instance_id);
+    const auto commands = queue.Poll(target, 1, 0ms);
+    if (commands.size() != 1 || queue.PendingReferences().sessions.count("old") != 1) {
+        return false;
+    }
+    const auto &command = commands.front();
+    const auto claim = queue.ClaimAcknowledgement(
+        {target, command.command_id, command.sequence, ctl::NodeCommandOutcome::kApplied});
+    if (claim.state != ctl::AcknowledgementClaimState::kClaimed) {
+        return false;
+    }
+    ctl::Allocation current = old;
+    current.lease.generation = 2;
+    current.allocation_id = "new";
+    queue.EnqueueLaunch(current, {}, target.agent_instance_id);
+    ctl::Allocation process = old;
+    process.compute_session = false;
+    process.allocation_id = "process";
+    process.task_id = "process-task";
+    queue.EnqueueCancel(process, target.agent_instance_id);
+    queue.Discard(command.command_id);
+    queue.DiscardEndedSessions({"old", "process"});
+    if (!Expect(queue.GetSnapshot().pending_commands == 3, "claimed acknowledgements must survive pruning")) {
+        return false;
+    }
+    queue.ReleaseAcknowledgement(command.command_id);
+    queue.DiscardEndedSessions({"old", "process"});
+    const auto remaining = queue.PendingReferences();
+    return Expect(remaining.tasks.size() == 2 && remaining.sessions.size() == 1 &&
+                      remaining.sessions.count("new") == 1 && queue.GetSnapshot().known_command_ids == 2,
+                  "only the ended compute generation should be discarded");
+}
+
+bool TestCancelDuringComputePlacement() {
+    using namespace drex::controller;
+    struct Gate final : PlacementPolicy {
+        mutable std::promise<void> selected;
+        mutable std::promise<void> resume;
+        PlacementDecision Consider(const TaskSpec &, const PlacementCandidate &,
+                                   const PlacementCandidate *) const override {
+            selected.set_value();
+            resume.get_future().wait();
+            return PlacementDecision::kSelectCandidateAndStop;
+        }
+    };
+    // Either side can win. Only a pending cancellation can complete
+    // locally. Every allocated cancellation must reach the owning Agent.
+    for (int trial = 0; trial < 32; ++trial) {
+        auto gate = std::make_shared<Gate>();
+        ResourceController pool(1, gate);
+        TimePoint now{};
+        std::int64_t unix_ms = 1'700'000'000'000;
+        ControllerServiceImpl service(pool, MakeClock(&now, &unix_ms));
+        auto registration = MakeRegisterNodeRequest();
+        registration.mutable_node()->set_compute_sessions_only(true);
+        registration.mutable_node()->mutable_compute_resources(0)->set_resource_id("gpu:GPU-race");
+        api::RegisterNodeResponse registered;
+        brpc::Controller rpc;
+        service.RegisterNode(&rpc, &registration, &registered, nullptr);
+        auto request = MakeSubmitTaskRequest("race");
+        auto *process = request.mutable_task()->mutable_process();
+        process->Clear();
+        process->set_compute_session_digest(drex::compute::Digest(std::string(32, 'x')));
+        request.mutable_task()->mutable_resources()->mutable_compute_resources(0)->set_utilization_percent(100);
+        api::SubmitTaskResponse result;
+        brpc::Controller submit_rpc;
+        auto start = std::async(std::launch::async, [&]() {
+            service.SubmitTask(&submit_rpc, &request, &result, nullptr);
+        });
+        api::CancelTaskRequest cancel;
+        cancel.set_task_id("race");
+        api::CancelTaskResponse canceled;
+        brpc::Controller cancel_rpc;
+        if (gate->selected.get_future().wait_for(5s) != std::future_status::ready) {
+            gate->resume.set_value();
+            return Expect(false, "placement did not reach the test gate");
+        }
+        gate->resume.set_value();
+        if (trial % 2 == 0) {
+            std::this_thread::yield();
+        }
+        service.CancelTask(&cancel_rpc, &cancel, &canceled, nullptr);
+        start.get();
+        api::PollNodeCommandsRequest poll;
+        poll.set_node_id(registration.node().node_id());
+        poll.set_agent_instance_id(registration.agent_instance_id());
+        poll.set_max_commands(4);
+        api::PollNodeCommandsResponse response;
+        brpc::Controller poll_rpc;
+        service.PollNodeCommands(&poll_rpc, &poll, &response, nullptr);
+        const auto &task = canceled.task();
+        const bool pending = task.state() == api::TASK_STATE_CANCELED && !task.has_allocation() &&
+                             response.commands_size() == 0;
+        const bool assigned = task.state() == api::TASK_STATE_CANCELING && task.has_allocation() &&
+                              response.commands_size() == 1 && response.commands(0).has_cancel_task() &&
+                              response.commands(0).cancel_task().allocation_id() == task.allocation().allocation_id();
+        if (!Expect(!rpc.Failed() && !submit_rpc.Failed() && !cancel_rpc.Failed() && !poll_rpc.Failed() &&
+                        (pending || assigned),
+                    "cancellation concurrent with allocation lost its Agent command")) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool TestAbandonedComputeCommands() {
+    ResourceController pool(1);
+    TimePoint now{};
+    std::int64_t unix_ms = 1'700'000'000'000;
+    ControllerServiceImpl service(pool, MakeClock(&now, &unix_ms));
+    auto registration = MakeRegisterNodeRequest();
+    registration.mutable_node()->set_compute_sessions_only(true);
+    registration.mutable_node()->mutable_compute_resources(0)->set_resource_id("gpu:GPU-retention");
+    api::RegisterNodeResponse registered;
+    brpc::Controller rpc;
+    service.RegisterNode(&rpc, &registration, &registered, nullptr);
+    if (!Expect(!rpc.Failed(), "compute node registration should succeed")) {
+        return false;
+    }
+    auto submit = [&](const std::string &id) {
+        auto request = MakeSubmitTaskRequest(id);
+        auto *process = request.mutable_task()->mutable_process();
+        process->Clear();
+        process->set_compute_session_digest(drex::compute::Digest(std::string(32, 'x')));
+        request.mutable_task()->mutable_resources()->mutable_compute_resources(0)->set_utilization_percent(100);
+        api::SubmitTaskResponse result;
+        brpc::Controller call;
+        service.SubmitTask(&call, &request, &result, nullptr);
+        return Expect(!call.Failed() && result.task().has_allocation(), "compute task must acquire the slot");
+    };
+    if (!submit("lost-launch")) {
+        return false;
+    }
+    // No command consumer: an unacknowledged launch and then an
+    // unacknowledged cancellation both outlive their allocation.
+    now += 31s;
+    service.Maintain(now, 5min);
+    if (!submit("lost-cancel")) {
+        return false;
+    }
+    api::CancelTaskRequest cancel;
+    cancel.set_task_id("lost-cancel");
+    api::CancelTaskResponse canceled;
+    brpc::Controller cancel_rpc;
+    service.CancelTask(&cancel_rpc, &cancel, &canceled, nullptr);
+    if (!Expect(!cancel_rpc.Failed() && canceled.task().has_allocation(), "cancellation should await the Agent")) {
+        return false;
+    }
+    now += 31s;
+    service.Maintain(now, 5min);
+    if (!Expect(!pool.GetTask("lost-launch") && pool.GetTask("lost-cancel"),
+                "unacknowledged compute commands must not pin expired tasks past the history bound")) {
+        return false;
+    }
+    if (!submit("lost-launch")) {
+        return false;
+    }
+    api::PollNodeCommandsRequest poll;
+    poll.set_node_id(registration.node().node_id());
+    poll.set_agent_instance_id(registration.agent_instance_id());
+    poll.set_max_commands(4);
+    api::PollNodeCommandsResponse response;
+    brpc::Controller poll_rpc;
+    service.PollNodeCommands(&poll_rpc, &poll, &response, nullptr);
+    return Expect(!poll_rpc.Failed() && response.commands_size() == 1 &&
+                      response.commands(0).has_launch_task() &&
+                      response.commands(0).launch_task().allocation().task_id() == "lost-launch",
+                  "recovering Agent must receive only the current generation");
+}
+
+bool TestComputeRelay() {
+    namespace data = drex::compute::v1;
+    using drex::controller::MonotonicClock;
+    ResourceController pool;
+    ControllerServiceImpl control(pool);
+    drex::controller::ComputeRelay relay(pool);
+    auto registration = MakeRegisterNodeRequest();
+    registration.mutable_node()->set_compute_sessions_only(true);
+    registration.mutable_node()->mutable_compute_resources(0)->set_resource_id("gpu:GPU-relay");
+    api::RegisterNodeResponse registered;
+    brpc::Controller registration_rpc;
+    control.RegisterNode(&registration_rpc, &registration, &registered, nullptr);
+    const std::string token(32, 'a');
+    auto submit = MakeSubmitTaskRequest("compute");
+    submit.mutable_task()->set_compute_priority(7);
+    submit.mutable_task()->set_compute_queue_seconds(20);
+    auto *process = submit.mutable_task()->mutable_process();
+    process->Clear();
+    process->set_compute_session_digest(drex::compute::Digest(token));
+    submit.mutable_task()->mutable_resources()->mutable_compute_resources(0)->set_utilization_percent(100);
+    brpc::Controller submit_rpc;
+    api::SubmitTaskResponse submitted;
+    control.SubmitTask(&submit_rpc, &submit, &submitted, nullptr);
+    const auto &allocation = submitted.task().allocation();
+    if (registration_rpc.Failed() || submit_rpc.Failed() || !submitted.task().has_allocation() ||
+        !pool.ReportTaskState("compute", allocation.lease().generation(), drex::controller::TaskState::kRunning,
+                              MonotonicClock::now())
+             .ok()) {
+        return Expect(false, "compute session should start");
+    }
+    if (!Expect(submitted.task().spec().compute_priority() == 7 &&
+                    submitted.task().spec().compute_queue_seconds() == 20,
+                "submit must acknowledge compute admission options")) {
+        return false;
+    }
+    auto changed = submit;
+    changed.mutable_task()->set_compute_priority(8);
+    brpc::Controller changed_rpc;
+    api::SubmitTaskResponse rejected;
+    control.SubmitTask(&changed_rpc, &changed, &rejected, nullptr);
+    if (!ExpectRpcError(changed_rpc, api::ERROR_CODE_ALREADY_EXISTS,
+                        "an idempotent retry cannot change compute priority")) {
+        return false;
+    }
+    changed = submit;
+    changed.mutable_task()->set_compute_queue_seconds(21);
+    brpc::Controller queue_rpc;
+    control.SubmitTask(&queue_rpc, &changed, &rejected, nullptr);
+    if (!ExpectRpcError(queue_rpc, api::ERROR_CODE_ALREADY_EXISTS,
+                        "an idempotent retry cannot change the queue limit")) {
+        return false;
+    }
+    data::ComputeRequest request;
+    request.set_task_id("compute");
+    request.set_allocation_id(allocation.allocation_id());
+    request.set_lease_generation(allocation.lease().generation());
+    request.mutable_allocate()->set_elements(4);
+    auto invoke = [&]() {
+        brpc::Controller rpc;
+        data::ComputeResponse response;
+        relay.Invoke(&rpc, &request, &response, nullptr);
+        return !rpc.Failed() && response.buffer() == 7;
+    };
+    request.set_capability(std::string(32, 'b'));
+    bool ok = Expect(!invoke(), "wrong capability must be rejected");
+    request.set_capability(token);
+    auto result = std::async(std::launch::async, invoke);
+    data::PollRequest identity;
+    identity.set_node_id(allocation.node_id());
+    identity.set_agent_instance_id(registration.agent_instance_id());
+    data::Work work;
+    brpc::Controller poll;
+    relay.Poll(&poll, &identity, &work, nullptr);
+    ok &= Expect(!poll.Failed() && work.has_request() && work.request().capability().empty() &&
+                     work.request().allocate().elements() == 4,
+                 "Agent receives the operation without the capability");
+    data::Completion response;
+    *response.mutable_agent() = identity;
+    response.mutable_result()->set_buffer(7);
+    auto complete = [&]() {
+        brpc::Controller rpc;
+        data::CompletionAck ack;
+        relay.Complete(&rpc, &response, &ack, nullptr);
+        return !rpc.Failed();
+    };
+    ok &= Expect(!complete(), "mismatched operation ID must fail");
+    response.set_operation_id(work.operation_id());
+    ok &= Expect(complete() && result.get(), "correct operation completes once");
+    ok &= Expect(!complete(), "duplicate completion must fail");
+
+    // A release reports the terminal task state before returning its RPC
+    // completion. Hold that completion until a second client has used the slot.
+    auto release = request;
+    release.mutable_release();
+    auto closing = std::async(std::launch::async, [&relay, release]() {
+        brpc::Controller rpc;
+        data::ComputeResponse reply;
+        relay.Invoke(&rpc, &release, &reply, nullptr);
+        return !rpc.Failed();
+    });
+    brpc::Controller release_poll;
+    data::Work closing_work;
+    relay.Poll(&release_poll, &identity, &closing_work, nullptr);
+    ok &= Expect(!release_poll.Failed() && closing_work.request().has_release(),
+                 "first session release must reach the Agent");
+    ok &= Expect(pool.ReportTaskState("compute", allocation.lease().generation(),
+                                      drex::controller::TaskState::kSucceeded, MonotonicClock::now())
+                     .ok(),
+                 "first task frees capacity before its final reply");
+    submit.mutable_task()->set_task_id("next");
+    const std::string next_token(32, 'c');
+    submit.mutable_task()->mutable_process()->set_compute_session_digest(drex::compute::Digest(next_token));
+    brpc::Controller next_rpc;
+    api::SubmitTaskResponse next;
+    control.SubmitTask(&next_rpc, &submit, &next, nullptr);
+    const auto &second = next.task().allocation();
+    ok &= Expect(!next_rpc.Failed() && second.node_id() == allocation.node_id() &&
+                     second.allocation_id() != allocation.allocation_id() &&
+                     pool.ReportTaskState("next", second.lease().generation(), drex::controller::TaskState::kRunning,
+                                          MonotonicClock::now())
+                         .ok(),
+                 "a different allocation should reuse the slot");
+    request.set_task_id("next");
+    request.set_allocation_id(second.allocation_id());
+    request.set_lease_generation(second.lease().generation());
+    request.set_capability(next_token);
+    auto second_result = std::async(std::launch::async, invoke);
+    data::Work next_work;
+    brpc::Controller next_poll;
+    relay.Poll(&next_poll, &identity, &next_work, nullptr);
+    ok &= Expect(!next_poll.Failed() && next_work.request().task_id() == "next",
+                 "old Release must not block the new session");
+    response.set_operation_id(next_work.operation_id());
+    ok &= Expect(complete() && second_result.get(), "new operation completes before old Release");
+    response.set_operation_id(closing_work.operation_id());
+    response.clear_result();
+    ok &= Expect(complete() && closing.get(), "delayed Release must match only the old allocation");
+    ok &= Expect(!complete(), "late duplicate must not affect the next allocation");
+    ok &= Expect(pool.ExpireLeases(MonotonicClock::now() + 31s) == 1 && !invoke(),
+                 "expired session must not accept data operations");
+    return ok;
+}
+
 bool TestBrpcRoundTrip() {
     ResourceController controller;
     TimePoint monotonic_now{};
@@ -1268,7 +1598,7 @@ bool TestBrpcRoundTrip() {
 
 } // namespace
 
-int main() {
+int main() try {
     const bool ok = TestListPagination() &&
                     TestRpcEnvelopeAndResponseBounds() &&
                     TestControllerServiceLifecycle() &&
@@ -1277,11 +1607,20 @@ int main() {
                     TestRuntimeComputeShareCommandLifecycle() &&
                     TestTerminalReportBeforeLaunchAcknowledgement() &&
                     TestCommandHistoryRetentionBound() &&
+                    TestComputeCommandPruning() &&
+                    TestAbandonedComputeCommands() &&
+                    TestCancelDuringComputePlacement() &&
                     TestHeartbeatReconcilesPendingTask() &&
-                    TestBrpcRoundTrip();
+                    TestComputeRelay() && TestBrpcRoundTrip();
     if (ok) {
         std::cout << "controller_service_test: PASS\n";
         return 0;
     }
+    return 1;
+} catch (const std::exception &error) {
+    std::cerr << "controller_service_test: " << error.what() << '\n';
+    return 1;
+} catch (...) {
+    std::cerr << "controller_service_test: unknown exception\n";
     return 1;
 }
