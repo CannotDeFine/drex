@@ -54,8 +54,8 @@ Utf8CodePoint DecodeUtf8(std::string_view value) {
         const auto second = static_cast<unsigned char>(value[1]);
         const auto third = static_cast<unsigned char>(value[2]);
         const bool valid_second =
-            IsContinuation(second) && !(first == 0xE0U && second < 0xA0U) &&
-            !(first == 0xEDU && second > 0x9FU);
+            IsContinuation(second) && (first != 0xE0U || second >= 0xA0U) &&
+            (first != 0xEDU || second <= 0x9FU);
         if (!valid_second || !IsContinuation(third)) {
             return {};
         }
@@ -70,8 +70,8 @@ Utf8CodePoint DecodeUtf8(std::string_view value) {
         }
         const auto second = static_cast<unsigned char>(value[1]);
         const bool valid_second =
-            IsContinuation(second) && !(first == 0xF0U && second < 0x90U) &&
-            !(first == 0xF4U && second > 0x8FU);
+            IsContinuation(second) && (first != 0xF0U || second >= 0x90U) &&
+            (first != 0xF4U || second <= 0x8FU);
         const auto third = static_cast<unsigned char>(value[2]);
         const auto fourth = static_cast<unsigned char>(value[3]);
         if (!valid_second || !IsContinuation(third) ||

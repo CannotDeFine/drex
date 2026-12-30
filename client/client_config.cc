@@ -49,9 +49,10 @@ bool ValidAddress(std::string_view address) {
         }
     } else {
         for (const char ch : host) {
-            if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-                  (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' ||
-                  ch == '_')) {
+            const bool valid = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                               (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' ||
+                               ch == '_';
+            if (!valid) {
                 return false;
             }
         }

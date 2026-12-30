@@ -1,5 +1,7 @@
 #include "agent/scheduling/allocation_validator.h"
 
+#include "common/compute_wire.h"
+
 #include <algorithm>
 #include <set>
 #include <utility>
@@ -9,51 +11,8 @@ namespace {
 
 namespace api = ::drex::control::v1;
 
-bool ParseComputeKind(api::ComputeKind input, resource::ComputeKind *output) {
-    switch (input) {
-    case api::COMPUTE_KIND_CPU:
-        *output = resource::ComputeKind::kCpu;
-        return true;
-    case api::COMPUTE_KIND_GPU:
-        *output = resource::ComputeKind::kGpu;
-        return true;
-    case api::COMPUTE_KIND_NPU:
-        *output = resource::ComputeKind::kNpu;
-        return true;
-    case api::COMPUTE_KIND_FPGA:
-        *output = resource::ComputeKind::kFpga;
-        return true;
-    case api::COMPUTE_KIND_DPU:
-        *output = resource::ComputeKind::kDpu;
-        return true;
-    case api::COMPUTE_KIND_ASIC:
-        *output = resource::ComputeKind::kAsic;
-        return true;
-    case api::COMPUTE_KIND_CUSTOM:
-        *output = resource::ComputeKind::kCustom;
-        return true;
-    case api::COMPUTE_KIND_UNSPECIFIED:
-    default:
-        return false;
-    }
-}
-
-bool ParseComputeTier(api::ComputeTier input, resource::ComputeTier *output) {
-    switch (input) {
-    case api::COMPUTE_TIER_LOW:
-        *output = resource::ComputeTier::kLow;
-        return true;
-    case api::COMPUTE_TIER_MEDIUM:
-        *output = resource::ComputeTier::kMedium;
-        return true;
-    case api::COMPUTE_TIER_HIGH:
-        *output = resource::ComputeTier::kHigh;
-        return true;
-    case api::COMPUTE_TIER_UNSPECIFIED:
-    default:
-        return false;
-    }
-}
+using wire::ParseComputeKind;
+using wire::ParseComputeTier;
 
 bool ParseNetworkKind(api::NetworkKind input, resource::NetworkKind *output) {
     switch (input) {

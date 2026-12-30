@@ -2,6 +2,7 @@
 
 #include "controller/resource_controller.h"
 
+#include <cstdint>
 #include <memory>
 
 namespace drex::controller {
@@ -11,7 +12,7 @@ struct PlacementCandidate {
     Allocation proposed_allocation;
 };
 
-enum class PlacementDecision {
+enum class PlacementDecision : std::uint8_t {
     kKeepCurrent,
     kKeepCurrentAndStop,
     kSelectCandidate,

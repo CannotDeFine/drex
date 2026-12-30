@@ -17,13 +17,13 @@
 
 namespace drex::controller {
 
-enum class NodeCommandKind {
+enum class NodeCommandKind : std::uint8_t {
     kLaunchTask,
     kCancelTask,
     kUpdateComputeShare,
 };
 
-enum class NodeCommandOutcome {
+enum class NodeCommandOutcome : std::uint8_t {
     kApplied,
     kRejected,
 };
@@ -51,7 +51,7 @@ struct NodeCommandAcknowledgement {
     NodeCommandOutcome outcome{NodeCommandOutcome::kApplied};
 };
 
-enum class AcknowledgementClaimState {
+enum class AcknowledgementClaimState : std::uint8_t {
     kClaimed,
     kDuplicate,
     kMissing,

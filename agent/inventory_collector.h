@@ -2,6 +2,7 @@
 
 #include "agent/resource_provider.h"
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -9,7 +10,7 @@
 
 namespace drex::agent {
 
-enum class ProviderFailurePolicy {
+enum class ProviderFailurePolicy : std::uint8_t {
     kRequired,
     kOptional,
 };

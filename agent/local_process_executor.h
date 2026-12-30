@@ -16,7 +16,7 @@
 
 namespace drex::agent {
 
-enum class ProcessExitKind {
+enum class ProcessExitKind : std::uint8_t {
     kSucceeded,
     kFailed,
     kCanceled,

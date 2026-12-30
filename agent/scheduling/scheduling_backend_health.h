@@ -43,7 +43,7 @@ class SchedulingBackendHealthMonitor {
     [[nodiscard]] SchedulingBackendHealthSnapshot Snapshot() const;
 
   private:
-    enum class LifecycleState {
+    enum class LifecycleState : std::uint8_t {
         kStopped,
         kStarting,
         kRunning,

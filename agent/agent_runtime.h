@@ -13,7 +13,7 @@
 
 namespace drex::agent {
 
-enum class AgentStepKind {
+enum class AgentStepKind : std::uint8_t {
     kRegistered,
     kHeartbeatSent,
     kRetry,
@@ -24,7 +24,7 @@ struct AgentStepResult {
     ControllerCallResult call;
 };
 
-enum class AgentConnectionState {
+enum class AgentConnectionState : std::uint8_t {
     kStarting,
     kRegistered,
     kRetrying,

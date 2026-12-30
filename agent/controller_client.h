@@ -1,5 +1,6 @@
 #pragma once
 
+#include "agent/command_executor.h"
 #include "common/resource_model.h"
 #include "drex/control/v1/controller.pb.h"
 
@@ -11,16 +12,6 @@
 #include <vector>
 
 namespace drex::agent {
-
-struct ControllerCallResult {
-    int error_code{0};
-    std::string message;
-
-    [[nodiscard]] bool ok() const;
-
-    static ControllerCallResult Success();
-    static ControllerCallResult Failure(int error_code, std::string message);
-};
 
 struct NodeCommandPollRequest {
     std::string node_id;
@@ -60,14 +51,6 @@ struct LeaseRenewalResult {
     ControllerCallResult call;
     std::uint64_t lease_generation{0};
     std::chrono::milliseconds remaining_duration{0};
-};
-
-struct TaskStateReport {
-    std::string task_id;
-    std::uint64_t lease_generation{0};
-    ::drex::control::v1::TaskState state{
-        ::drex::control::v1::TASK_STATE_UNSPECIFIED};
-    std::string message;
 };
 
 struct AgentHeartbeat {

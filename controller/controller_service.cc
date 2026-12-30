@@ -1,5 +1,6 @@
 #include "controller/controller_service.h"
 
+#include "common/compute_wire.h"
 #include "common/control_limits.h"
 
 #include <brpc/closure_guard.h>
@@ -182,49 +183,11 @@ void FailInternal(google::protobuf::RpcController *rpc_controller, const std::st
 }
 
 Status ParseComputeKind(api::ComputeKind input, ComputeKind *output) {
-    switch (input) {
-    case api::COMPUTE_KIND_CPU:
-        *output = ComputeKind::kCpu;
-        return Status::Ok();
-    case api::COMPUTE_KIND_GPU:
-        *output = ComputeKind::kGpu;
-        return Status::Ok();
-    case api::COMPUTE_KIND_NPU:
-        *output = ComputeKind::kNpu;
-        return Status::Ok();
-    case api::COMPUTE_KIND_FPGA:
-        *output = ComputeKind::kFpga;
-        return Status::Ok();
-    case api::COMPUTE_KIND_DPU:
-        *output = ComputeKind::kDpu;
-        return Status::Ok();
-    case api::COMPUTE_KIND_ASIC:
-        *output = ComputeKind::kAsic;
-        return Status::Ok();
-    case api::COMPUTE_KIND_CUSTOM:
-        *output = ComputeKind::kCustom;
-        return Status::Ok();
-    case api::COMPUTE_KIND_UNSPECIFIED:
-    default:
-        return InvalidArgument("compute kind must be specified");
-    }
+    return wire::ParseComputeKind(input, output) ? Status::Ok() : InvalidArgument("compute kind must be specified");
 }
 
 Status ParseComputeTier(api::ComputeTier input, ComputeTier *output) {
-    switch (input) {
-    case api::COMPUTE_TIER_LOW:
-        *output = ComputeTier::kLow;
-        return Status::Ok();
-    case api::COMPUTE_TIER_MEDIUM:
-        *output = ComputeTier::kMedium;
-        return Status::Ok();
-    case api::COMPUTE_TIER_HIGH:
-        *output = ComputeTier::kHigh;
-        return Status::Ok();
-    case api::COMPUTE_TIER_UNSPECIFIED:
-    default:
-        return InvalidArgument("compute tier must be specified");
-    }
+    return wire::ParseComputeTier(input, output) ? Status::Ok() : InvalidArgument("compute tier must be specified");
 }
 
 Status ParseNetworkKind(api::NetworkKind input, NetworkKind *output) {
@@ -285,37 +248,7 @@ Status ParseTaskState(api::TaskState input, TaskState *output) {
     }
 }
 
-api::ComputeKind ToProto(ComputeKind input) {
-    switch (input) {
-    case ComputeKind::kCpu:
-        return api::COMPUTE_KIND_CPU;
-    case ComputeKind::kGpu:
-        return api::COMPUTE_KIND_GPU;
-    case ComputeKind::kNpu:
-        return api::COMPUTE_KIND_NPU;
-    case ComputeKind::kFpga:
-        return api::COMPUTE_KIND_FPGA;
-    case ComputeKind::kDpu:
-        return api::COMPUTE_KIND_DPU;
-    case ComputeKind::kAsic:
-        return api::COMPUTE_KIND_ASIC;
-    case ComputeKind::kCustom:
-        return api::COMPUTE_KIND_CUSTOM;
-    }
-    return api::COMPUTE_KIND_UNSPECIFIED;
-}
-
-api::ComputeTier ToProto(ComputeTier input) {
-    switch (input) {
-    case ComputeTier::kLow:
-        return api::COMPUTE_TIER_LOW;
-    case ComputeTier::kMedium:
-        return api::COMPUTE_TIER_MEDIUM;
-    case ComputeTier::kHigh:
-        return api::COMPUTE_TIER_HIGH;
-    }
-    return api::COMPUTE_TIER_UNSPECIFIED;
-}
+using wire::ToProto;
 
 api::NetworkKind ToProto(NetworkKind input) {
     switch (input) {
@@ -513,7 +446,7 @@ Status TaskFromProto(const api::TaskSpec &input, TaskSpec *output) {
         resource.custom_kind = input_resource.custom_kind();
         resource.count = input_resource.count();
         if (input_resource.minimum_tier() != api::COMPUTE_TIER_UNSPECIFIED) {
-            ComputeTier tier;
+            ComputeTier tier{};
             status = ParseComputeTier(input_resource.minimum_tier(), &tier);
             if (!status.ok()) {
                 return status;

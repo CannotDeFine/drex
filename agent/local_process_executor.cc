@@ -5,6 +5,7 @@
 #include "agent/scheduling/allocation_validator.h"
 #include "common/control_limits.h"
 
+#include <cstdint>
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -48,7 +49,7 @@ bool RequiresSchedulingBackend(
         });
 }
 
-enum class TerminationReason {
+enum class TerminationReason : std::uint8_t {
     kNone,
     kCancellation,
     kLeaseExpired,
