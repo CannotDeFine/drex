@@ -237,6 +237,7 @@ while IFS= read -r -d '' script; do
         shell_scripts+=("$script")
     fi
 done < <(git ls-files -co --exclude-standard -z -- \
+    demo-u55c \
     ':(glob).githooks/*' \
     ':(glob)scripts/*.sh' \
     ':(glob)scripts/**/*.sh' \

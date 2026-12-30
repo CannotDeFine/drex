@@ -24,6 +24,15 @@ add_test(NAME compute_provider_test
 )
 set_tests_properties(compute_provider_test PROPERTIES TIMEOUT 60 LABELS integration)
 
+add_executable(u55c_kernel_test u55c_kernel_test.cc "${PROJECT_SOURCE_DIR}/compute/fpga/drex_matmul.cpp")
+target_link_libraries(u55c_kernel_test PRIVATE drex::project_options drex::project_warnings)
+drex_enable_static_analysis(u55c_kernel_test)
+add_test(NAME u55c_kernel_test COMMAND u55c_kernel_test)
+set_tests_properties(u55c_kernel_test PROPERTIES TIMEOUT 15 LABELS "compute;unit")
+add_test(NAME u55c_pool_test
+    COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/u55c_pool_test.py" "${PROJECT_BINARY_DIR}")
+set_tests_properties(u55c_pool_test PROPERTIES TIMEOUT 180 LABELS "compute;integration")
+
 add_test(NAME compute_session_test
     COMMAND python3 "${PROJECT_SOURCE_DIR}/scripts/compute_demo.py" cpu --check --build "${PROJECT_BINARY_DIR}"
 )
