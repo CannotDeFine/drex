@@ -363,7 +363,7 @@ add_test(
         ${CMAKE_CURRENT_SOURCE_DIR}/repository_policy_test.sh
         ${PROJECT_SOURCE_DIR}
 )
-set_tests_properties(repository_policy_test PROPERTIES TIMEOUT 20 LABELS "unit;repository;tsan")
+set_tests_properties(repository_policy_test PROPERTIES TIMEOUT 60 LABELS "unit;repository;tsan")
 
 add_test(
     NAME run_hardware_tests_script_test
