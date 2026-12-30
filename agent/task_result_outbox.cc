@@ -452,7 +452,7 @@ class DurableTaskResultOutbox::Impl {
             const std::filesystem::path temporary_path(temporary_name.data());
             const std::string suffix =
                 temporary_path.filename().string().substr(5);
-            const std::filesystem::path final_path =
+            std::filesystem::path final_path =
                 state_directory_ / ("event-" + suffix + ".pending");
 
             int failure = ConfigureTemporaryRecord(descriptor);
@@ -517,7 +517,7 @@ class DurableTaskResultOutbox::Impl {
         std::filesystem::path rejected = path;
         rejected.replace_extension(".rejected");
         if (rename(path.c_str(), rejected.c_str()) != 0 &&
-            !(errno == ENOENT && access(rejected.c_str(), F_OK) == 0)) {
+            (errno != ENOENT || access(rejected.c_str(), F_OK) != 0)) {
             *error = SystemErrorMessage(
                 "failed to quarantine rejected outbox record", errno);
             return false;

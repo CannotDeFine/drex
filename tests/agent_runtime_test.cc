@@ -547,16 +547,22 @@ bool TestTwoDeviceAgentsUseOneController() {
         drex::agent::AgentAdmissionStatus admission{true, {}, {{"gpu-c", true, {}}}};
         AgentSession device_session(independent, "independent-agent", first_client,
                                     [&admission]() { return admission; });
-        ok &= Expect(device_session.Step().kind == AgentStepKind::kRegistered &&
-                         !controller.GetNode("independent")->descriptor.accepts_tasks,
+        auto step = device_session.Step();
+        auto node = controller.GetNode("independent");
+        ok &= Expect(step.kind == AgentStepKind::kRegistered && node &&
+                         !node->descriptor.accepts_tasks,
                      "device model registration remains drained until compatibility handshake completes");
-        ok &= Expect(device_session.Step().kind == AgentStepKind::kHeartbeatSent &&
-                         controller.GetNode("independent")->descriptor.accepts_tasks &&
-                         controller.GetNode("independent")->device_status.front().accepts_tasks,
+        step = device_session.Step();
+        node = controller.GetNode("independent");
+        ok &= Expect(step.kind == AgentStepKind::kHeartbeatSent && node &&
+                         node->descriptor.accepts_tasks &&
+                         node->device_status.front().accepts_tasks,
                      "device status should round-trip over bRPC after handshake");
         admission.device_status.front() = {"gpu-c", false, "backend unavailable"};
-        ok &= Expect(device_session.Step().kind == AgentStepKind::kHeartbeatSent &&
-                         !controller.GetNode("independent")->device_status.front().accepts_tasks,
+        step = device_session.Step();
+        node = controller.GetNode("independent");
+        ok &= Expect(step.kind == AgentStepKind::kHeartbeatSent && node &&
+                         !node->device_status.front().accepts_tasks,
                      "device heartbeat updates must reach Controller without changing inventory");
         AgentSession first(MakeNode("device-node-a", "10.0.0.11:8063", "gpu-a"),
                            "device-agent-a", first_client);

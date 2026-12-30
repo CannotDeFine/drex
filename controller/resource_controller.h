@@ -22,7 +22,7 @@ class PlacementPolicy;
 using MonotonicClock = std::chrono::steady_clock;
 using TimePoint = MonotonicClock::time_point;
 
-enum class StatusCode {
+enum class StatusCode : std::uint8_t {
     kOk,
     kInvalidArgument,
     kAlreadyExists,
@@ -49,12 +49,12 @@ class Status {
     std::string message_;
 };
 
-enum class NodeHealth {
+enum class NodeHealth : std::uint8_t {
     kHealthy,
     kStale,
 };
 
-enum class TaskState {
+enum class TaskState : std::uint8_t {
     kPending,
     kAllocated,
     kRunning,
@@ -177,7 +177,7 @@ struct NodeSnapshot {
     std::vector<NetworkChannelSnapshot> network_channels;
 };
 
-enum class TaskComputeShareUpdateState {
+enum class TaskComputeShareUpdateState : std::uint8_t {
     kPending,
     kApplied,
     kRejected,

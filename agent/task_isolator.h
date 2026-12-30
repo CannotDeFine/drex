@@ -14,7 +14,7 @@ struct TaskIsolationRequest {
     std::uint32_t cpu_utilization_percent{0};
 };
 
-enum class TaskIsolationCleanupState {
+enum class TaskIsolationCleanupState : std::uint8_t {
     kComplete,
     kRetry,
     kFailed,

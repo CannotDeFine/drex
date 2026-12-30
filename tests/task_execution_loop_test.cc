@@ -258,9 +258,11 @@ bool TestTaskExecutionLoop(const std::filesystem::path &self, bool accelerator_o
                                       TaskState::kSucceeded),
                      "CPU process exit should reach Controller and release allocation");
         if (!accelerator_only) {
+            const auto finished = controller.GetTask("loop-success");
             ok &= Expect(!task_isolator.requests.empty() &&
                              task_isolator.requests.front().cpu_utilization_percent == 25 &&
-                             controller.GetTask("loop-success")->last_allocation->cpu_utilization_percent == 25,
+                             finished && finished->last_allocation &&
+                             finished->last_allocation->cpu_utilization_percent == 25,
                          "CPU utilization must reach task isolation and remain queryable after completion");
         }
 

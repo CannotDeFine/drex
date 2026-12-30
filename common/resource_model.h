@@ -7,7 +7,7 @@
 
 namespace drex::resource {
 
-enum class ComputeKind {
+enum class ComputeKind : std::uint8_t {
     kCpu,
     kGpu,
     kNpu,
@@ -17,13 +17,13 @@ enum class ComputeKind {
     kCustom,
 };
 
-enum class ComputeTier {
+enum class ComputeTier : std::uint8_t {
     kLow,
     kMedium,
     kHigh,
 };
 
-enum class NetworkKind {
+enum class NetworkKind : std::uint8_t {
     kEthernet,
     kInfiniBand,
     kRoce,

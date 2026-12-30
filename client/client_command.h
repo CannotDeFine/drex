@@ -1,6 +1,6 @@
 #pragma once
 
-#include "client/controller_client.h"
+#include "client/control_api.h"
 #include "drex/control/v1/controller.pb.h"
 
 #include <chrono>
@@ -14,7 +14,7 @@
 
 namespace drex::client {
 
-enum class ClientCommandKind {
+enum class ClientCommandKind : std::uint8_t {
     kStatus,
     kSubmit,
     kNodes,
@@ -25,7 +25,7 @@ enum class ClientCommandKind {
     kWait,
 };
 
-enum class ClientOutputFormat {
+enum class ClientOutputFormat : std::uint8_t {
     kJson,
     kTable,
 };
@@ -81,7 +81,7 @@ struct ClientCommandParseResult {
     [[nodiscard]] bool ok() const;
 };
 
-enum class ClientExitCode : int {
+enum class ClientExitCode : std::uint8_t {
     kSuccess = 0,
     kUsage = 1,
     kRpcFailure = 2,
