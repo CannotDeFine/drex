@@ -76,6 +76,14 @@ The legacy `--task_id=ID` spelling remains supported. If both are supplied,
 they must match. IDs beginning with a hyphen can use `--task_id`.
 Submission retains its existing flags and shell-free executable argument rules.
 
+Run `drex demo` or `drex demo --cuda` for a self-contained
+[multi-node sharing demo](sharing-demo.md). The live terminal dashboard
+shows service shares, weights, throughput and the latest scheduling event.
+Use `--plain` for one log summary per phase. Add `--uneven` to compare
+measured service time against throughput with unequal GPU batch sizes.
+It uses a private pool regardless of `DREX_CONTROLLER_ADDRESS` and exits after
+returning all five allocations.
+
 For remote math on local inputs, see [compute sessions](compute.md). With a
 compute Agent registered, `drex compute gpu` checks a two-step example.
 `sim-*` uses CPU arithmetic.
@@ -191,8 +199,8 @@ generates a new ID for each invocation. Supply a stable `--task_id` for
 retries or to give the task a memorable name. The defaults are one CPU core,
 512 MiB of host memory and no GPU. With `--gpu` or `--dpu` alone, `run`
 reserves no host CPU or memory, like `submit`; add `--mem` for one core and
-that much host memory. Agents without per-device admission
-require a host reservation. Override the defaults with `--cpu_core_count`,
+that much host memory. Agents without per-device admission, including the
+sharing demo, require a host reservation. Override the defaults with `--cpu_core_count`,
 `--mem` (positive whole numbers with M for MiB or G for GiB) and `--gpu`
 (one GPU with a scheduling share of 1 through 100). Use `--gpu_profile` to
 restrict placement. The existing explicit `submit` form remains available.
@@ -268,8 +276,8 @@ relative queue weight, not an absolute utilization limit. `--gpu_profile` and
 that the Controller reserves and accounts. XSched UP does not enforce either
 dimension in hardware. Omitting those four constraints allows any executable
 GPU on the pool. The `run` shorthand also accepts `--dpu=N` for one DPU with
-weight 1 through 100. This submits a resource request, not a DPU driver. No
-first-party Agent provides one yet. GPU and DPU flags are mutually
+weight 1 through 100. This submits a resource request, not a DPU driver. Only
+the demo supplies a simulated DPU executor. GPU and DPU flags are mutually
 exclusive. Other accelerator kinds and network requirements remain available
 in the public protobuf API.
 

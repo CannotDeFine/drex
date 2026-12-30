@@ -46,3 +46,8 @@ set_target_properties(drex_client PROPERTIES OUTPUT_NAME "drex-client")
 set_target_properties(drex_cli PROPERTIES OUTPUT_NAME "drex")
 # Existing build instructions for drex_client also produce the short entrypoint.
 add_dependencies(drex_client drex_cli)
+
+foreach(script IN ITEMS compute_demo.py share_demo.py pool_display.py)
+    configure_file("${PROJECT_SOURCE_DIR}/scripts/${script}" "drex-tools/${script}" COPYONLY)
+    install(FILES "${PROJECT_SOURCE_DIR}/scripts/${script}" DESTINATION "${CMAKE_INSTALL_BINDIR}/drex-tools")
+endforeach()

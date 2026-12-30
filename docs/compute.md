@@ -105,7 +105,7 @@ Two or more sessions per Agent are required. The scenario uses ordinary
 
 These are observed state transitions, not a ratio benchmark: clients wait
 for inputs between queries. For two continuously backlogged queues use
-`drex demo --cuda`.
+[`drex demo --cuda`](sharing-demo.md).
 
 ## Start a local pool
 
@@ -486,7 +486,7 @@ for equal work and twice that ratio with `--uneven`. Each worker
 finishes its last batch before stopping. A
 short run or insufficient competing work may not give meaningful ratios.
 Only sustained competition should track the weights. See the
-continuous sharing demo for continuously ready queues.
+[continuous sharing demo](sharing-demo.md) for continuously ready queues.
 
 ### FPGA refill accounting
 

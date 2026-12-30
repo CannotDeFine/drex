@@ -49,11 +49,31 @@ add_test(NAME vector_search_test
 )
 set_tests_properties(vector_search_test PROPERTIES TIMEOUT 60 LABELS integration)
 
+# Instrumented CPU batches are much slower; sample enough completed batches
+# to keep a single dispatch at the window boundary from dominating the ratio.
+set(pool_sample_seconds 1)
+if(DREX_ENABLE_SANITIZERS OR DREX_ENABLE_THREAD_SANITIZER)
+    set(pool_sample_seconds 3)
+endif()
+add_test(NAME pool_demo_test COMMAND drex_client demo --seconds ${pool_sample_seconds} --plain)
+add_test(NAME pool_uneven_test COMMAND drex_client demo --uneven --seconds ${pool_sample_seconds} --plain)
+set_tests_properties(pool_demo_test pool_uneven_test PROPERTIES TIMEOUT 60 LABELS "integration;acceptance")
+
+add_test(NAME pool_metrics_test COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/pool_metrics_test.py")
+set_tests_properties(pool_metrics_test PROPERTIES TIMEOUT 5 LABELS "unit")
+
 add_executable(weighted_dispatcher_test weighted_dispatcher_test.cc)
 target_link_libraries(weighted_dispatcher_test PRIVATE drex::agent_scheduling drex::project_warnings)
 drex_enable_static_analysis(weighted_dispatcher_test)
 add_test(NAME weighted_dispatcher_test COMMAND weighted_dispatcher_test)
 set_tests_properties(weighted_dispatcher_test PROPERTIES TIMEOUT 5 LABELS "unit;tsan")
+
+add_executable(native_executor_test native_executor_test.cc)
+target_link_libraries(native_executor_test PRIVATE drex_demo_executor
+    drex::project_warnings ${BRPC_LIB} ${BRPC_DEPS} ${ABSL_LIBRARIES})
+drex_enable_static_analysis(native_executor_test)
+add_test(NAME native_executor_test COMMAND native_executor_test)
+set_tests_properties(native_executor_test PROPERTIES TIMEOUT 15 LABELS "unit;tsan")
 
 get_property(compute_tests DIRECTORY PROPERTY TESTS)
 set_property(TEST ${compute_tests} APPEND PROPERTY LABELS compute)
