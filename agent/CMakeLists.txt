@@ -63,6 +63,7 @@ add_library(drex_agent_scheduling
     scheduling/scheduling_backend.cc
     scheduling/scheduling_backend_factory.cc
     scheduling/scheduling_backend_health.cc
+    scheduling/weighted_dispatcher.cc
     scheduling/xsched_cuda_backend.cc
 )
 target_include_directories(drex_agent_scheduling
