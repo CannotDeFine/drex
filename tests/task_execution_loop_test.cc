@@ -117,9 +117,14 @@ api::SubmitTaskRequest MakeTask(const std::string &task_id,
     return request;
 }
 
+// Terminal results are synced to disk before they are reported. A sync can
+// stall for seconds while the host writes back a large build, so bound only a
+// genuinely stuck lifecycle rather than disk latency.
+constexpr auto kLifecycleTimeout = 15s;
+
 bool WaitForTaskState(ResourceController *controller, const std::string &task_id,
                       TaskState expected) {
-    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    const auto deadline = std::chrono::steady_clock::now() + kLifecycleTimeout;
     while (std::chrono::steady_clock::now() < deadline) {
         const auto task = controller->GetTask(task_id);
         if (task.has_value() && task->state == expected &&
@@ -132,7 +137,7 @@ bool WaitForTaskState(ResourceController *controller, const std::string &task_id
 }
 
 bool WaitForEmptyOutbox(DurableTaskResultOutbox *outbox) {
-    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    const auto deadline = std::chrono::steady_clock::now() + kLifecycleTimeout;
     while (std::chrono::steady_clock::now() < deadline) {
         if (outbox->Snapshot().pending_results == 0) {
             return true;

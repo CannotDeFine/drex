@@ -585,7 +585,7 @@ target_link_libraries(task_execution_loop_test
 drex_enable_static_analysis(task_execution_loop_test)
 
 add_test(NAME task_execution_loop_test COMMAND task_execution_loop_test)
-set_tests_properties(task_execution_loop_test PROPERTIES TIMEOUT 15 LABELS integration)
+set_tests_properties(task_execution_loop_test PROPERTIES TIMEOUT 90 LABELS integration)
 
 add_executable(multi_node_execution_test
     multi_node_execution_test.cc
