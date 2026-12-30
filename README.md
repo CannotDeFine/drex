@@ -44,6 +44,10 @@ DReX follows a Controller-Agent-Client architecture:
 - Run `drex pool --fairness --cuda` to compare two interactive clients
   before and after a live weight change. Add `--uneven` for twice the
   work per batch on A and compare the batch and multiply-accumulate rates.
+- Try `drex pool --u55c-sim --elastic` for an offline [Alveo U55C kernel](docs/u55c.md)
+  running as an explicitly labeled CPU reference, without changing the board.
+  From a standard build, run `./demo-u55c --fairness --steps=2 --seconds=12`
+  in the source root for the equal-work 2:1 to 3:1 simulation.
 - Run `drex pool --cuda --reference --elastic` for a private job that
   grows from one worker to six, verifies every output and drains back
   to one. CPU and GPU run natively; `sim-*` workers use CPU references.

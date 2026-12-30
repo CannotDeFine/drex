@@ -85,24 +85,37 @@ def coverage(client, address, devices, sessions, output, providers=None):
 
 def run(args):
     devices = ["cpu"]
+    providers = {}
+    if args.u55c_sim or args.u55c:
+        target = "sim-fpga" if args.u55c_sim else "fpga"
+        module = "drex-u55c-csim.so" if args.u55c_sim else "drex-u55c.so"
+        directory = args.build if (args.build / "drex-controller").is_file() else args.build / "compute"
+        path = (directory / module).resolve(strict=True)
+        providers[target] = path
+        devices.append(target)
+        if args.output != "json":
+            print(f"{target}: " + ("HLS C simulation on CPU" if args.u55c_sim else "U55C hardware requested"),
+                  flush=True)
     if args.cuda:
         devices.append("gpu")
     if args.reference:
-        devices.extend(["sim-fpga", "sim-npu", "sim-dpu", "sim-asic"])
-    with local_pool(args.build, devices, args.sessions) as (client, address, processes):
+        if not providers:
+            devices.append("sim-fpga")
+        devices.extend(["sim-npu", "sim-dpu", "sim-asic"])
+    with local_pool(args.build, devices, args.sessions, providers=providers) as (client, address, processes):
         if args.fairness:
             measure(client, address, devices, args.seconds or 3, args.uneven, args.output or "table",
                     steps=args.steps)
             return
         if args.coverage:
-            coverage(client, address, devices, args.sessions, args.output)
+            coverage(client, address, devices, args.sessions, args.output, providers)
             return
         if args.elastic:
             from compute_elastic import demonstrate_elastic
             demonstrate_elastic(client, address, devices)
             return
         if args.demo:
-            demonstrate(client, devices)
+            demonstrate(client, devices, share_device=next(iter(providers), None))
             return
         if args.check:
             for device in devices:
@@ -118,6 +131,9 @@ def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(prog="drex pool", description=__doc__)
     parser.add_argument("--cuda", action="store_true", help="add the first visible CUDA GPU")
+    board = parser.add_mutually_exclusive_group()
+    board.add_argument("--u55c-sim", action="store_true", help="run the U55C HLS kernel in software (no XRT)")
+    board.add_argument("--u55c", action="store_true", help="attach to the already loaded DReX U55C kernel")
     parser.add_argument("--reference", action="store_true", help="add missing reference kinds: FPGA, NPU, DPU, ASIC")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="verify each device then exit")
@@ -141,8 +157,8 @@ if __name__ == "__main__":
         validate_options(parser, args)
         if args.demo and args.sessions < 2:
             parser.error("--demo requires at least 2 sessions")
-        if args.elastic and not (args.cuda or args.reference):
-            parser.error("--elastic needs another target; add --cuda or --reference")
+        if args.elastic and not (args.cuda or args.reference or args.u55c_sim or args.u55c):
+            parser.error("--elastic needs another target; add --cuda, --u55c-sim, --u55c or --reference")
         run(args)
     except KeyboardInterrupt:
         if args.coverage or args.fairness:
