@@ -378,6 +378,16 @@ int RunChild(const ChildInvocation &child) {
         }
         if (descendant == 0) {
             close(ready[0]);
+            // Real accelerator workloads are multithreaded. A killed main thread
+            // can become a zombie while its workers still hold device files.
+            constexpr int kWorkers = 32;
+            for (int i = 0; i < kWorkers; ++i) {
+                std::thread([] {
+                    while (true) {
+                        pause();
+                    }
+                }).detach();
+            }
             {
                 std::ofstream output(std::filesystem::path(child.expected_directory) / "descendant.pid");
                 output << getpid();

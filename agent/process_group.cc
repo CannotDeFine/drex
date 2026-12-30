@@ -20,6 +20,9 @@ TaskIsolationCleanupResult CleanupProcessGroup(pid_t leader) {
     }
     // kill(..., 0) includes zombies, which may be reaped by another parent.
     // Check for live members instead, while retaining our own leader zombie.
+    // A process whose main thread exited first is already shown as a zombie.
+    // Its remaining threads still hold device files and memory, so only a
+    // zombie without other threads has released its resources.
     std::error_code error;
     std::filesystem::directory_iterator entries("/proc", error);
     const std::filesystem::directory_iterator end;
@@ -49,7 +52,20 @@ TaskIsolationCleanupResult CleanupProcessGroup(pid_t leader) {
         if (!(fields >> state >> parent >> group)) {
             return TaskIsolationCleanupResult::Failed("incomplete process status during group cleanup");
         }
-        if (group == leader && state != 'Z' && state != 'X') {
+        if (group != leader) {
+            continue;
+        }
+        // num_threads is field 20 of proc_pid_stat(5); the group ID is field 5.
+        constexpr int kFieldsBeforeThreadCount = 14;
+        std::string skipped;
+        for (int field = 0; field < kFieldsBeforeThreadCount; ++field) {
+            fields >> skipped;
+        }
+        long threads = 0;
+        if (!(fields >> threads)) {
+            return TaskIsolationCleanupResult::Failed("incomplete process status during group cleanup");
+        }
+        if ((state != 'Z' && state != 'X') || threads > 1) {
             return TaskIsolationCleanupResult::Retry();
         }
     }
