@@ -1155,6 +1155,11 @@ LeaseResult ResourceController::RenewLease(const std::string &task_id, std::uint
         return {Status::Error(StatusCode::kFailedPrecondition, "allocation lease has expired"), std::nullopt};
     }
 
+    if (task->second.state == TaskState::kCanceling) {
+        return {Status::Error(StatusCode::kFailedPrecondition,
+                              "cannot renew a lease while cancellation is pending"),
+                std::nullopt};
+    }
     task->second.allocation->lease.expires_at = std::max(
         task->second.allocation->lease.expires_at, now + lease_duration);
     return {Status::Ok(), task->second.allocation->lease};

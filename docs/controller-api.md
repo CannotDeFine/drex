@@ -186,13 +186,17 @@ Delivery is at least once. Until `AckNodeCommand` succeeds, repeated polls
 return the same command ID and sequence. An identical acknowledgement is
 idempotent. Applying a launch moves the task to running; rejecting it fails the
 task and releases its allocation. Canceling an allocated or running task first
-moves it to `TASK_STATE_CANCELING` and retains the allocation. An applied Agent
-acknowledgement then moves it to `TASK_STATE_CANCELED` and releases resources;
-a rejected cancellation remains queued for retry. Polls and acknowledgements
-from an Agent instance other than the current node owner are fenced. Node
-takeover is rejected while the previous instance still owns active
-allocations, so unacknowledged commands cannot be silently transferred across
-Agent lifetimes.
+moves it to `TASK_STATE_CANCELING` and retains the allocation. While cancellation
+is pending, `RenewLease` returns `ERROR_CODE_FAILED_PRECONDITION` and leaves the
+deadline unchanged. An applied Agent acknowledgement moves the task to
+`TASK_STATE_CANCELED` and releases resources. A rejected cancellation remains
+queued for retry. If the lease expires first, the task moves to
+`TASK_STATE_EXPIRED` and releases resources.
+
+Polls and acknowledgements from an Agent instance other than the current
+node owner are fenced. Node takeover is rejected while the previous instance
+still owns active allocations, so unacknowledged commands cannot be silently
+transferred across Agent lifetimes.
 
 The queue currently lives in Controller memory. The Agent command runtime can
 poll and acknowledge it through a replaceable executor boundary; an Ack retry
@@ -344,7 +348,8 @@ pending -> allocated -> running -> succeeded
     |          |-----> succeeded / failed / canceled
     +-----> canceled
 
-allocated / running ---- lease timeout ----> expired
+allocated / running ---- cancel request ----> canceling ---- Agent confirmation ----> canceled
+allocated / running / canceling ---- lease timeout ----> expired
 ```
 
 Every allocation carries a monotonically increasing generation. Agent state
