@@ -85,6 +85,7 @@ add_library(drex::agent_scheduling ALIAS drex_agent_scheduling)
 add_library(drex_agent_control
     agent_service.cc
     agent_runtime.cc
+    command_executor.cc
     controller_client.cc
     node_command_runtime.cc
     task_lease_runtime.cc

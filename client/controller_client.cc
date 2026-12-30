@@ -37,15 +37,6 @@ TaskCallResult MissingTaskResponse() {
 
 } // namespace
 
-bool ControllerCallStatus::ok() const { return error_code == 0; }
-
-ControllerCallStatus ControllerCallStatus::Success() { return {}; }
-
-ControllerCallStatus ControllerCallStatus::Failure(int error_code,
-                                                   std::string message) {
-    return {error_code, std::move(message)};
-}
-
 BrpcControllerClient::BrpcControllerClient(
     const BrpcControllerClientOptions &options) {
     if (options.controller_address.empty()) {

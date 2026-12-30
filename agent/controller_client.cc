@@ -1,6 +1,8 @@
 #include "agent/controller_client.h"
 #include "common/rpc_transport.h"
 
+#include "common/compute_wire.h"
+
 #include "drex/control/v1/controller.pb.h"
 
 #include <brpc/controller.h>
@@ -19,37 +21,7 @@ namespace {
 
 namespace api = ::drex::control::v1;
 
-api::ComputeKind ToProto(resource::ComputeKind kind) {
-    switch (kind) {
-    case resource::ComputeKind::kCpu:
-        return api::COMPUTE_KIND_CPU;
-    case resource::ComputeKind::kGpu:
-        return api::COMPUTE_KIND_GPU;
-    case resource::ComputeKind::kNpu:
-        return api::COMPUTE_KIND_NPU;
-    case resource::ComputeKind::kFpga:
-        return api::COMPUTE_KIND_FPGA;
-    case resource::ComputeKind::kDpu:
-        return api::COMPUTE_KIND_DPU;
-    case resource::ComputeKind::kAsic:
-        return api::COMPUTE_KIND_ASIC;
-    case resource::ComputeKind::kCustom:
-        return api::COMPUTE_KIND_CUSTOM;
-    }
-    return api::COMPUTE_KIND_UNSPECIFIED;
-}
-
-api::ComputeTier ToProto(resource::ComputeTier tier) {
-    switch (tier) {
-    case resource::ComputeTier::kLow:
-        return api::COMPUTE_TIER_LOW;
-    case resource::ComputeTier::kMedium:
-        return api::COMPUTE_TIER_MEDIUM;
-    case resource::ComputeTier::kHigh:
-        return api::COMPUTE_TIER_HIGH;
-    }
-    return api::COMPUTE_TIER_UNSPECIFIED;
-}
+using wire::ToProto;
 
 api::NetworkKind ToProto(resource::NetworkKind kind) {
     switch (kind) {
@@ -147,14 +119,6 @@ ControllerCallResult RpcResult(const brpc::Controller &rpc) {
 }
 
 } // namespace
-
-bool ControllerCallResult::ok() const { return error_code == 0; }
-
-ControllerCallResult ControllerCallResult::Success() { return {}; }
-
-ControllerCallResult ControllerCallResult::Failure(int error_code, std::string message) {
-    return {error_code, std::move(message)};
-}
 
 BrpcControllerClient::BrpcControllerClient(
     const BrpcControllerClientOptions &options) {

@@ -14,47 +14,7 @@
 
 namespace drex::agent {
 
-enum class CommandExecutionDisposition {
-    kApplied,
-    kRejected,
-    kRetryLater,
-};
-
-struct CommandExecutionResult {
-    CommandExecutionDisposition disposition{
-        CommandExecutionDisposition::kRejected};
-    std::string message;
-
-    [[nodiscard]] bool applied() const;
-    [[nodiscard]] bool retry_later() const;
-
-    static CommandExecutionResult Applied(std::string message = {});
-    static CommandExecutionResult Rejected(std::string message);
-    static CommandExecutionResult Retryable(std::string message);
-};
-
-class NodeCommandExecutor {
-  public:
-    virtual ~NodeCommandExecutor() = default;
-
-    // Implementations must make launch/cancel idempotent by allocation ID
-    // and lease generation because delivery is at least once. A production
-    // executor must also persist or reconcile this identity across restarts.
-    [[nodiscard]] virtual CommandExecutionResult Launch(
-        const ::drex::control::v1::LaunchTaskCommand &launch) = 0;
-    [[nodiscard]] virtual CommandExecutionResult Cancel(
-        const ::drex::control::v1::CancelTaskCommand &cancellation) = 0;
-    // Runtime updates additionally fence by revision; identical retries must
-    // not change the already applied outcome. Unsupported backends reject them.
-    [[nodiscard]] virtual CommandExecutionResult UpdateComputeShare(
-        const ::drex::control::v1::UpdateTaskComputeShareCommand &update) {
-        (void)update;
-        return CommandExecutionResult::Rejected(
-            "node command executor does not support runtime compute-share updates");
-    }
-};
-
-enum class NodeCommandStepKind {
+enum class NodeCommandStepKind : std::uint8_t {
     kIdle,
     kProcessed,
     kRetry,
@@ -107,7 +67,7 @@ class NodeCommandProcessor {
     std::map<std::string, CachedExecution> pending_acknowledgements_;
 };
 
-enum class NodeCommandRuntimeState {
+enum class NodeCommandRuntimeState : std::uint8_t {
     kStarting,
     kPolling,
     kRetrying,

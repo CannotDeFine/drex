@@ -35,26 +35,6 @@ bool IsControllerApplicationError(int error_code) {
 
 } // namespace
 
-bool CommandExecutionResult::applied() const {
-    return disposition == CommandExecutionDisposition::kApplied;
-}
-
-bool CommandExecutionResult::retry_later() const {
-    return disposition == CommandExecutionDisposition::kRetryLater;
-}
-
-CommandExecutionResult CommandExecutionResult::Applied(std::string message) {
-    return {CommandExecutionDisposition::kApplied, std::move(message)};
-}
-
-CommandExecutionResult CommandExecutionResult::Rejected(std::string message) {
-    return {CommandExecutionDisposition::kRejected, std::move(message)};
-}
-
-CommandExecutionResult CommandExecutionResult::Retryable(std::string message) {
-    return {CommandExecutionDisposition::kRetryLater, std::move(message)};
-}
-
 NodeCommandProcessor::NodeCommandProcessor(NodeCommandProcessorOptions options,
                                            ControllerClient &controller_client,
                                            NodeCommandExecutor &executor)

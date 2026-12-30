@@ -14,7 +14,7 @@
 
 namespace drex::agent {
 
-enum class SchedulingControlGranularity {
+enum class SchedulingControlGranularity : std::uint8_t {
     kNone,
     kCommandQueue,
     kProcess,
@@ -93,7 +93,7 @@ struct SchedulingRuntimeUpdate {
     std::uint32_t utilization_percent{0};
 };
 
-enum class SchedulingRuntimeUpdateDisposition {
+enum class SchedulingRuntimeUpdateDisposition : std::uint8_t {
     kApplied,
     kRejected,
     kUnavailable,
@@ -112,7 +112,7 @@ struct SchedulingRuntimeUpdateResult {
     static SchedulingRuntimeUpdateResult Unavailable(std::string error);
 };
 
-enum class SchedulingPreparationDisposition {
+enum class SchedulingPreparationDisposition : std::uint8_t {
     kPrepared,
     kRejected,
     kUnavailable,

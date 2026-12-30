@@ -195,8 +195,9 @@ bool TestCpuUtilizationPlacementAndAccounting() {
     ok &= Expect(high.status.ok() && high.allocation && high.allocation->cpu_utilization_percent == 75,
                  "second CPU utilization must remain independent");
     if (low.allocation && high.allocation) {
+        const auto usage = controller.GetNode(node.node_id);
         ok &= Expect(low.allocation->cpu_core_ids != high.allocation->cpu_core_ids &&
-                         controller.GetNode(node.node_id)->used_cpu_core_count == 2,
+                         usage && usage->used_cpu_core_count == 2,
                      "fractional utilization must not change exclusive-core reservation or overcommit CPUs");
     }
     task.task_id = "invalid-cpu-util";
