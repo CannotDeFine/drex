@@ -464,7 +464,7 @@ class LocalProcessExecutor::Impl {
         }
         const auto validation =
             validator_.Validate(launch.allocation(), options_.unix_now_ms());
-        if (!validation.ok()) {
+        if (!validation.ok() || !validation.request) {
             return CommandExecutionResult::Rejected(validation.error);
         }
         const auto lease_remaining = LeaseRemaining(
@@ -971,6 +971,7 @@ class LocalProcessExecutor::Impl {
                         completed_runtime_tracks.push_back(
                             workload.allocation_id);
                     } catch (...) {
+                        continue; // Retain the pending track for the next iteration.
                     }
                 }
             }
@@ -1090,6 +1091,7 @@ class LocalProcessExecutor::Impl {
                             allocation_id);
                         completed_runtime_forgets.push_back(allocation_id);
                     } catch (...) {
+                        continue; // Retry before considering the workload forgotten.
                     }
                 }
             }

@@ -37,7 +37,7 @@ TaskLeaseStepResult TaskLeaseRuntime::Step() {
                 0, 0};
     }
 
-    TaskLeaseStepResult step{ControllerCallResult::Success(), 0, 0};
+    TaskLeaseStepResult step{ControllerCallResult::Success(), 0, 0, leases.size()};
     for (const auto &lease : leases) {
         if (lease.remaining_duration > options_.renew_before) {
             continue;
@@ -120,15 +120,16 @@ void TaskLeaseRuntime::Run() {
     std::unique_lock<std::mutex> lock(mutex_);
     while (!stop_requested_) {
         lock.unlock();
-        const TaskLeaseStepResult result = Step();
-        std::size_t active_leases = 0;
+        TaskLeaseStepResult result;
         try {
-            active_leases = tracker_.ActiveLeases().size();
+            result = Step();
+        } catch (const std::exception &error) {
+            result.call = LocalFailure("lease renewal failed: " + std::string(error.what()));
         } catch (...) {
-            // Step already exposes tracker failures through its result.
+            result.call = LocalFailure("lease renewal failed with an unknown exception");
         }
         lock.lock();
-        snapshot_.active_leases = active_leases;
+        snapshot_.active_leases = result.active_leases;
         snapshot_.renewed_leases += result.renewed_leases;
         snapshot_.healthy = result.call.ok();
         snapshot_.last_error_code = result.call.error_code;

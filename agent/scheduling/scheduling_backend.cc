@@ -1,6 +1,7 @@
 #include "agent/scheduling/scheduling_backend.h"
 
 #include <exception>
+#include <stdexcept>
 #include <utility>
 
 namespace drex::agent {
@@ -39,7 +40,12 @@ const std::string &SchedulingPreparationResult::error() const {
 }
 
 SchedulingLaunchConfig SchedulingPreparationResult::TakeLaunchConfig() && {
-    return std::move(*launch_config_);
+    if (!launch_config_) {
+        throw std::logic_error("no prepared scheduling configuration to consume");
+    }
+    auto config = std::move(*launch_config_);
+    launch_config_.reset();
+    return config;
 }
 
 SchedulingPreparationResult SchedulingPreparationResult::Success(SchedulingLaunchConfig launch_config) {
