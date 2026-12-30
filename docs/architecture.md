@@ -132,7 +132,7 @@ advances pending events. Compute requests never silently fall back to CPU.
 The SDK can combine input upload, execution and result retrieval into one
 request for a resident linear transform. The Agent uses the same scheduler
 and row boundaries as the individual matrix operations.
-Native board adapters use a local C ABI loaded only
+Native board adapters use a [local C ABI](compute-provider.md) loaded only
 from operator configuration. No driver-specific pointer, ordinal or library
 path crosses the bRPC boundary. Scheduling stays in the Agent.
 

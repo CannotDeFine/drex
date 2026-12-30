@@ -86,13 +86,23 @@ returning all five allocations.
 
 For remote math on local inputs, see [compute sessions](compute.md). With a
 compute Agent registered, `drex compute gpu` checks a two-step example.
-`sim-*` uses CPU arithmetic.
+Start a private local pool with `drex pool --cuda --reference` or use
+`drex pool --cuda --reference --check` to run the six-target check and exit.
+Omit `--cuda` if no CUDA device is available. `sim-*` uses CPU arithmetic.
 Use `drex apply` to reuse a remote matrix across many input blocks.
 Use `drex search` for repeated cosine top-K queries, or `--metric=dot`
 for raw inner products. For long input streams,
 add `--renew_seconds=30` for [active lease refresh](compute.md#long-running-input-streams).
 `drex status TASK_ID` and `drex watch TASK_ID` show completed batches,
 FP32 bytes received and available device timing.
+
+For CSV input, use `drex predict MODEL.json --id id --burst auto` or
+`drex nearest BANK.csv --features east north -k 2`. Both read stdin and
+write CSV to stdout. Add `--progress` to see a `drex watch` hint on stderr
+as each worker returns its first result. For a request/response pipe use
+a single fixed worker and `--batch=1` without burst. See the
+[model format](python-compute.md#apply-a-local-model-to-a-table) and
+[matching example](python-compute.md#match-rows-from-two-local-tables).
 
 For dedicated compute Agents, `drex nodes --details` shows occupied / total session
 slots, device model, declared tier, reserved weight and the weight available
@@ -179,7 +189,10 @@ interrupt active work. Use `--weight` to control the share after admission.
 `drex matmul gpu 2 3 2` reads two matrices from standard input and writes the
 product to standard output. Neither command needs a working directory.
 
-Compute commands use the same Controller resolution as task commands.
+Compute commands use the same Controller resolution as task commands. The
+CLI passes a saved address to `predict`, `nearest` and `probe` through
+`DREX_CONTROLLER_ADDRESS`. A Python program using the SDK directly reads that
+variable or an explicit `controller` argument, not the saved configuration.
 
 Set `DREX_WORKDIR` to the **Agent's** existing working directory to reuse it
 across `run` commands. Only `run` uses `DREX_WORKDIR`, and an explicit `--dir` or `--working_directory` takes priority.
