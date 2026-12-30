@@ -21,6 +21,9 @@ struct BrpcControllerClientOptions {
 class BrpcControllerClient final : public ControllerClient {
   public:
     explicit BrpcControllerClient(const BrpcControllerClientOptions &options);
+    [[nodiscard]] ComputePoolCallResult GetComputePool() override;
+    [[nodiscard]] ComputeAdmissionCallResult ComputeAdmission(
+        const ::drex::control::v1::ComputeAdmissionRequest &request) override;
 
     [[nodiscard]] bool ready() const;
     [[nodiscard]] const std::string &initialization_error() const;

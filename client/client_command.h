@@ -18,11 +18,14 @@ enum class ClientCommandKind : std::uint8_t {
     kStatus,
     kSubmit,
     kNodes,
+    kCapacity,
     kGet,
     kTasks,
     kCancel,
     kShare,
     kWait,
+    kComputeAdmission,
+    kSessions,
 };
 
 enum class ClientOutputFormat : std::uint8_t {
@@ -44,6 +47,7 @@ struct ClientCommand {
     bool follow{false};
     std::chrono::milliseconds poll_interval{500};
     std::chrono::milliseconds wait_timeout{60'000};
+    ::drex::control::v1::ComputeAdmissionRequest admission_request;
 };
 
 struct ClientCommandInput {
