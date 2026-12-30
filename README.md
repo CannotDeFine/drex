@@ -38,6 +38,9 @@ DReX follows a Controller-Agent-Client architecture:
 
 ## Capabilities
 
+- Run `drex demo` for a [three-node sharing demo](docs/sharing-demo.md).
+  Add `--cuda` to run the primary queue on an actual NVIDIA GPU. Add
+  `--uneven` to compare native weighted service with unequal batch costs.
 - A versioned resource model for CPU, GPU, NPU, FPGA, DPU, ASIC, custom
   accelerators, and heterogeneous network channels.
 - Multi-node inventory, health tracking, admission control, placement, leases,

@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <iterator>
 #include <map>
@@ -120,6 +121,7 @@ constexpr std::string_view kUsage = R"(drex controls tasks through the bRPC Cont
 The legacy drex-client entrypoint accepts the same commands.
 
 Daily use:
+  drex demo [--cuda] [--uneven] [--seconds 3]  (private three-node sharing demo)
   drex compute DEVICE [--weight=N]  (run the remote matrix example)
   drex matmul DEVICE M K N [--weight=N]  (read M x K then K x N floats from stdin)
   drex apply DEVICE M K N [--weight=N] [--steps=N] [--prepare] [--timings]  (read K x N once, then M x K blocks)
@@ -300,9 +302,34 @@ drex::client::ClientCommandInput MakeCommandInput(
     return input;
 }
 
+const char *PythonTool(std::string_view command) {
+    if (command == "demo") {
+        return "share_demo.py";
+    }
+    return nullptr;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
+    const auto *tool = argc >= 2 ? PythonTool(argv[1]) : nullptr;
+    if (tool != nullptr) {
+        std::error_code error;
+        const auto bin = std::filesystem::canonical("/proc/self/exe", error).parent_path();
+        if (error) {
+            std::cerr << "cannot locate the DReX installation\n";
+            return 1;
+        }
+        std::string script = (bin / "drex-tools" / tool).string();
+        char python[] = "python3";
+        char no_cache[] = "-B";
+        std::vector<char *> args{python, no_cache, script.data()};
+        args.insert(args.end(), argv + 2, argv + argc);
+        args.push_back(nullptr);
+        execvp(python, args.data());
+        std::cerr << "drex " << argv[1] << " requires Python 3\n";
+        return 1;
+    }
     if (argc == 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "help")) {
         std::cout << kUsage << "\nUse --helpfull for all flags.\n";
         return 0;
