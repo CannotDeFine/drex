@@ -27,6 +27,15 @@
       }
     },
     {
+      "name": "compute-cuda",
+      "displayName": "Compute acceptance with a visible CUDA device",
+      "inherits": "standard",
+      "cacheVariables": {
+        "DREX_COMPUTE_CUDA": "ON",
+        "DREX_COMPUTE_CUDA_TESTS": "ON"
+      }
+    },
+    {
       "name": "sanitizer",
       "displayName": "ASan and UBSan debug build",
       "inherits": "base",
@@ -60,6 +69,10 @@
       "configurePreset": "standard"
     },
     {
+      "name": "compute-cuda",
+      "configurePreset": "compute-cuda"
+    },
+    {
       "name": "sanitizer",
       "configurePreset": "sanitizer"
     },
@@ -81,6 +94,20 @@
       },
       "execution": {
         "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "compute-cuda",
+      "inherits": "standard",
+      "configurePreset": "compute-cuda",
+      "output": {
+        "outputOnFailure": true,
+        "maxPassedTestOutputSize": 8192
+      },
+      "filter": {
+        "include": {
+          "label": "^compute$"
+        }
       }
     },
     {

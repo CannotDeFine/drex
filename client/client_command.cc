@@ -1,6 +1,7 @@
 #include "client/client_command.h"
 
 #include "client/client_output.h"
+#include "client/compute_output.h"
 #include "common/control_limits.h"
 #include "common/diagnostic_text.h"
 
@@ -496,6 +497,147 @@ bool PauseBeforePoll(const ClientCommand &command, std::chrono::steady_clock::ti
     return true;
 }
 
+bool PrintComputeAdmission(const api::ComputeAdmissionResponse &response, const ClientTableOptions &options,
+                           std::ostream &output, std::string *error) {
+    api::ListNodesResponse nodes;
+    *nodes.add_nodes() = response.node();
+    ClientTableOptions table = options;
+    table.details = true;
+    return PrintNodesTable(nodes, table, output, error);
+}
+
+ClientExitCode FinishAdmission(const api::ComputeAdmissionResponse &response, const ClientCommand &command,
+                               CommandStreams streams) {
+    std::string output_error;
+    const bool printed = command.output_format == ClientOutputFormat::kJson
+                             ? PrintMessage(response, streams.output, &output_error)
+                             : PrintComputeAdmission(response, TableOptions(command), streams.output, &output_error);
+    if (!printed) {
+        streams.error << output_error << '\n';
+        return ClientExitCode::kOutputFailure;
+    }
+    return ClientExitCode::kSuccess;
+}
+
+ClientExitCode SetComputeAdmission(ControllerClient &client, const ClientCommand &command, CommandStreams streams) {
+    auto request = command.admission_request;
+    const bool drain = request.drain();
+    const auto started = std::chrono::steady_clock::now();
+    std::string instance;
+    while (true) {
+        const auto result = client.ComputeAdmission(request);
+        if (!result.call.ok()) {
+            return ReportRpcFailure(result.call, streams);
+        }
+        const auto &node = result.response.node();
+        if (!result.response.has_idle() || node.node().node_id() != request.node_id() ||
+            !node.node().compute_sessions_only() || node.agent_instance_id().empty()) {
+            streams.error << "invalid compute admission reply\n";
+            return ClientExitCode::kRpcFailure;
+        }
+        if (node.compute_drain_requested() != drain || (drain && node.node().accepts_tasks()) ||
+            (!instance.empty() && node.agent_instance_id() != instance)) {
+            streams.error << "compute admission changed or Agent replaced; check drex nodes\n";
+            return ClientExitCode::kTaskUnsuccessful;
+        }
+        if (!command.follow || result.response.idle()) {
+            return FinishAdmission(result.response, command, streams);
+        }
+        if (instance.empty()) {
+            instance = node.agent_instance_id();
+            // Apply the hold once. A concurrent resume must not be undone by polling.
+            request.clear_drain();
+            streams.error << "draining " << diagnostics::FormatValue(request.node_id(), 1024)
+                          << "; waiting for outstanding sessions\n";
+        }
+        if (!PauseBeforePoll(command, started)) {
+            streams.error << "timed out waiting for idle; drain not reverted\n";
+            return ClientExitCode::kWaitTimeout;
+        }
+    }
+}
+
+template <typename Render>
+ClientExitCode ShowSnapshots(const ClientCommand &command, CommandStreams streams, Render render) {
+    const auto started = std::chrono::steady_clock::now();
+    std::size_t lines = 0;
+    do {
+        std::ostringstream frame;
+        const auto result = render(frame);
+        if (result != ClientExitCode::kSuccess) {
+            return result;
+        }
+        const auto text = frame.str();
+        if (command.rich_output && command.follow && lines != 0) {
+            streams.output << "\033[" << lines << "A\r\033[J";
+        }
+        if (!(streams.output << text << std::flush)) {
+            streams.error << "failed to write compute snapshot\n";
+            return ClientExitCode::kOutputFailure;
+        }
+        lines = static_cast<std::size_t>(std::count(text.begin(), text.end(), '\n'));
+    } while (command.follow && PauseBeforePoll(command, started));
+    return ClientExitCode::kSuccess;
+}
+
+ClientExitCode ShowCapacity(ControllerClient &client, const ClientCommand &command, CommandStreams streams) {
+    api::GetComputePoolResponse previous;
+    return ShowSnapshots(command, streams, [&](std::ostream &frame) {
+        auto sample = client.GetComputePool();
+        if (!sample.call.ok()) {
+            return ReportRpcFailure(sample.call, streams);
+        }
+        std::string error;
+        const bool ok = command.output_format == ClientOutputFormat::kJson
+                            ? PrintMessage(sample.response, frame, &error, !command.follow)
+                            : PrintCapacityTable(sample.response, command.rich_output, frame, &error,
+                                                 command.follow ? &previous : nullptr);
+        if (!ok) {
+            streams.error << error << '\n';
+            return ClientExitCode::kOutputFailure;
+        }
+        previous.Swap(&sample.response);
+        return ClientExitCode::kSuccess;
+    });
+}
+
+ClientExitCode ShowSessions(ControllerClient &client, const ClientCommand &command, CommandStreams streams) {
+    api::ListTasksResponse previous;
+    api::ListTasksRequest request;
+    request.set_page_size(command.page_size);
+    request.set_page_token(command.page_token);
+    request.set_active_compute_only(true);
+    return ShowSnapshots(command, streams, [&](std::ostream &frame) {
+        auto result = client.ListTasks(request);
+        if (!result.call.ok()) {
+            return ReportRpcFailure(result.call, streams);
+        }
+        const auto &page = result.response;
+        if (!page.active_compute_only()) {
+            streams.error << "sessions requires a Controller with active compute filtering\n";
+            return ClientExitCode::kRpcFailure;
+        }
+        for (const auto &task : page.tasks()) {
+            if (!IsComputeSession(task) || IsTerminalTaskState(task.state()) || task.state() == api::TASK_STATE_UNSPECIFIED) {
+                streams.error << "unexpected task in active compute response\n";
+                return ClientExitCode::kRpcFailure;
+            }
+        }
+        std::string error;
+        const bool ok = command.output_format == ClientOutputFormat::kJson
+                            ? PrintMessage(page, frame, &error, !command.follow)
+                            : PrintSessionsTable(page, command.rich_output, frame, &error, previous, command.follow);
+        if (!ok) {
+            streams.error << error << '\n';
+            return ClientExitCode::kOutputFailure;
+        }
+        if (command.follow && command.output_format != ClientOutputFormat::kJson) {
+            previous.Swap(&result.response);
+        }
+        return ClientExitCode::kSuccess;
+    });
+}
+
 bool SameShareRevision(const api::TaskRecord &task, const api::UpdateTaskComputeShareRequest &request,
                        const api::TaskComputeShareUpdate &initial) {
     const auto &update = task.compute_share_update();
@@ -616,8 +758,39 @@ ClientCommandParseResult ParseClientCommand(ClientCommandInput input) {
         }
         return finish(std::move(parsed));
     }
-    if (input.follow && name != "share") {
-        return ParseFailure("--follow requires run, submit or share");
+    if (name == "drain" || name == "resume") {
+        if (args.size() != 2 || !control_limits::IsStableIdentifier(args.back()) || !input.task_id.empty() ||
+            !input.page_token.empty() || (input.follow && name != "drain")) {
+            return ParseFailure("expected drain NODE [--follow] or resume NODE");
+        }
+        ClientCommand command;
+        command.kind = ClientCommandKind::kComputeAdmission;
+        command.admission_request.set_node_id(args.back());
+        command.admission_request.set_drain(name == "drain");
+        ClientCommandParseResult parsed{std::move(command), {}};
+        if (input.follow) {
+            if (input.poll_interval_ms < 50) {
+                return ParseFailure("drain --follow requires at least 50 ms between samples");
+            }
+            parsed = WithPolling(std::move(parsed), input);
+        }
+        return finish(std::move(parsed));
+    }
+    if (name == "sessions") {
+        if (!input.task_id.empty()) {
+            return ParseFailure("sessions takes no task ID; use status ID");
+        }
+        auto parsed = ParseList(input, ClientCommandKind::kSessions);
+        if (input.follow) {
+            if (input.poll_interval_ms < 50) {
+                return ParseFailure("sessions --follow requires at least 50 ms between samples");
+            }
+            parsed = WithPolling(std::move(parsed), input);
+        }
+        return finish(std::move(parsed));
+    }
+    if (input.follow && name != "share" && name != "capacity") {
+        return ParseFailure("--follow requires run, submit, capacity, sessions, drain or share");
     }
     if (name == "share" && args.size() == 3) {
         const auto amount = ParseAmount(args.back());
@@ -626,6 +799,21 @@ ClientCommandParseResult ParseClientCommand(ClientCommandInput input) {
         }
         input.compute_share = static_cast<std::int64_t>(*amount);
         args.pop_back();
+    }
+    if (name == "capacity") {
+        if (args.size() != 1 || !input.task_id.empty() || !input.page_token.empty()) {
+            return ParseFailure("capacity takes no arguments, task ID or page token");
+        }
+        ClientCommand command;
+        command.kind = ClientCommandKind::kCapacity;
+        ClientCommandParseResult parsed{std::move(command), {}};
+        if (input.follow) {
+            if (input.poll_interval_ms < 50) {
+                return ParseFailure("capacity --follow requires at least 50 ms between samples");
+            }
+            parsed = WithPolling(std::move(parsed), input);
+        }
+        return finish(std::move(parsed));
     }
     if (name == "nodes") {
         return finish(ParseList(input, ClientCommandKind::kNodes));
@@ -683,6 +871,12 @@ ClientExitCode RunClientCommand(ControllerClient &client,
         const NodeListCallResult result = client.ListNodes(request);
         return FinishNodeListCall(result, command, streams);
     }
+    case ClientCommandKind::kCapacity:
+        return ShowCapacity(client, command, streams);
+    case ClientCommandKind::kSessions:
+        return ShowSessions(client, command, streams);
+    case ClientCommandKind::kComputeAdmission:
+        return SetComputeAdmission(client, command, streams);
     case ClientCommandKind::kGet:
         return FinishCall(client.GetTask(command.task_id),
                           command, streams);

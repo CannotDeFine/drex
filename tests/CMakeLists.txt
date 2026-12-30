@@ -1,3 +1,54 @@
+add_executable(compute_operations_test compute_operations_test.cc)
+target_link_libraries(compute_operations_test PRIVATE
+    drex_compute_engine drex::project_warnings ${BRPC_LIB} ${BRPC_DEPS} ${ABSL_LIBRARIES}
+)
+drex_enable_static_analysis(compute_operations_test)
+add_test(NAME compute_operations_test COMMAND compute_operations_test)
+set_tests_properties(compute_operations_test PROPERTIES TIMEOUT 10 LABELS "unit;tsan")
+
+add_executable(compute_service_test compute_service_test.cc)
+target_link_libraries(compute_service_test PRIVATE
+    drex_compute_service drex::project_warnings ${BRPC_LIB} ${BRPC_DEPS} ${ABSL_LIBRARIES}
+)
+drex_enable_static_analysis(compute_service_test)
+add_test(NAME compute_service_test COMMAND compute_service_test)
+set_tests_properties(compute_service_test PROPERTIES TIMEOUT 15 LABELS "unit;tsan")
+
+add_test(NAME compute_session_test
+    COMMAND python3 "${PROJECT_SOURCE_DIR}/scripts/compute_demo.py" cpu --check --build "${PROJECT_BINARY_DIR}"
+)
+set_tests_properties(compute_session_test PROPERTIES TIMEOUT 60 LABELS integration)
+
+add_test(NAME compute_recovery_test
+    COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/compute_recovery_test.py" "${PROJECT_BINARY_DIR}"
+)
+set_tests_properties(compute_recovery_test PROPERTIES TIMEOUT 60 LABELS integration)
+
+add_test(NAME compute_retirement_test
+    COMMAND python3 -B -W error::ResourceWarning "${CMAKE_CURRENT_SOURCE_DIR}/compute_retirement_test.py"
+            "${PROJECT_BINARY_DIR}" cpu)
+set_tests_properties(compute_retirement_test PROPERTIES TIMEOUT 45 LABELS integration)
+
+add_test(NAME compute_drain_test
+    COMMAND python3 -B -W error::ResourceWarning "${CMAKE_CURRENT_SOURCE_DIR}/compute_drain_test.py"
+            "${PROJECT_BINARY_DIR}" cpu)
+set_tests_properties(compute_drain_test PROPERTIES TIMEOUT 45 LABELS integration)
+
+add_test(NAME compute_sharing_test
+    COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/compute_sharing_test.py" "${PROJECT_BINARY_DIR}" cpu
+)
+set_tests_properties(compute_sharing_test PROPERTIES TIMEOUT 60 LABELS integration)
+
+add_test(NAME compute_lease_test
+    COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/compute_lease_test.py" "${PROJECT_BINARY_DIR}" cpu
+)
+set_tests_properties(compute_lease_test PROPERTIES TIMEOUT 45 LABELS integration)
+
+add_test(NAME vector_search_test
+    COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/vector_search_test.py" "${PROJECT_BINARY_DIR}" cpu
+)
+set_tests_properties(vector_search_test PROPERTIES TIMEOUT 60 LABELS integration)
+
 add_executable(weighted_dispatcher_test weighted_dispatcher_test.cc)
 target_link_libraries(weighted_dispatcher_test PRIVATE drex::agent_scheduling drex::project_warnings)
 drex_enable_static_analysis(weighted_dispatcher_test)

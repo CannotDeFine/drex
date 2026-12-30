@@ -48,6 +48,7 @@ add_subdirectory(common)
 add_subdirectory(controller)
 add_subdirectory(agent)
 add_subdirectory(client)
+add_subdirectory(compute)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -62,6 +63,7 @@ install(
         drex_agent
         drex_client
         drex_cli
+        drex_compute_agent
     RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
 )
 install(

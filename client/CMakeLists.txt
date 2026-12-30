@@ -2,7 +2,9 @@ add_library(drex_client_control
     client_command.cc
     client_config.cc
     client_output.cc
+    compute_output.cc
     controller_client.cc
+    output_style.cc
 )
 target_include_directories(drex_client_control
     PUBLIC
@@ -25,7 +27,12 @@ drex_enable_static_analysis(drex_client_control)
 add_library(drex::client_control ALIAS drex_client_control)
 
 foreach(target IN ITEMS drex_client drex_cli)
-    add_executable(${target} client_main.cc)
+    add_executable(${target}
+        client_main.cc
+        compute_demo.cc
+        compute_interrupt.cc
+        compute_stream.cc
+    )
     target_link_libraries(${target}
         PRIVATE
             drex::project_options

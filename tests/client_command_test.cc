@@ -2,6 +2,7 @@
 
 #include "common/control_limits.h"
 #include "common/diagnostic_text.h"
+#include "compute/shape.h"
 
 #include <google/protobuf/struct.pb.h>
 #include <google/protobuf/util/json_util.h>
@@ -63,6 +64,16 @@ class FakeControllerClient final : public ControllerClient {
         return fallback_get_result;
     }
 
+    drex::client::ComputePoolCallResult GetComputePool() override {
+        if (!samples.empty()) {
+            pool_result = std::move(samples.front());
+            samples.pop_front();
+        }
+        return pool_result;
+    }
+    std::deque<drex::client::ComputePoolCallResult> samples;
+    drex::client::ComputePoolCallResult pool_result;
+
     NodeListCallResult ListNodes(
         const api::ListNodesRequest &request) override {
         ++list_nodes_calls;
@@ -74,6 +85,10 @@ class FakeControllerClient final : public ControllerClient {
         const api::ListTasksRequest &request) override {
         ++list_tasks_calls;
         last_tasks_request = request;
+        if (!task_samples.empty()) {
+            task_list_result = std::move(task_samples.front());
+            task_samples.pop_front();
+        }
         return task_list_result;
     }
 
@@ -107,6 +122,7 @@ class FakeControllerClient final : public ControllerClient {
     TaskCallResult fallback_get_result;
     NodeListCallResult node_list_result;
     TaskListCallResult task_list_result;
+    std::deque<TaskListCallResult> task_samples;
     std::deque<TaskCallResult> get_results;
 };
 
@@ -175,6 +191,21 @@ bool TestDailyCommands() {
     const auto watch = ParseClientCommand(input);
     ok &= Expect(watch.command && watch.command->kind == ClientCommandKind::kWait && watch.command->follow,
                  "watch should enable progress output");
+    input.positional_arguments = {"drain", "worker"};
+    input.follow = true;
+    const auto drain = ParseClientCommand(input);
+    ok &= Expect(drain.command && drain.command->follow && drain.command->admission_request.drain() &&
+                     drain.command->admission_request.node_id() == "worker",
+                 "parse drain NODE --follow");
+    input.positional_arguments = {"resume", "worker"};
+    ok &= Expect(!ParseClientCommand(input).ok(), "resume does not support follow");
+    input.follow = false;
+    const auto resume = ParseClientCommand(input);
+    ok &= Expect(resume.command && resume.command->admission_request.has_drain() &&
+                     !resume.command->admission_request.drain(),
+                 "resume must send an explicit false");
+    input.positional_arguments = {"drain"};
+    ok &= Expect(!ParseClientCommand(input).ok(), "drain requires a node ID");
     input.positional_arguments = {"share", "fg", "60"};
     const auto share = ParseClientCommand(input);
     ok &= Expect(share.command && share.command->share_request.task_id() == "fg" &&
@@ -206,14 +237,21 @@ bool TestFollowSubmission() {
     auto *gpu = allocation->add_compute_resources();
     gpu->set_kind(api::COMPUTE_KIND_GPU);
     gpu->set_utilization_percent(40);
+    auto *measurement = running.task.mutable_compute_progress();
+    measurement->set_timer("device-event");
+    measurement->set_slices(2);
+    measurement->set_compute_ns(2'200'000);
+    measurement->set_completed_batches(1);
     client.get_results.push_back(running);
     allocation->mutable_lease()->set_remaining_duration_ms(1900);
     client.get_results.push_back(running);
     auto *update = running.task.mutable_compute_share_update();
     update->set_state(api::TASK_COMPUTE_SHARE_UPDATE_STATE_PENDING);
     update->set_target_utilization_percent(60);
+    measurement->set_contended_ns(0);
     client.get_results.push_back(running);
     update->set_state(api::TASK_COMPUTE_SHARE_UPDATE_STATE_APPLIED);
+    measurement->set_contended_ns(1'200'000);
     running.task.mutable_allocation()->mutable_compute_resources(0)->set_utilization_percent(60);
     client.get_results.push_back(running);
     client.get_results.push_back(TaskResult(id, api::TASK_STATE_SUCCEEDED));
@@ -225,6 +263,9 @@ bool TestFollowSubmission() {
                       progress.find(id) != std::string::npos && progress.find("node-a") != std::string::npos &&
                       progress.find("GPU=40/100") != std::string::npos && progress.find("GPU=60/100") != std::string::npos &&
                       progress.find("applied") != std::string::npos &&
+                      progress.find("contended 0.000 ms") > progress.find('\n') &&
+                      progress.find("contended 0.000 ms") != std::string::npos &&
+                      progress.find("contended 1.200 ms") != std::string::npos &&
                       progress.find("task_compute_share_update_state_") == std::string::npos &&
                       std::count(progress.begin(), progress.end(), '\n') == 4 &&
                       output.str().find("TASK_STATE_SUCCEEDED") != std::string::npos &&
@@ -711,6 +752,64 @@ bool TestPoolStatusCommands() {
     return ok;
 }
 
+bool TestSessionTables() {
+    FakeControllerClient client;
+    auto *row = client.node_list_result.response.add_nodes();
+    auto *node = row->mutable_node();
+    node->set_node_id("reference");
+    node->set_compute_sessions_only(true);
+    node->set_accepts_tasks(true);
+    row->set_health(api::NODE_HEALTH_STALE);
+    auto *descriptor = node->add_compute_resources();
+    descriptor->set_resource_id("ref");
+    descriptor->set_kind(api::COMPUTE_KIND_NPU);
+    descriptor->set_tier(api::COMPUTE_TIER_LOW);
+    descriptor->set_model("CPU reference: sim-npu");
+    (*descriptor->mutable_labels())["simulated"] = "true";
+    descriptor->mutable_capacity()->set_compute_units(2);
+    descriptor->mutable_capacity()->set_memory_bytes(100);
+    descriptor->mutable_capacity()->set_utilization_percent(100);
+    ClientCommand command;
+    command.output_format = ClientOutputFormat::kTable;
+    command.details = true;
+    auto render = [&](ClientCommandKind kind) {
+        command.kind = kind;
+        std::ostringstream output;
+        std::ostringstream error;
+        return RunClientCommand(client, command, output, error) == ClientExitCode::kSuccess ? output.str() : std::string{};
+    };
+    const auto unknown = render(ClientCommandKind::kNodes);
+    bool ok = Expect(unknown.find("?/2 slots") != std::string::npos &&
+                         unknown.find("reservation unknown") != std::string::npos,
+                     "older nodes without reservation data should never claim free slots");
+    auto *usage = row->add_compute_reservations();
+    usage->set_resource_id("ref");
+    usage->mutable_reserved()->set_compute_units(1);
+    usage->mutable_reserved()->set_utilization_percent(30);
+    const auto stale = render(ClientCommandKind::kNodes);
+    ok &= Expect(stale.find("1/2 slots") != std::string::npos && stale.find("NPU (sim)") != std::string::npos &&
+                     stale.find("CPU reference: sim-npu") != std::string::npos &&
+                     stale.find("available weight 0") != std::string::npos &&
+                     stale.find("| tier ") != std::string::npos && stale.find("| low ") != std::string::npos && stale.find(" cores / ") == std::string::npos,
+                 "session slots are not host cores and stale nodes cannot admit new weight");
+    auto *pending = client.task_list_result.response.add_tasks();
+    pending->mutable_spec()->set_task_id("pending");
+    pending->set_state(api::TASK_STATE_PENDING);
+    pending->mutable_spec()->set_compute_priority(7);
+    pending->mutable_spec()->set_compute_queue_seconds(12);
+    pending->mutable_compute_progress();
+    auto *request = pending->mutable_spec()->mutable_resources()->add_compute_resources();
+    request->set_kind(api::COMPUTE_KIND_NPU);
+    request->set_profile(drex::compute::kReferenceProfile);
+    request->set_utilization_percent(40);
+    const auto queued = render(ClientCommandKind::kTasks);
+    ok &= Expect(queued.find("NPU (sim) / weight 40") != std::string::npos &&
+                     queued.find("priority 7 / queue limit 12s") != std::string::npos &&
+                     queued.find(" cores / ") == std::string::npos,
+                 "pending sessions expose the requested weight and distinguish CPU references");
+    return ok;
+}
+
 bool TestDiagnosticTextPresentation() {
     FakeControllerClient client;
     auto *task = client.task_list_result.response.add_tasks();
@@ -741,6 +840,213 @@ bool TestDiagnosticTextPresentation() {
     if (!ok) {
         std::cerr << rendered << error.str();
     }
+    return ok;
+}
+
+bool TestActiveSessions() {
+    ClientCommandInput input;
+    input.positional_arguments = {"sessions"};
+    input.page_size = 4;
+    input.page_token = "cursor";
+    input.output_format = "table";
+    const auto parsed = ParseClientCommand(input);
+    if (!parsed.command) {
+        return Expect(false, "parse sessions");
+    }
+    FakeControllerClient client;
+    std::ostringstream output;
+    std::ostringstream error;
+    bool ok = Expect(RunClientCommand(client, *parsed.command, output, error) == ClientExitCode::kRpcFailure &&
+                         output.str().empty() && client.last_tasks_request.active_compute_only() &&
+                         client.last_tasks_request.page_token() == "cursor" && client.last_tasks_request.page_size() == 4,
+                     "do not present unfiltered history from an older Controller");
+    client.task_list_result.response.set_active_compute_only(true);
+    ok &= Expect(RunClientCommand(client, *parsed.command, output, error) == ClientExitCode::kSuccess &&
+                     output.str().find("No active compute sessions") != std::string::npos,
+                 "empty active view");
+    auto &task = *client.task_list_result.response.add_tasks();
+    task.set_state(api::TASK_STATE_CANCELING);
+    task.mutable_spec()->set_task_id("compute-123456789012345678901234");
+    task.mutable_spec()->set_compute_priority(9);
+    auto *slot = task.mutable_spec()->mutable_resources()->add_compute_resources();
+    slot->set_utilization_percent(100);
+    slot->set_kind(api::COMPUTE_KIND_FPGA);
+    slot->set_profile(drex::compute::kReferenceProfile);
+    task.mutable_allocation()->set_node_id("local-sim-fpga");
+    task.mutable_compute_progress()->set_completed_batches(123456);
+    output.str("");
+    ok &= Expect(RunClientCommand(client, *parsed.command, output, error) == ClientExitCode::kSuccess &&
+                     output.str().find("local-sim-fpga") != std::string::npos &&
+                     output.str().find("123k") != std::string::npos,
+                 "active sessions show IDs, device and compact count");
+    std::istringstream lines(output.str());
+    for (std::string line; std::getline(lines, line);) {
+        ok &= Expect(drex::diagnostics::DisplayWidth(line) <= 80, "session rows fit 80 columns");
+    }
+    client.task_list_result.response.add_tasks()->set_state(api::TASK_STATE_SUCCEEDED);
+    ok &= Expect(RunClientCommand(client, *parsed.command, output, error) == ClientExitCode::kRpcFailure,
+                 "reject malformed active pages");
+    input.follow = true;
+    input.poll_interval_ms = 10;
+    ok &= Expect(!ParseClientCommand(input).ok(), "sessions must rate limit requests");
+    input.poll_interval_ms = 50;
+    input.task_id = "unexpected";
+    return Expect(!ParseClientCommand(input).ok(), "sessions takes no task ID") && ok;
+}
+
+bool TestSessionRates() {
+    ClientCommandInput input;
+    input.positional_arguments = {"sessions"};
+    input.output_format = "table";
+    input.follow = true;
+    input.poll_interval_ms = 50;
+    input.wait_timeout_ms = 60;
+    const auto parsed = ParseClientCommand(input);
+    if (!parsed.command) {
+        return Expect(false, "parse sessions --follow");
+    }
+    auto sample = [](std::uint64_t ms) {
+        TaskListCallResult result;
+        auto &page = result.response;
+        page.set_active_compute_only(true);
+        page.set_controller_started_unix_ms(123);
+        page.set_sample_elapsed_ms(ms);
+        auto &task = *page.add_tasks();
+        task.set_state(api::TASK_STATE_RUNNING);
+        task.mutable_spec()->set_task_id("compute-123456789012345678901234");
+        task.mutable_spec()->mutable_resources()->add_compute_resources()->set_kind(api::COMPUTE_KIND_GPU);
+        task.mutable_allocation()->set_allocation_id("a");
+        task.mutable_allocation()->set_node_id("local-gpu");
+        task.mutable_allocation()->mutable_lease()->set_generation(5);
+        auto &stats = *task.mutable_compute_progress();
+        stats.set_completed_batches(ms / 10);
+        stats.set_timer("cuda-event");
+        stats.set_compute_ns(ms * 750'000);
+        stats.set_contended_ns(ms * 500'000);
+        stats.set_macs(ms * 2'500'000);
+        return result;
+    };
+    auto render = [&](TaskListCallResult after) {
+        FakeControllerClient client;
+        client.task_samples = {sample(100), std::move(after)};
+        std::ostringstream output;
+        std::ostringstream error;
+        const auto status = RunClientCommand(client, *parsed.command, output, error);
+        return status == ClientExitCode::kSuccess ? output.str() : std::string{};
+    };
+    auto text = render(sample(300));
+    bool ok = Expect(text.find("100.0") != std::string::npos && text.find("750.0") != std::string::npos &&
+                         text.find("500.0") != std::string::npos && text.find("C-MS/S") != std::string::npos &&
+                         text.find("MAC/S") != std::string::npos && text.find("2.5G") != std::string::npos,
+                     "measure a session on Controller time");
+    auto missing = sample(300);
+    missing.response.mutable_tasks(0)->mutable_compute_progress()->clear_macs();
+    missing.response.mutable_tasks(0)->mutable_compute_progress()->clear_contended_ns();
+    text = render(missing);
+    ok &= Expect(text.find("100.0") != std::string::npos && text.find("750.0") == std::string::npos &&
+                     text.find("2.5G") == std::string::npos,
+                 "incomplete timing must not produce a service rate");
+    auto changed = sample(300);
+    changed.response.mutable_tasks(0)->mutable_allocation()->mutable_lease()->set_generation(6);
+    ok &= Expect(render(changed).find("100.0") == std::string::npos, "do not cross allocation generations");
+    changed = sample(300);
+    changed.response.set_controller_started_unix_ms(999);
+    ok &= Expect(render(changed).find("100.0") == std::string::npos, "do not cross Controller restarts");
+    return ok;
+}
+
+bool TestComputeCapacity() {
+    ClientCommandInput input;
+    input.positional_arguments = {"capacity"};
+    input.output_format = "table";
+    const auto parsed = ParseClientCommand(input);
+    if (!parsed.command) {
+        return Expect(false, "parse capacity");
+    }
+    FakeControllerClient client;
+    auto *row = client.pool_result.response.add_groups();
+    row->set_kind(api::COMPUTE_KIND_NPU);
+    row->set_reference(true);
+    row->set_ready_medium(2);
+    row->set_registered_devices(3);
+    row->set_slots(6);
+    row->set_reserved_slots(2);
+    row->set_max_available_weight(30);
+    row->set_pending_sessions(1);
+    row->set_pending_weight(50);
+    row->set_highest_requested_tier(api::COMPUTE_TIER_HIGH);
+    std::ostringstream out;
+    std::ostringstream error;
+    const auto code = RunClientCommand(client, *parsed.command, out, error);
+    input.positional_arguments.push_back("extra");
+    return Expect(code == ClientExitCode::kSuccess && out.str().find("sim-npu") != std::string::npos &&
+                      out.str().find("0/2/0") != std::string::npos && out.str().find("2/6") != std::string::npos &&
+                      out.str().find("queued weight 50") != std::string::npos &&
+                      out.str().find("minimum tier high") != std::string::npos && !ParseClientCommand(input).ok(),
+                  "capacity reports simulation, tiers and demand");
+}
+
+bool TestCapacityFollow() {
+    ClientCommandInput input;
+    input.positional_arguments = {"capacity"};
+    input.output_format = "table";
+    input.follow = true;
+    input.poll_interval_ms = 49;
+    bool ok = Expect(!ParseClientCommand(input).ok(), "reject excessive capacity polling");
+    input.poll_interval_ms = 50;
+    input.wait_timeout_ms = 60;
+    auto parsed = ParseClientCommand(input);
+    if (!parsed.command || !parsed.command->follow) {
+        return Expect(false, "parse capacity --follow");
+    }
+    auto sample = [](std::uint64_t elapsed) {
+        drex::client::ComputePoolCallResult result;
+        result.response.set_controller_started_unix_ms(7);
+        result.response.set_sample_elapsed_ms(elapsed);
+        for (bool simulated : {false, true}) {
+            auto *row = result.response.add_groups();
+            row->set_kind(api::COMPUTE_KIND_NPU);
+            row->set_reference(simulated);
+            row->set_completed_batches_total(simulated ? 3 : elapsed / 10);
+            if (!simulated) {
+                auto *service = row->mutable_service();
+                service->set_timed_batches(elapsed / 10);
+                service->set_compute_ns(elapsed * 784'000);
+                service->set_contention_samples(elapsed / 10);
+                service->set_contended_ns(elapsed * 196'000);
+            }
+        }
+        return result;
+    };
+    FakeControllerClient client;
+    client.samples = {sample(100), sample(200)};
+    std::ostringstream output;
+    std::ostringstream error;
+    ok &= Expect(RunClientCommand(client, *parsed.command, output, error) == ClientExitCode::kSuccess &&
+                     output.str().find("BATCH/S") != std::string::npos &&
+                     output.str().find("100.0") != std::string::npos &&
+                     output.str().find("MS/S") != std::string::npos && output.str().find("784.0") != std::string::npos &&
+                     output.str().find("CONTEND") != std::string::npos && output.str().find("25.0%") != std::string::npos &&
+                     output.str().find('\033') == std::string::npos,
+                 "rate uses only compatible samples and Controller elapsed time");
+    std::istringstream frames(output.str());
+    for (std::string line; std::getline(frames, line);) {
+        ok &= Expect(drex::diagnostics::DisplayWidth(line) <= 80, "typical capacity frames should fit 80 columns");
+    }
+    auto partial = sample(200);
+    auto *service = partial.response.mutable_groups(0)->mutable_service();
+    service->set_contention_samples(19);
+    client.samples = {sample(100), partial};
+    output.str({});
+    ok &= Expect(RunClientCommand(client, *parsed.command, output, error) == ClientExitCode::kSuccess &&
+                     output.str().find("784.0") != std::string::npos && output.str().find("25.0%") == std::string::npos,
+                 "missing contention data must not hide fully measured service");
+    service->set_timed_batches(19);
+    client.samples = {sample(100), partial};
+    output.str({});
+    ok &= Expect(RunClientCommand(client, *parsed.command, output, error) == ClientExitCode::kSuccess &&
+                     output.str().find("100.0") != std::string::npos && output.str().find("784.0") == std::string::npos,
+                 "partial timing coverage still permits batch rate, not service rate");
     return ok;
 }
 
@@ -1146,8 +1452,8 @@ int main() {
     if (TestDailyCommands() && TestFollowSubmission() &&
         TestSubmitParsingAndExecution() && TestGpuSubmitParsing() &&
         TestRuntimeShareCommand() && TestFollowShare() && TestParsingFailures() &&
-        TestPoolStatusCommands() && TestDiagnosticTextPresentation() &&
-        TestWideCharacterTableAlignment() &&
+        TestPoolStatusCommands() && TestSessionTables() && TestDiagnosticTextPresentation() &&
+        TestActiveSessions() && TestSessionRates() && TestComputeCapacity() && TestCapacityFollow() && TestWideCharacterTableAlignment() &&
         TestLookupCancelAndWait() &&
         TestRpcFailure() && TestShortCommandsAndOverview() &&
         TestCompactAndDetailedTables() && TestAdaptiveTableAlignment()) {

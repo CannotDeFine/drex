@@ -1,5 +1,6 @@
 #include "client/client_command.h"
 #include "client/client_config.h"
+#include "client/compute_demo.h"
 #include "client/controller_client.h"
 
 #include <absl/flags/flag.h>
@@ -20,6 +21,21 @@
 
 #include <unistd.h>
 #include <sys/ioctl.h>
+
+namespace {
+// Abseil maps an empty optional string back to nullopt. An explicitly
+// empty --node must fail, never silently permit any Agent.
+struct NodeFlag {
+    std::optional<std::string> id;
+};
+
+bool AbslParseFlag(absl::string_view text, NodeFlag *flag, std::string *) {
+    flag->id = std::string(text);
+    return true;
+}
+
+std::string AbslUnparseFlag(const NodeFlag &flag) { return flag.id.value_or(""); }
+} // namespace
 
 ABSL_FLAG(std::string, controller_address, "",
           "Override the Controller address from environment or saved config; "
@@ -43,7 +59,7 @@ ABSL_FLAG(std::optional<std::int64_t>, gpu, std::nullopt,
           "Request one GPU with this scheduling share (1..100) for run.");
 ABSL_FLAG(std::optional<std::int64_t>, dpu, std::nullopt,
           "Request one DPU with this scheduling weight (1-100).");
-ABSL_FLAG(bool, follow, false, "Wait for a submitted task or a share update.");
+ABSL_FLAG(bool, follow, false, "Wait for a task, drain or share update, or refresh compute capacity.");
 ABSL_FLAG(std::vector<std::string>, environment, {},
           "Comma-separated KEY=VALUE task environment entries.");
 ABSL_FLAG(std::int64_t, cpu_core_count, -1,
@@ -79,6 +95,22 @@ ABSL_FLAG(std::string, resource_id, "",
           "Allocated accelerator resource ID selected by share.");
 ABSL_FLAG(std::int64_t, compute_share, 0,
           "Target runtime compute scheduling share (1..100).");
+ABSL_FLAG(std::uint32_t, weight, 100, "Compute session share (1..100, 100 requests exclusive use).");
+ABSL_FLAG(std::uint32_t, steps, 1, "Number of resident apply steps, 1..128. Multiple steps require square weights.");
+ABSL_FLAG(std::uint32_t, query_batch, 1, "Number of queries per search request, 1..32.");
+ABSL_FLAG(std::string, metric, "cosine", "Rank search results by cosine similarity or raw dot product (cosine|dot).");
+ABSL_FLAG(std::uint32_t, queue_seconds, 0, "Maximum compute acquisition wait, 1..300s (0 keeps 5s default).");
+ABSL_FLAG(std::uint32_t, priority, 0, "Compute session admission priority (0..9, higher first).");
+ABSL_FLAG(std::string, min_tier, "", "Minimum compute session device tier: low, medium or high.");
+ABSL_FLAG(NodeFlag, node, NodeFlag{}, "Require this compute Agent node ID; no fallback.");
+ABSL_FLAG(bool, timings, false, "Report compute times and session ID to stderr for matmul, apply and search.");
+ABSL_FLAG(bool, yield_hints, false, "Report voluntary release hints on apply --timings. Does not stop a session.");
+ABSL_FLAG(bool, prepare, false, "Acquire an apply or search session after reading its resident data.");
+ABSL_FLAG(bool, try_now, false, "Try one compute placement, returning exit code 6 instead of queuing.");
+ABSL_FLAG(bool, idle_only, false, "With --try_now, only start on a device with no current reservations.");
+ABSL_FLAG(bool, print_task_id, false, "Print the acknowledged compute task ID on stderr, even while pending.");
+ABSL_FLAG(bool, f32, false, "Use little-endian binary FP32 matrix I/O; search still prints JSON.");
+ABSL_FLAG(std::uint32_t, renew_seconds, 0, "Refresh a 3..60 second lease during active compute (0: fixed 60s).");
 ABSL_FLAG(std::uint64_t, expected_revision, 0,
           "Optional compute-share revision for optimistic concurrency.");
 
@@ -88,8 +120,28 @@ constexpr std::string_view kUsage = R"(drex controls tasks through the bRPC Cont
 The legacy drex-client entrypoint accepts the same commands.
 
 Daily use:
+  drex compute DEVICE [--weight=N]  (run the remote matrix example)
+  drex matmul DEVICE M K N [--weight=N]  (read M x K then K x N floats from stdin)
+  drex apply DEVICE M K N [--weight=N] [--steps=N] [--prepare] [--timings]  (read K x N once, then M x K blocks)
+  drex search DEVICE ROWS DIM TOP_K [--metric=cosine|dot] [--query_batch=N] [--prepare] [--timings]  (candidate vectors, then queries)
+    DEVICE: cpu, gpu, fpga, npu, dpu, asic (requires matching hardware Agent)
+    Use auto for immediate placement on an available native kind (no queue).
+    CPU references: sim-fpga, sim-npu, sim-dpu, sim-asic (loopback only)
+    Add --min_tier=low|medium|high to require a minimum device tier.
+    Add --node=ID for one specific compute Agent (no fallback).
+    Add --renew_seconds=30 to refresh a lease while processing input.
+    Add --priority=1..9 for earlier admission, without preemption or a weight change.
+    Add --try_now for one placement attempt (exit 6 if unavailable).
+    Add --idle_only with --try_now for unoccupied devices only.
+    Add --print_task_id to get the ID on stderr as soon as the Controller accepts the task.
+    Add --f32 for binary FP32 input and matrix output (search still emits JSON).
+    Use --queue_seconds=1..300 to change the 5s wait, or --try_now to skip queueing.
   drex run [--dir=/remote/work] [--gpu=40|--dpu=2] [--mem=512M] [--follow] -- /absolute/program [args...]
   drex watch ID
+  drex capacity [--follow]   (compute sessions, tiers, free weight, demand and live batch rates)
+  drex sessions [--follow]   (active and pending compute sessions, without retained history)
+  drex drain NODE [--follow]   (pause new compute sessions; optionally wait for idle)
+  drex resume NODE             (release the compute admission hold)
   drex share ID 60 [--follow]   (wait for this weight, not task exit)
 
 Set DREX_WORKDIR to reuse the remote working directory. Run generates a task
@@ -258,6 +310,85 @@ int main(int argc, char **argv) {
     absl::SetProgramUsageMessage(std::string(kUsage));
     const std::vector<char *> positionals = absl::ParseCommandLine(argc, argv);
     absl::InitializeLog();
+    const drex::client::ComputeOptions compute{absl::GetFlag(FLAGS_weight), absl::GetFlag(FLAGS_timings),
+                                                absl::GetFlag(FLAGS_min_tier), absl::GetFlag(FLAGS_renew_seconds),
+                                                absl::GetFlag(FLAGS_f32), absl::GetFlag(FLAGS_priority),
+                                                absl::GetFlag(FLAGS_steps), absl::GetFlag(FLAGS_prepare),
+                                                absl::GetFlag(FLAGS_try_now), absl::GetFlag(FLAGS_print_task_id),
+                                                absl::GetFlag(FLAGS_query_batch), absl::GetFlag(FLAGS_queue_seconds),
+                                                absl::GetFlag(FLAGS_yield_hints), absl::GetFlag(FLAGS_idle_only),
+                                                absl::GetFlag(FLAGS_node).id, absl::GetFlag(FLAGS_metric)};
+    const std::string_view action = positionals.size() >= 2 ? positionals[1] : "";
+    const bool automatic = (action == "compute" || action == "matmul" || action == "apply" || action == "search") &&
+                           positionals.size() >= 3 && std::string_view(positionals[2]) == "auto";
+    if (compute.idle_only && !compute.try_now && !automatic) {
+        std::cerr << "--idle_only requires --try_now\n";
+        return 2;
+    }
+    if (compute.yield_hints && (!compute.timings || positionals.size() < 2 ||
+                                std::string_view(positionals[1]) != "apply")) {
+        std::cerr << "--yield_hints requires apply --timings\n";
+        return 2;
+    }
+    if (automatic && compute.queue_seconds != 0) {
+        std::cerr << "auto selects native capacity immediately and cannot use --queue_seconds\n";
+        return 2;
+    }
+    if (compute.queue_seconds != 0 && compute.try_now) {
+        std::cerr << "--queue_seconds and --try_now cannot be combined\n";
+        return 2;
+    }
+    if (compute.metric != "cosine" && (action != "search" || compute.metric != "dot")) {
+        std::cerr << "use --metric=cosine or --metric=dot with search\n";
+        return 2;
+    }
+    if (compute.query_batch != 1 && (positionals.size() < 2 || std::string_view(positionals[1]) != "search")) {
+        std::cerr << "--query_batch requires search\n";
+        return 2;
+    }
+    if (compute.prepare && (positionals.size() < 2 ||
+                            (std::string_view(positionals[1]) != "apply" && std::string_view(positionals[1]) != "search"))) {
+        std::cerr << "--prepare requires apply or search\n";
+        return 2;
+    }
+    if (compute.steps != 1 && (positionals.size() < 2 || std::string_view(positionals[1]) != "apply")) {
+        std::cerr << "--steps requires apply\n";
+        return 2;
+    }
+    if (compute.binary_f32) {
+        const std::string_view command = positionals.size() >= 2 ? positionals[1] : "";
+        if (command != "search" && command != "matmul" && command != "apply") {
+            std::cerr << "--f32 requires search, matmul or apply\n";
+            return 2;
+        }
+        if (isatty(STDIN_FILENO) || (command != "search" && isatty(STDOUT_FILENO))) {
+            std::cerr << "--f32 requires redirected binary streams\n";
+            return 2;
+        }
+    }
+    if (action == "search" || action == "matmul" || action == "apply" || action == "compute") {
+        const auto controller = drex::client::ResolveClientController(ConfigOptions());
+        if (!controller.ok()) {
+            std::cerr << controller.error << '\n';
+            return static_cast<int>(drex::client::ClientExitCode::kUsage);
+        }
+        if (action == "search") {
+            return drex::client::RunSearch(controller.address, positionals, compute);
+        }
+        if (action == "compute") {
+            return drex::client::RunComputeDemo(controller.address, positionals.size() == 3 ? positionals[2] : "",
+                                                compute);
+        }
+        return drex::client::RunMatmul(controller.address, positionals, compute);
+    }
+
+    if (compute.weight != 100 || compute.timings || !compute.minimum_tier.empty() ||
+        compute.renew_seconds != 0 || compute.priority != 0 || compute.try_now || compute.print_task_id ||
+        compute.queue_seconds != 0 || compute.node_id) {
+        std::cerr << "--weight, --try_now, --queue_seconds, --print_task_id, --priority, --timings, --node, --min_tier and --renew_seconds apply only to compute sessions\n";
+        return 2;
+    }
+
     bool input_ok = false;
     std::string input_error;
     drex::client::ClientCommandInput input =

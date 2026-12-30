@@ -18,7 +18,7 @@ struct ClientTableOptions {
 // Serialize machine-readable protobuf JSON. False reports serialization/output
 // failure through error; presentation helpers never make RPCs or mutate records.
 bool PrintMessage(const google::protobuf::Message &message,
-                  std::ostream &output, std::string *error);
+                  std::ostream &output, std::string *error, bool pretty = true);
 // One bounded, sanitized line for watch and --follow. Lease time is omitted so
 // that callers can print only meaningful changes.
 [[nodiscard]] std::string TaskProgress(const ::drex::control::v1::TaskRecord &task);
