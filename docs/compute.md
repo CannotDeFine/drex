@@ -60,7 +60,7 @@ the shares, checks multi-tile retrieval, and confirms release on each
 target. Use `--sessions=1` for a single exclusive transform session with
 no reweighting. The table separates native model counts and reference
 tiers; the private pool uses the default medium tier for all targets.
-Add `--output=json` for the individual probe reports.
+Add `--output=json` for the individual [probe reports](compute-provider.md#review-candidate-coverage).
 A successful check means every requested test passed, not that physical
 coverage is complete.
 
@@ -70,12 +70,12 @@ drex pool --cuda --reference --elastic
 
 This independent batch job reflects 6,144 distinct rows about their row
 means and checks every value in order. The original CPU worker remains
-allocated while LinearPool
+allocated while [LinearPool](python-compute.md#automatic-burst-capacity)
 admits supplemental workers for queued input. After block 24 it queues
 a priority-8 cosine search on the first temporary target (GPU when
 `--cuda` is enabled). Once the Controller observes that returning a
 borrowed slot would admit the search, that worker finishes its assigned
-block and voluntarily yields.
+block and [voluntarily yields](python-compute.md#voluntary-release).
 The search must identify row 37 out of 128 before the map ends.
 The table counts transform blocks and measured service per session,
 excluding the separate search. The elapsed time includes expansion,
@@ -208,7 +208,7 @@ drex status
 row-major order, separated by whitespace, followed by EOF. It emits M rows
 of N floats. Task management and cancellation use the usual Controller CLI.
 
-For programs, see the Python API or pass `--f32` to
+For programs, see the [Python API](python-compute.md) or pass `--f32` to
 `matmul`, `apply` or `search`. Binary input uses little-endian IEEE 754
 float32, without headers, separators or padding. The shapes and operand
 order are identical to text mode. Each matrix result is exactly
@@ -315,7 +315,7 @@ Normally `apply` waits for the first input before reserving a device.
 With `--prepare` it acquires the session as soon as the matrix arrives.
 The client emits `ready=TASK_ID` on stderr after uploading the matrix,
 even without `--timings`. EOF at that point releases a zero-batch session.
-This allows a new Python pool worker
+This allows a new [Python pool worker](python-compute.md#scale-without-restarting)
 to verify readiness before accepting input.
 
 With `drex apply --timings --yield_hints`, each batch can also carry
@@ -323,7 +323,7 @@ With `drex apply --timings --yield_hints`, each batch can also carry
 automatically abandons a task. A caller can stop feeding this worker
 and close stdin normally. In C++ use `Target::yield_hints` and
 `Device::LastYieldHint()`. The Python pool can
-automate this for borrowed capacity.
+[automate this](python-compute.md#voluntary-release) for borrowed capacity.
 
 Compute v1 request field 5 opts in on Apply, Iterate or Wait. The Controller
 alone sets response field 7 on success. Admission holds take precedence.
@@ -615,7 +615,7 @@ legacy path. With P = ceil(DIM / 512), the session must hold
 constraints. Increasing Q can reduce the number of candidates that fit.
 
 If the candidate bank exceeds a single session, use the Python
-sharded index. Each partition
+[sharded index](python-compute.md#search-across-agents). Each partition
 is a separate ordinary session with its own admission, timer and lease.
 
 Run `python3 -B scripts/search_benchmark.py --cuda --queries=500` to compare
@@ -734,5 +734,5 @@ Current limits are 64 buffers per session, 262144 FP32 elements per buffer,
 to the backend and switches queues at output-row boundaries, not during
 a kernel. No hardware isolation or XSched is required or provided here. There is no
 transparent CUDA interception. Only CPU and CUDA have built-in hardware backends.
-Other device types require a trusted native provider
+Other device types require a [trusted native provider](compute-provider.md)
 or the explicitly selected reference mode.

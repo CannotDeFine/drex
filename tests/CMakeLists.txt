@@ -14,6 +14,16 @@ drex_enable_static_analysis(compute_service_test)
 add_test(NAME compute_service_test COMMAND compute_service_test)
 set_tests_properties(compute_service_test PROPERTIES TIMEOUT 15 LABELS "unit;tsan")
 
+add_library(compute_provider_fixture MODULE compute_provider_fixture.c)
+target_include_directories(compute_provider_fixture PRIVATE "${PROJECT_SOURCE_DIR}")
+target_link_libraries(compute_provider_fixture PRIVATE drex::project_warnings drex::project_options)
+drex_enable_static_analysis(compute_provider_fixture)
+add_test(NAME compute_provider_test
+    COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/compute_provider_test.py" "${PROJECT_BINARY_DIR}"
+            "$<TARGET_FILE:compute_provider_fixture>"
+)
+set_tests_properties(compute_provider_test PROPERTIES TIMEOUT 60 LABELS integration)
+
 add_test(NAME compute_session_test
     COMMAND python3 "${PROJECT_SOURCE_DIR}/scripts/compute_demo.py" cpu --check --build "${PROJECT_BINARY_DIR}"
 )
@@ -34,6 +44,16 @@ add_test(NAME compute_drain_test
             "${PROJECT_BINARY_DIR}" cpu)
 set_tests_properties(compute_drain_test PROPERTIES TIMEOUT 45 LABELS integration)
 
+add_test(NAME compute_yield_test
+    COMMAND python3 -B -W error::ResourceWarning "${CMAKE_CURRENT_SOURCE_DIR}/compute_yield_test.py"
+            "${PROJECT_BINARY_DIR}" cpu)
+set_tests_properties(compute_yield_test PROPERTIES TIMEOUT 45 LABELS integration)
+
+add_test(NAME compute_interference_test
+    COMMAND python3 -B -W error::ResourceWarning "${CMAKE_CURRENT_SOURCE_DIR}/compute_interference_test.py"
+            "${PROJECT_BINARY_DIR}" cpu)
+set_tests_properties(compute_interference_test PROPERTIES TIMEOUT 60 LABELS integration)
+
 add_test(NAME compute_sharing_test
     COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/compute_sharing_test.py" "${PROJECT_BINARY_DIR}" cpu
 )
@@ -43,6 +63,123 @@ add_test(NAME compute_lease_test
     COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/compute_lease_test.py" "${PROJECT_BINARY_DIR}" cpu
 )
 set_tests_properties(compute_lease_test PROPERTIES TIMEOUT 45 LABELS integration)
+
+add_test(NAME compute_priority_test
+    COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/compute_priority_test.py" "${PROJECT_BINARY_DIR}" cpu
+)
+set_tests_properties(compute_priority_test PROPERTIES TIMEOUT 45 LABELS integration)
+
+add_test(NAME compute_apply_test
+    COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/compute_apply_test.py" "${PROJECT_BINARY_DIR}" cpu
+)
+set_tests_properties(compute_apply_test PROPERTIES TIMEOUT 90 LABELS integration)
+
+# Exercise both weight phases and verify all replies/counters, without
+# imposing a throughput threshold on a shared or instrumented test host.
+add_test(NAME compute_fairness_test
+    COMMAND python3 -B -W error::ResourceWarning "${PROJECT_SOURCE_DIR}/scripts/compute_fairness.py"
+            --build "${PROJECT_BINARY_DIR}" --seconds=0.1 --steps=2 --rows=65 --json
+)
+set_tests_properties(compute_fairness_test PROPERTIES TIMEOUT 60 LABELS integration)
+
+add_test(NAME compute_pool_fairness_test
+    COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/compute_pool_fairness_test.py" "$<TARGET_FILE:drex_client>")
+set_tests_properties(compute_pool_fairness_test PROPERTIES TIMEOUT 90 LABELS integration)
+
+add_test(NAME compute_probe_stop_test
+    COMMAND python3 -B -W error::ResourceWarning "${CMAKE_CURRENT_SOURCE_DIR}/compute_probe_stop_test.py" "${PROJECT_BINARY_DIR}")
+set_tests_properties(compute_probe_stop_test PROPERTIES TIMEOUT 90 LABELS integration)
+
+add_test(NAME compute_stream_test
+    COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/compute_stream_test.py" "${PROJECT_BINARY_DIR}" cpu
+)
+set_tests_properties(compute_stream_test PROPERTIES TIMEOUT 60 LABELS integration)
+
+add_test(NAME python_compute_test
+    COMMAND python3 -B -W error::ResourceWarning "${CMAKE_CURRENT_SOURCE_DIR}/python_compute_test.py"
+            "${PROJECT_BINARY_DIR}" cpu
+)
+set_tests_properties(python_compute_test PROPERTIES TIMEOUT 70 LABELS integration)
+
+add_test(NAME sharded_index_test
+    COMMAND python3 -B -W error::ResourceWarning "${CMAKE_CURRENT_SOURCE_DIR}/sharded_index_test.py"
+            "${PROJECT_BINARY_DIR}" cpu sim-npu
+)
+set_tests_properties(sharded_index_test PROPERTIES TIMEOUT 70 LABELS "integration;acceptance")
+
+add_test(NAME linear_pool_test
+    COMMAND python3 -B -W error::ResourceWarning "${CMAKE_CURRENT_SOURCE_DIR}/linear_pool_test.py"
+            "${PROJECT_BINARY_DIR}" cpu sim-fpga sim-npu sim-dpu sim-asic)
+set_tests_properties(linear_pool_test PROPERTIES TIMEOUT 90 LABELS "integration;acceptance")
+
+add_test(NAME sharded_linear_test
+    COMMAND python3 -B -W error::ResourceWarning "${CMAKE_CURRENT_SOURCE_DIR}/sharded_linear_test.py"
+            "${PROJECT_BINARY_DIR}" cpu sim-fpga sim-npu sim-dpu sim-asic)
+set_tests_properties(sharded_linear_test PROPERTIES TIMEOUT 90 LABELS "integration;acceptance")
+
+if(TARGET drex_python_scores)
+    add_test(NAME score_tiles_test
+        COMMAND "${drex_sdk_interpreter}" -B "${CMAKE_CURRENT_SOURCE_DIR}/score_tiles_test.py"
+                "${PROJECT_BINARY_DIR}/python")
+    set_tests_properties(score_tiles_test PROPERTIES TIMEOUT 15 LABELS unit)
+endif()
+
+add_test(NAME batch_predict_test
+    COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/batch_predict_test.py"
+            "${PROJECT_BINARY_DIR}" cpu sim-fpga sim-npu sim-dpu sim-asic)
+set_tests_properties(batch_predict_test PROPERTIES TIMEOUT 90 LABELS "integration;acceptance")
+
+add_test(NAME nearest_rows_test
+    COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/nearest_rows_test.py" "${PROJECT_BINARY_DIR}" cpu sim-npu)
+set_tests_properties(nearest_rows_test PROPERTIES TIMEOUT 90 LABELS "integration;acceptance")
+
+add_test(NAME table_commands_test
+    COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/table_commands_test.py" "${PROJECT_BINARY_DIR}")
+set_tests_properties(table_commands_test PROPERTIES TIMEOUT 60 LABELS "integration;acceptance")
+
+add_test(NAME compute_auto_test
+    COMMAND python3 -B -W error::ResourceWarning "${CMAKE_CURRENT_SOURCE_DIR}/compute_auto_test.py"
+            "${PROJECT_BINARY_DIR}" cpu)
+set_tests_properties(compute_auto_test PROPERTIES TIMEOUT 60 LABELS "integration;acceptance")
+
+add_test(NAME compute_affinity_test
+    COMMAND python3 -B -W error::ResourceWarning "${CMAKE_CURRENT_SOURCE_DIR}/compute_affinity_test.py"
+            "${PROJECT_BINARY_DIR}")
+set_tests_properties(compute_affinity_test PROPERTIES TIMEOUT 45 LABELS integration)
+
+add_test(NAME compute_sessions_test
+    COMMAND python3 -B -W error::ResourceWarning "${CMAKE_CURRENT_SOURCE_DIR}/compute_sessions_test.py"
+            "${PROJECT_BINARY_DIR}")
+set_tests_properties(compute_sessions_test PROPERTIES TIMEOUT 60 LABELS "integration;acceptance")
+
+add_test(NAME compute_burst_test
+    COMMAND python3 -B -W error::ResourceWarning "${CMAKE_CURRENT_SOURCE_DIR}/compute_burst_test.py"
+            "${PROJECT_BINARY_DIR}" --reference
+)
+set_tests_properties(compute_burst_test PROPERTIES TIMEOUT 90 LABELS integration)
+
+add_test(NAME compute_reference_pool_test COMMAND drex_client pool --reference --check)
+set_tests_properties(compute_reference_pool_test PROPERTIES TIMEOUT 75 LABELS integration)
+
+add_test(NAME compute_scenario_test COMMAND drex_client pool --reference --demo)
+set_tests_properties(compute_scenario_test PROPERTIES TIMEOUT 75 LABELS "integration;acceptance")
+
+add_test(NAME compute_elastic_test COMMAND drex_client pool --reference --elastic)
+set_tests_properties(compute_elastic_test PROPERTIES TIMEOUT 90 LABELS "integration;acceptance")
+
+add_test(NAME compute_pool_coverage_test
+    COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/compute_pool_coverage_test.py" "$<TARGET_FILE:drex_client>")
+set_tests_properties(compute_pool_coverage_test PROPERTIES TIMEOUT 90 LABELS "integration;acceptance")
+
+add_test(NAME compute_pool_stop_test
+    COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/compute_pool_stop_test.py" "$<TARGET_FILE:drex_client>"
+)
+set_tests_properties(compute_pool_stop_test PROPERTIES TIMEOUT 90 LABELS integration)
+
+add_test(NAME compute_tier_test
+    COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/compute_tier_test.py" "${PROJECT_BINARY_DIR}"
+)
+set_tests_properties(compute_tier_test PROPERTIES TIMEOUT 90 LABELS "integration;acceptance")
 
 add_test(NAME vector_search_test
     COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/vector_search_test.py" "${PROJECT_BINARY_DIR}" cpu
@@ -74,6 +211,64 @@ target_link_libraries(native_executor_test PRIVATE drex_demo_executor
 drex_enable_static_analysis(native_executor_test)
 add_test(NAME native_executor_test COMMAND native_executor_test)
 set_tests_properties(native_executor_test PROPERTIES TIMEOUT 15 LABELS "unit;tsan")
+
+if(DREX_COMPUTE_CUDA_TESTS)
+    set(cuda_tests)
+    foreach(case IN ITEMS compute_sharing compute_retirement compute_drain compute_yield compute_lease compute_priority compute_apply
+                          compute_stream python_compute vector_search compute_interference compute_auto)
+        add_test(NAME ${case}_cuda_test
+            COMMAND python3 -B -W error::ResourceWarning "${CMAKE_CURRENT_SOURCE_DIR}/${case}_test.py"
+                    "${PROJECT_BINARY_DIR}" gpu)
+        list(APPEND cuda_tests ${case}_cuda_test)
+    endforeach()
+    add_test(NAME sharded_index_cuda_test
+        COMMAND python3 -B -W error::ResourceWarning "${CMAKE_CURRENT_SOURCE_DIR}/sharded_index_test.py"
+                "${PROJECT_BINARY_DIR}" cpu gpu sim-fpga sim-npu sim-dpu sim-asic)
+    add_test(NAME compute_pool_cuda_test COMMAND drex_client pool --cuda --reference --check)
+    add_test(NAME compute_fairness_cuda_test
+        COMMAND python3 -B -W error::ResourceWarning "${PROJECT_SOURCE_DIR}/scripts/compute_fairness.py"
+                --build "${PROJECT_BINARY_DIR}" --seconds=0.2 --steps=4 --cuda --json)
+    add_test(NAME compute_pool_fairness_cuda_test
+        COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/compute_pool_fairness_test.py" "$<TARGET_FILE:drex_client>" --cuda)
+    add_test(NAME compute_chain_interference_cuda_test
+        COMMAND python3 -B -W error::ResourceWarning "${CMAKE_CURRENT_SOURCE_DIR}/compute_interference_test.py"
+                "${PROJECT_BINARY_DIR}" gpu --steps=128)
+    add_test(NAME linear_pool_cuda_test
+        COMMAND python3 -B -W error::ResourceWarning "${CMAKE_CURRENT_SOURCE_DIR}/linear_pool_test.py"
+                "${PROJECT_BINARY_DIR}" cpu gpu sim-fpga sim-npu sim-dpu sim-asic)
+    add_test(NAME sharded_linear_cuda_test
+        COMMAND python3 -B -W error::ResourceWarning "${CMAKE_CURRENT_SOURCE_DIR}/sharded_linear_test.py"
+                "${PROJECT_BINARY_DIR}" cpu gpu sim-fpga sim-npu sim-dpu sim-asic)
+    list(APPEND cuda_tests sharded_linear_cuda_test)
+    add_test(NAME batch_predict_cuda_test
+        COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/batch_predict_test.py"
+                "${PROJECT_BINARY_DIR}" cpu gpu sim-fpga sim-npu sim-dpu sim-asic)
+    add_test(NAME nearest_rows_cuda_test
+        COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/nearest_rows_test.py"
+                "${PROJECT_BINARY_DIR}" cpu gpu sim-fpga sim-npu sim-dpu sim-asic)
+    list(APPEND cuda_tests compute_fairness_cuda_test linear_pool_cuda_test batch_predict_cuda_test nearest_rows_cuda_test)
+    list(APPEND cuda_tests compute_pool_fairness_cuda_test compute_chain_interference_cuda_test)
+    add_test(NAME compute_device_cuda_test
+        COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/compute_cuda_device_test.py" "${PROJECT_BINARY_DIR}")
+    add_test(NAME compute_burst_cuda_test
+        COMMAND python3 -B -W error::ResourceWarning "${CMAKE_CURRENT_SOURCE_DIR}/compute_burst_test.py"
+                "${PROJECT_BINARY_DIR}" --cuda --reference)
+    add_test(NAME compute_scenario_cuda_test COMMAND drex_client pool --cuda --reference --demo)
+    add_test(NAME compute_elastic_cuda_test COMMAND drex_client pool --cuda --reference --elastic)
+    add_test(NAME compute_pool_coverage_cuda_test
+        COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/compute_pool_coverage_test.py" "$<TARGET_FILE:drex_client>" --cuda)
+    list(APPEND cuda_tests compute_elastic_cuda_test compute_pool_coverage_cuda_test)
+    add_test(NAME pool_demo_cuda_test COMMAND drex_client demo --cuda --seconds 3 --plain)
+    add_test(NAME pool_uneven_cuda_test COMMAND drex_client demo --cuda --uneven --seconds 3 --plain)
+    set_tests_properties(${cuda_tests} sharded_index_cuda_test compute_pool_cuda_test compute_burst_cuda_test
+        compute_scenario_cuda_test pool_demo_cuda_test pool_uneven_cuda_test compute_device_cuda_test
+        PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE LABELS "integration;cuda;hardware")
+endif()
+
+# All tests in this section exercise primitive sessions or native scheduling.
+add_test(NAME compute_coverage_test
+    COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/compute_coverage_test.py")
+set_tests_properties(compute_coverage_test PROPERTIES TIMEOUT 15 LABELS "unit;acceptance")
 
 get_property(compute_tests DIRECTORY PROPERTY TESTS)
 set_property(TEST ${compute_tests} APPEND PROPERTY LABELS compute)

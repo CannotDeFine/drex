@@ -122,6 +122,10 @@ The legacy drex-client entrypoint accepts the same commands.
 
 Daily use:
   drex demo [--cuda] [--uneven] [--seconds 3]  (private three-node sharing demo)
+  drex pool [--cuda] [--reference] [--check|--coverage|--demo|--elastic|--fairness]
+  drex probe NODE... [--device DEVICE] [--fairness] [--output=json]  (verify named idle compute Agents)
+  drex predict MODEL.json [--device cpu] [--burst auto|--shard]  (CSV features on stdin, scores on stdout)
+  drex nearest BANK.csv --features COL... [-k N]  (CSV queries on stdin, matches on stdout)
   drex compute DEVICE [--weight=N]  (run the remote matrix example)
   drex matmul DEVICE M K N [--weight=N]  (read M x K then K x N floats from stdin)
   drex apply DEVICE M K N [--weight=N] [--steps=N] [--prepare] [--timings]  (read K x N once, then M x K blocks)
@@ -306,6 +310,15 @@ const char *PythonTool(std::string_view command) {
     if (command == "demo") {
         return "share_demo.py";
     }
+    if (command == "pool") {
+        return "compute_pool.py";
+    }
+    if (command == "probe") {
+        return "compute_probe.py";
+    }
+    if (command == "predict" || command == "nearest") {
+        return "compute_tables.py";
+    }
     return nullptr;
 }
 
@@ -320,11 +333,26 @@ int main(int argc, char **argv) {
             std::cerr << "cannot locate the DReX installation\n";
             return 1;
         }
+        if (std::string_view(argv[1]) != "demo" && std::string_view(argv[1]) != "pool" &&
+            EnvironmentValue("DREX_CONTROLLER_ADDRESS").empty()) {
+            // The Python tools read the environment, not the saved user
+            // configuration. Private demo pools never use either.
+            const auto saved = drex::client::ResolveClientController(ConfigOptions());
+            if (!saved.ok()) {
+                std::cerr << saved.error << '\n';
+                return 1;
+            }
+            if (setenv("DREX_CONTROLLER_ADDRESS", saved.address.c_str(), 1) != 0) {
+                std::cerr << "cannot pass the Controller address to drex " << argv[1] << '\n';
+                return 1;
+            }
+        }
         std::string script = (bin / "drex-tools" / tool).string();
         char python[] = "python3";
         char no_cache[] = "-B";
         std::vector<char *> args{python, no_cache, script.data()};
-        args.insert(args.end(), argv + 2, argv + argc);
+        const int first = std::string_view(tool) == "compute_tables.py" ? 1 : 2;
+        args.insert(args.end(), argv + first, argv + argc);
         args.push_back(nullptr);
         execvp(python, args.data());
         std::cerr << "drex " << argv[1] << " requires Python 3\n";
