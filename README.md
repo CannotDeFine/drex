@@ -41,6 +41,46 @@ DReX follows a Controller-Agent-Client architecture:
 - Run `drex demo` for a [three-node sharing demo](docs/sharing-demo.md).
   Add `--cuda` to run the primary queue on an actual NVIDIA GPU. Add
   `--uneven` to compare native weighted service with unequal batch costs.
+- Run `drex pool --fairness --cuda` to compare two interactive clients
+  before and after a live weight change. Add `--uneven` for twice the
+  work per batch on A and compare the batch and multiply-accumulate rates.
+- Run `drex pool --cuda --reference --elastic` for a private job that
+  grows from one worker to six, verifies every output and drains back
+  to one. CPU and GPU run natively; `sim-*` workers use CPU references.
+- Run `drex pool --cuda --reference --demo` for a [six-target exercise](docs/compute.md#exercise-a-private-pool).
+  Search resident data, reweight two sessions, and watch a waiting client
+  take the canceled client's slot. Four targets are CPU reference implementations.
+  Use `drex pool --cuda --reference --coverage` to check model and tier
+  coverage with verified workloads. See [compute acceptance](docs/compute-acceptance.md)
+  for repeatable CPU and CUDA suites and physical hardware gaps.
+- With an idle compute Agent in a trusted pool, use
+  [`drex probe NODE`](docs/compute-provider.md#check-a-registered-agent)
+  to verify products, ranking, timing and release on that exact node.
+  Name several idle Agents in one command to check them in sequence
+  and summarize six-kind coverage, e.g. `drex probe cpu-1 gpu-2`.
+  On an approved test node, `drex probe gpu-2 --fairness` measures
+  two competing jobs on the existing Agent.
+- Use `drex capacity` for device tiers, available shares and pending demand.
+  `drex sessions --follow` shows just the live compute jobs and their IDs.
+  `drex compute auto` tries available native devices without queueing.
+  Give interactive compute sessions a higher `--priority` when waiting;
+  set `--weight` for the relative service share once running.
+- Pause new sessions for [maintenance](docs/client.md#compute-node-maintenance)
+  with `drex drain NODE --follow` and restore admission with `drex resume NODE`.
+- [Remote compute prototype](docs/compute.md) with a C++ device API, CPU
+  streaming and optional GPU sharing. Use `drex pool --cuda --reference --check`
+  for two hardware and four explicitly simulated targets. The SDK uses CPU
+  and optional cuBLAS backends. Run `python3 scripts/compute_demo.py cpu`
+  after the standard build. No workspace or executable upload is needed.
+- Use `drex predict` to [apply a local model](docs/python-compute.md#apply-a-local-model-to-a-table)
+  or `drex nearest` to [match CSV rows](docs/python-compute.md#match-rows-from-two-local-tables).
+  Both use the built-in [Python SDK](docs/python-compute.md).
+  [Fit a small classifier](docs/python-compute.md#fit-a-classifier-from-your-own-rows)
+  from a labeled CSV locally, then rank its outputs on the pool.
+  Only selected numerical inputs go to the compute pool. The model example
+  can [borrow idle native devices](docs/python-compute.md#discover-idle-native-workers)
+  with `--burst auto`. For classifiers, [return just the top labels](docs/python-compute.md#return-just-the-highest-scores)
+  with `drex predict MODEL.json --top 3`.
 - A versioned resource model for CPU, GPU, NPU, FPGA, DPU, ASIC, custom
   accelerators, and heterogeneous network channels.
 - Multi-node inventory, health tracking, admission control, placement, leases,
@@ -72,9 +112,10 @@ the heterogeneous control-plane model with deterministic tests.
 | --- | --- |
 | Heterogeneous control plane | Implemented for six built-in compute kinds, custom resources, and network channels |
 | Multi-node CPU execution | Implemented with cgroup v2 enforcement and repeatable acceptance coverage |
+| Primitive compute sessions | Native CPU and cuBLAS execution, weighted sharing, runtime reweighting, and resident vector search across Agents; no XSched required |
 | NVIDIA GPU support | Discovery, Client requests, and opt-in XSched CUDA UP execution implemented; lifecycle and throughput acceptance must be recorded per deployment |
 | XSched integration | Launch-time and runtime weighted, work-conserving XQueue control implemented; GPU isolation remains unavailable and physical validation must be run per deployment |
-| NPU, FPGA, DPU, and ASIC | Control-plane modeling implemented; hardware providers and validation require suitable devices |
+| NPU, FPGA, DPU, and ASIC | Explicit CPU references and a [board provider ABI](docs/compute-provider.md); actual vendor integrations and hardware validation remain open |
 | Persistence, authentication, and high availability | Planned |
 
 The current runtime is not a hardened multi-tenant production service. It does
@@ -84,6 +125,7 @@ untrusted network.
 
 ## Documentation
 
+- **Everyday commands:** [Submit and watch a task with drex](docs/client.md#everyday-commands)
 - **System design:** [Architecture](docs/architecture.md) and
   [Heterogeneous Resource Requirements](docs/requirements.md)
 - **Public interfaces:** [Controller API](docs/controller-api.md),

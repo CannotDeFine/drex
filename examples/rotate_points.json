@@ -1,0 +1,6 @@
+{
+  "features": ["east", "north"],
+  "outputs": ["x", "y"],
+  "weights": [[0, -1], [1, 0]],
+  "bias": [10, 20]
+}
