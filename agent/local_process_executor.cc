@@ -583,22 +583,26 @@ class LocalProcessExecutor::Impl {
             return CommandExecutionResult::Applied(
                 "allocation has no local process");
         }
-        if (process->second.task_id != cancellation.task_id() ||
-            process->second.lease_generation != cancellation.lease_generation()) {
+        const auto matches = [&cancellation](const ChildProcess &child) {
+            return child.task_id == cancellation.task_id() &&
+                   child.lease_generation == cancellation.lease_generation();
+        };
+        if (!matches(process->second)) {
             return CommandExecutionResult::Rejected(
                 "cancellation does not match the local allocation process");
         }
+        // ReapLoop only finishes a child after successful isolation cleanup.
+        // It can evict that record before we wake, so look up the original
+        // child under the lock on every check and ignore any replacement.
+        const auto cleaned_up = [this, &cancellation, &matches, pid = process->second.pid] {
+            const auto current = processes_.find(cancellation.allocation_id());
+            return current == processes_.end() || current->second.pid != pid ||
+                   !matches(current->second) || current->second.finished;
+        };
         if (!process->second.running) {
-            if (!process->second.finished &&
-                !exited_.wait_for(lock, options_.termination_grace,
-                                  [&process]() { return process->second.finished; })) {
+            if (!exited_.wait_for(lock, options_.termination_grace, cleaned_up)) {
                 return CommandExecutionResult::Rejected(
                     "allocation process exited but its cgroup is not clean");
-            }
-            if (!process->second.isolation_error.empty()) {
-                return CommandExecutionResult::Rejected(
-                    "task isolation cleanup failed: " +
-                    process->second.isolation_error);
             }
             return CommandExecutionResult::Applied(
                 "allocation process is already stopped");
@@ -609,28 +613,24 @@ class LocalProcessExecutor::Impl {
                 "failed to signal the workload process group");
         }
         wakeup_.notify_all();
-        if (!exited_.wait_for(lock, options_.termination_grace,
-                              [&process]() { return process->second.finished; })) {
+        if (!exited_.wait_for(lock, options_.termination_grace, cleaned_up)) {
+            // The final predicate check found the same unfinished child, and
+            // we still hold the lock through both kill operations.
+            const auto &child = processes_.at(cancellation.allocation_id());
             std::string isolation_error;
-            if (process->second.isolation && !process->second.isolation->Kill(&isolation_error)) {
+            if (child.isolation && !child.isolation->Kill(&isolation_error)) {
                 return CommandExecutionResult::Rejected(
                     "failed to kill the workload cgroup: " + isolation_error);
             }
-            if (!SignalProcessGroup(process->second.pid, SIGKILL)) {
+            if (!SignalProcessGroup(child.pid, SIGKILL)) {
                 return CommandExecutionResult::Rejected(
                     "failed to kill the workload process group");
             }
             wakeup_.notify_all();
-            if (!exited_.wait_for(lock, options_.termination_grace,
-                                  [&process]() { return process->second.finished; })) {
+            if (!exited_.wait_for(lock, options_.termination_grace, cleaned_up)) {
                 return CommandExecutionResult::Rejected(
                     "workload cgroup did not stop and clean up after SIGKILL");
             }
-        }
-        if (!process->second.isolation_error.empty()) {
-            return CommandExecutionResult::Rejected(
-                "task isolation cleanup failed: " +
-                process->second.isolation_error);
         }
         return CommandExecutionResult::Applied("workload process group stopped");
     }
