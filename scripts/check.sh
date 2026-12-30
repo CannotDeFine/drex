@@ -132,12 +132,14 @@ check_commit_range() {
     message_file="$(mktemp /tmp/drex-commit-message.XXXXXX)"
     trap 'rm -f "$message_file"' RETURN
 
+    # A pull request is checked out as a generated merge commit whose subject
+    # holds two full hashes. Only authored commits follow the message policy.
     local count=0
     while IFS= read -r commit; do
         git show --quiet --format=%B "$commit" >"$message_file"
         ./scripts/check_commit_message.sh "$message_file"
         count=$((count + 1))
-    done < <(git rev-list --reverse "${base}..HEAD")
+    done < <(git rev-list --reverse --no-merges "${base}..HEAD")
     echo "commit policy: $count commit(s) passed"
 }
 
