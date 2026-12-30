@@ -189,7 +189,7 @@ bool RunAgent(const sigset_t &signals) {
     }
 
     drex::agent::InventoryCollectionResult inventory = collector.Collect();
-    if (!inventory.ok()) {
+    if (!inventory.ok() || !inventory.node) {
         std::cerr << "failed to collect node inventory: " << inventory.error << '\n';
         return false;
     }

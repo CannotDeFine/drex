@@ -108,7 +108,7 @@ bool TestLeaseRenewalStep() {
     TaskLeaseRuntime runtime(client, tracker, options);
 
     const auto renewed = runtime.Step();
-    bool ok = Expect(renewed.call.ok() && renewed.attempted_leases == 1 &&
+    bool ok = Expect(renewed.call.ok() && renewed.active_leases == 2 && renewed.attempted_leases == 1 &&
                          renewed.renewed_leases == 1,
                      "only a lease inside the renewal window should renew");
     ok &= Expect(client.requests.size() == 1 &&
@@ -124,7 +124,7 @@ bool TestLeaseRenewalStep() {
                                   10006, "retry renewal later"),
                               0, 0ms});
     const auto failed = runtime.Step();
-    ok &= Expect(!failed.call.ok() && failed.attempted_leases == 1 &&
+    ok &= Expect(!failed.call.ok() && failed.active_leases == 2 && failed.attempted_leases == 1 &&
                      failed.renewed_leases == 0 && tracker.applied.size() == 1,
                  "failed renewal must leave the local deadline unchanged for retry");
     return ok;

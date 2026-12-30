@@ -437,7 +437,8 @@ bool TestValidatedTransparentCudaLaunchPreparation() {
     NodeAllocationValidator validator(MakeInventory());
     const auto validation = validator.Validate(MakeAllocation(), 1'000);
     if (!Expect(validation.ok(), "valid Controller allocation should pass node and lease validation: " +
-                                     validation.error)) {
+                                     validation.error) ||
+        !validation.request) {
         return false;
     }
 
@@ -466,13 +467,15 @@ bool TestValidatedTransparentCudaLaunchPreparation() {
                  "UP capabilities should disclose weighted queue control without hardware isolation");
     ok &= Expect(probe->calls() == 1,
                  "launch preparation should consume cached readiness without probing XSched");
+    const auto &prepared = result.launch_config();
     if (!Expect(result.ok(),
                 "validated GPU allocation should prepare an XSched launch: " +
-                    result.error())) {
+                    result.error()) ||
+        !prepared) {
         return false;
     }
 
-    const auto &launch = *result.launch_config();
+    const auto &launch = *prepared;
     ok &= Expect(launch.environment.at("XSCHED_SCHEDULER") == "GLB",
                  "node-server mode should select the node-local XSched server");
     ok &= Expect(launch.environment.at("XSCHED_AUTO_XQUEUE") == "ON",
@@ -501,12 +504,14 @@ bool TestValidatedTransparentCudaLaunchPreparation() {
     const auto mixed_validation = validator.Validate(mixed_allocation, 1'000);
     if (!Expect(mixed_validation.ok(),
                 "mixed CPU and GPU allocation should pass node validation: " +
-                    mixed_validation.error)) {
+                    mixed_validation.error) ||
+        !mixed_validation.request) {
         return false;
     }
     const auto mixed_result = backend->Prepare(*mixed_validation.request);
-    ok &= Expect(mixed_result.ok() &&
-                     mixed_result.launch_config()->environment.at(
+    const auto &mixed_config = mixed_result.launch_config();
+    ok &= Expect(mixed_result.ok() && mixed_config &&
+                     mixed_config->environment.at(
                          "CUDA_VISIBLE_DEVICES") == "GPU-a",
                  "CUDA backend should ignore CPU compute descriptors in a mixed allocation");
 
@@ -523,7 +528,7 @@ bool TestValidatedTransparentCudaLaunchPreparation() {
     gpu_b->set_resource_id("gpu:GPU-b");
     const auto multi_gpu_validation =
         multi_gpu_validator.Validate(multi_gpu_allocation, 1'000);
-    ok &= Expect(multi_gpu_validation.ok() &&
+    ok &= Expect(multi_gpu_validation.ok() && multi_gpu_validation.request &&
                      !backend->Prepare(*multi_gpu_validation.request).ok(),
                  "node-global UP should reject a multi-GPU allocation rather than misstate per-device shares");
 
@@ -725,7 +730,7 @@ bool TestBackendFailsClosedWithoutXschedRuntime() {
     NodeAllocationValidator validator(MakeInventory());
     const auto gpu = validator.Validate(MakeAllocation(), 1'000);
     const auto cpu = validator.Validate(MakeAllocation(api::COMPUTE_KIND_CPU), 1'000);
-    if (!gpu.ok() || !cpu.ok()) {
+    if (!gpu.ok() || !cpu.ok() || !gpu.request || !cpu.request) {
         return Expect(false, "test allocations should pass generic node validation");
     }
 
