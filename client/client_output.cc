@@ -656,6 +656,27 @@ bool PrintTaskDetails(const api::TaskRecord &task, const ClientTableOptions &opt
 
 } // namespace
 
+std::string TaskProgress(const api::TaskRecord &task) {
+    std::ostringstream line;
+    line << task.spec().task_id() << "  "
+         << LowerEnumName(api::TaskState_Name(task.state()), "TASK_STATE_");
+    if (task.has_allocation()) {
+        line << "  " << TaskNode(task);
+    }
+    const std::string shares = TaskComputeShares(task);
+    if (!shares.empty()) {
+        line << "  " << shares;
+    }
+    if (task.has_compute_share_update()) {
+        const auto &update = task.compute_share_update();
+        line << "  " << LowerEnumName(api::TaskComputeShareUpdateState_Name(update.state()),
+                                      "TASK_COMPUTE_SHARE_UPDATE_STATE_")
+             << ' ' << update.previous_utilization_percent() << "→" << update.target_utilization_percent()
+             << "  r" << update.revision();
+    }
+    return diagnostics::FormatValue(line.str(), 1024);
+}
+
 bool PrintNodesTable(const api::ListNodesResponse &response,
                      const ClientTableOptions &options, std::ostream &output,
                      std::string *error) {

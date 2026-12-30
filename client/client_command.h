@@ -41,6 +41,7 @@ struct ClientCommand {
     bool rich_output{false};
     bool details{false};
     std::size_t terminal_columns{100};
+    bool follow{false};
     std::chrono::milliseconds poll_interval{500};
     std::chrono::milliseconds wait_timeout{60'000};
 };
@@ -57,6 +58,11 @@ struct ClientCommandInput {
     // Automatic: one core for CPU tasks, no host reservation for GPU tasks.
     std::int64_t cpu_core_count{-1};
     std::int64_t cpu_utilization_percent{0};
+    bool follow{false};
+    std::string directory;
+    std::string memory;
+    std::optional<std::int64_t> gpu;
+    std::optional<std::int64_t> dpu;
     std::uint64_t memory_bytes{0};
     std::int64_t gpu_count{0};
     std::string gpu_profile;
@@ -93,7 +99,7 @@ enum class ClientExitCode : std::uint8_t {
 // Pure validation/normalization without RPCs. Executable and working-directory
 // paths remain Agent-host paths; this function must not resolve them locally.
 [[nodiscard]] ClientCommandParseResult ParseClientCommand(
-    const ClientCommandInput &input);
+    ClientCommandInput input);
 // Execute through the supplied Controller API, writing data to output and
 // diagnostics to error. Wait commands poll until terminal state or timeout;
 // a local timeout does not cancel the remote task.

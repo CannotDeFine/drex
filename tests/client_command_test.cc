@@ -110,6 +110,195 @@ class FakeControllerClient final : public ControllerClient {
     std::deque<TaskCallResult> get_results;
 };
 
+bool TestDailyCommands() {
+    ClientCommandInput input;
+    input.positional_arguments = {"run", "/usr/bin/worker", "--gpu=internal", "one argument"};
+    input.directory = "/work";
+    const auto cpu = ParseClientCommand(input);
+    if (!cpu.command) {
+        return Expect(false, "run should require just a directory and program");
+    }
+    const auto &task = cpu.command->submit_request.task();
+    bool ok = Expect(task.task_id().find("job-") == 0 && task.task_id().size() == 20 &&
+                         task.process().working_directory() == "/work" &&
+                         task.process().argv_size() == 3 && task.process().argv(1) == "--gpu=internal" &&
+                         task.process().argv(2) == "one argument" &&
+                         task.resources().cpu_core_count() == 1 && task.resources().memory_bytes() == (512ULL << 20) &&
+                         task.resources().compute_resources().empty(),
+                     "run should keep argv intact and fill CPU defaults and a visible ID");
+    input.task_id = "fg";
+    input.dpu = 2;
+    const auto dpu = ParseClientCommand(input);
+    ok &= Expect(dpu.command && dpu.command->submit_request.task().resources().compute_resources_size() == 1 &&
+                     dpu.command->submit_request.task().resources().compute_resources(0).kind() == api::COMPUTE_KIND_DPU &&
+                     dpu.command->submit_request.task().resources().compute_resources(0).utilization_percent() == 2,
+                 "run must translate the DPU weight");
+    input.dpu = 0;
+    ok &= Expect(!ParseClientCommand(input).ok(), "DPU weight must be positive");
+    input.dpu = 2;
+    input.gpu = 40;
+    ok &= Expect(!ParseClientCommand(input).ok(), "cannot request both a DPU and GPU");
+    input.dpu.reset();
+    input.memory = "2G";
+    input.gpu_profile = "gpu-medium";
+    const auto gpu = ParseClientCommand(input);
+    if (!gpu.command) {
+        return Expect(false, "run should accept a GPU share and memory size");
+    }
+    const auto &request = gpu.command->submit_request.task();
+    ok &= Expect(request.task_id() == "fg" && request.resources().memory_bytes() == (2ULL << 30) &&
+                     request.resources().compute_resources_size() == 1 &&
+                     request.resources().compute_resources(0).profile() == "gpu-medium" &&
+                     request.resources().compute_resources(0).utilization_percent() == 40,
+                 "run should use the same GPU request as submit");
+    for (const auto *invalid : {"0M", "-1G", "1GB", "2", "18446744073709551615G"}) {
+        input.memory = invalid;
+        ok &= Expect(!ParseClientCommand(input).ok(), "invalid or overflowing memory must fail locally");
+    }
+    input.memory = "64M";
+    input.gpu = 101;
+    ok &= Expect(!ParseClientCommand(input).ok(), "invalid share must fail locally");
+    input.gpu = 50;
+    input.gpu_count = 1;
+    ok &= Expect(!ParseClientCommand(input).ok(), "conflicting GPU options must fail locally");
+
+    input = {};
+    input.positional_arguments = {"status"};
+    const auto overview = ParseClientCommand(input);
+    ok &= Expect(overview.command && overview.command->kind == ClientCommandKind::kStatus,
+                 "status should show the pool overview");
+    input.positional_arguments = {"status", "fg"};
+    const auto get = ParseClientCommand(input);
+    ok &= Expect(get.command && get.command->kind == ClientCommandKind::kGet && get.command->task_id == "fg",
+                 "status ID should look up one task");
+    input.positional_arguments = {"watch", "fg"};
+    const auto watch = ParseClientCommand(input);
+    ok &= Expect(watch.command && watch.command->kind == ClientCommandKind::kWait && watch.command->follow,
+                 "watch should enable progress output");
+    input.positional_arguments = {"share", "fg", "60"};
+    const auto share = ParseClientCommand(input);
+    ok &= Expect(share.command && share.command->share_request.task_id() == "fg" &&
+                     share.command->share_request.utilization_percent() == 60,
+                 "share should accept positional ID and weight");
+    input.positional_arguments = {"cancel", "fg"};
+    input.task_id = "bg";
+    ok &= Expect(!ParseClientCommand(input).ok(), "ambiguous task IDs must fail before cancellation");
+    return ok;
+}
+
+bool TestFollowSubmission() {
+    ClientCommandInput input;
+    input.positional_arguments = {"run", "/usr/bin/worker"};
+    input.directory = "/work";
+    input.gpu = 40;
+    input.poll_interval_ms = 1;
+    input.follow = true;
+    const auto parsed = ParseClientCommand(input);
+    if (!parsed.command) {
+        return Expect(false, "run --follow should parse");
+    }
+    const auto &id = parsed.command->submit_request.task().task_id();
+    FakeControllerClient client;
+    client.submit_result = TaskResult(id, api::TASK_STATE_PENDING);
+    auto running = TaskResult(id, api::TASK_STATE_RUNNING);
+    auto *allocation = running.task.mutable_allocation();
+    allocation->set_node_id("node-a");
+    auto *gpu = allocation->add_compute_resources();
+    gpu->set_kind(api::COMPUTE_KIND_GPU);
+    gpu->set_utilization_percent(40);
+    client.get_results.push_back(running);
+    allocation->mutable_lease()->set_remaining_duration_ms(1900);
+    client.get_results.push_back(running);
+    auto *update = running.task.mutable_compute_share_update();
+    update->set_state(api::TASK_COMPUTE_SHARE_UPDATE_STATE_PENDING);
+    update->set_target_utilization_percent(60);
+    client.get_results.push_back(running);
+    update->set_state(api::TASK_COMPUTE_SHARE_UPDATE_STATE_APPLIED);
+    running.task.mutable_allocation()->mutable_compute_resources(0)->set_utilization_percent(60);
+    client.get_results.push_back(running);
+    client.get_results.push_back(TaskResult(id, api::TASK_STATE_SUCCEEDED));
+    std::ostringstream output;
+    std::ostringstream error;
+    const auto exit = RunClientCommand(client, *parsed.command, output, error);
+    const auto progress = error.str();
+    return Expect(exit == ClientExitCode::kSuccess && client.submit_calls == 1 && client.last_task_id == id &&
+                      progress.find(id) != std::string::npos && progress.find("node-a") != std::string::npos &&
+                      progress.find("GPU=40/100") != std::string::npos && progress.find("GPU=60/100") != std::string::npos &&
+                      progress.find("applied") != std::string::npos &&
+                      progress.find("task_compute_share_update_state_") == std::string::npos &&
+                      std::count(progress.begin(), progress.end(), '\n') == 4 &&
+                      output.str().find("TASK_STATE_SUCCEEDED") != std::string::npos &&
+                      output.str().find("TASK_STATE_RUNNING") == std::string::npos,
+                  "follow should submit once, skip lease-only changes and preserve final JSON");
+}
+
+bool TestFollowShare() {
+    ClientCommandInput input;
+    input.positional_arguments = {"share", "session", "25"};
+    input.follow = true;
+    input.poll_interval_ms = 1;
+    input.wait_timeout_ms = 100;
+    auto parsed = ParseClientCommand(input);
+    if (!parsed.command || !parsed.command->follow) {
+        return Expect(false, "share --follow should accept a positional target");
+    }
+    input.poll_interval_ms = 0;
+    bool ok = Expect(!ParseClientCommand(input).ok(), "share --follow must validate polling");
+    auto pending = TaskResult("session", api::TASK_STATE_RUNNING);
+    pending.task.mutable_allocation()->set_allocation_id("owner");
+    auto *update = pending.task.mutable_compute_share_update();
+    update->set_revision(7);
+    update->set_allocation_id("owner");
+    update->set_resource_id("cpu-0");
+    update->set_target_utilization_percent(25);
+    update->set_state(api::TASK_COMPUTE_SHARE_UPDATE_STATE_PENDING);
+    auto applied = pending;
+    applied.task.mutable_compute_share_update()->set_state(api::TASK_COMPUTE_SHARE_UPDATE_STATE_APPLIED);
+    auto *resource = applied.task.mutable_allocation()->add_compute_resources();
+    resource->set_resource_id("cpu-0");
+    resource->set_utilization_percent(25);
+    FakeControllerClient client;
+    client.share_result = pending;
+    client.get_results.push_back(pending);
+    client.get_results.push_back(applied);
+    std::ostringstream output;
+    std::ostringstream error;
+    const auto run = [&] {
+        output.str("");
+        error.str("");
+        return RunClientCommand(client, *parsed.command, output, error);
+    };
+    ok &= Expect(run() == ClientExitCode::kSuccess && client.share_calls == 1 && client.get_calls == 2 &&
+                     output.str().find("STATE_APPLIED") != std::string::npos &&
+                     output.str().find("STATE_PENDING") == std::string::npos,
+                 "wait should observe one revision, never resubmit or print intermediate JSON");
+    auto other = applied;
+    other.task.mutable_allocation()->mutable_compute_resources(0)->set_utilization_percent(60);
+    client.get_results.push_back(other);
+    ok &= Expect(run() == ClientExitCode::kTaskUnsuccessful, "applied weight must appear in the active allocation");
+    other = applied;
+    other.task.mutable_compute_share_update()->set_revision(8);
+    client.get_results.push_back(other);
+    ok &= Expect(run() == ClientExitCode::kTaskUnsuccessful, "same weight on a later revision is not confirmation");
+    other = applied;
+    other.task.mutable_allocation()->set_allocation_id("replacement");
+    client.get_results.push_back(other);
+    ok &= Expect(run() == ClientExitCode::kTaskUnsuccessful, "a replacement cannot acknowledge the update");
+    other = pending;
+    other.task.mutable_compute_share_update()->set_state(api::TASK_COMPUTE_SHARE_UPDATE_STATE_REJECTED);
+    client.get_results.push_back(other);
+    ok &= Expect(run() == ClientExitCode::kTaskUnsuccessful, "rejection must not appear successful");
+    client.fallback_get_result = pending;
+    parsed.command->wait_timeout = std::chrono::milliseconds(2);
+    ok &= Expect(run() == ClientExitCode::kWaitTimeout && output.str().empty() &&
+                     error.str().find("revision 7") != std::string::npos && client.cancel_calls == 0,
+                 "timeout must identify the pending revision and leave ownership alone");
+    client.share_result = applied;
+    const auto calls = client.get_calls;
+    ok &= Expect(run() == ClientExitCode::kSuccess && client.get_calls == calls, "already applied returns immediately");
+    return ok;
+}
+
 bool TestRuntimeShareCommand() {
     ClientCommandInput input;
     input.positional_arguments = {"share"};
@@ -120,7 +309,7 @@ bool TestRuntimeShareCommand() {
     input.output_format = "table";
     const auto parsed = ParseClientCommand(input);
     bool ok = Expect(parsed.ok(), "valid share command should parse");
-    if (!parsed.ok()) {
+    if (!parsed.command) {
         return false;
     }
     ok &= Expect(
@@ -147,7 +336,7 @@ bool TestRuntimeShareCommand() {
             client.share_calls == 1 &&
             client.last_share_request.utilization_percent() == 65 &&
             output.str().find("share update") != std::string::npos &&
-            output.str().find("pending") != std::string::npos,
+            output.str().find("r5 pending") != std::string::npos,
         "share should invoke the Controller and expose pending convergence");
 
     input.compute_share = 0;
@@ -169,7 +358,7 @@ bool TestSubmitParsingAndExecution() {
 
     const auto parsed = ParseClientCommand(input);
     bool ok = Expect(parsed.ok(), "valid submit command should parse");
-    if (!parsed.ok()) {
+    if (!parsed.command) {
         return false;
     }
     const auto &request = parsed.command->submit_request;
@@ -231,7 +420,7 @@ bool TestGpuSubmitParsing() {
     ClientCommandInput input = MakeGpuSubmitInput();
     const auto parsed = ParseClientCommand(input);
     bool ok = Expect(parsed.ok(), "valid GPU submit should parse");
-    if (!parsed.ok()) {
+    if (!parsed.command) {
         return false;
     }
     const auto &resources =
@@ -270,7 +459,7 @@ bool TestGpuSubmitParsing() {
     ok &= Expect(!ParseClientCommand(input).ok(), "GPU-only requests cannot specify a host CPU utilization");
     input.cpu_utilization_percent = 0;
     const auto gpu_only = ParseClientCommand(input);
-    ok &= Expect(gpu_only.ok() && gpu_only.command->submit_request.task().resources().cpu_core_count() == 0 &&
+    ok &= Expect(gpu_only.command && gpu_only.command->submit_request.task().resources().cpu_core_count() == 0 &&
                      gpu_only.command->submit_request.task().resources().memory_bytes() == 0,
                  "GPU submit should default to no host resource reservation");
     input.memory_bytes = 1024;
@@ -380,6 +569,9 @@ bool TestPoolStatusCommands() {
     tasks_input.page_size = 9;
     tasks_input.page_token = "task-page";
     const auto tasks = ParseClientCommand(tasks_input);
+    if (!nodes.command || !tasks.command) {
+        return Expect(false, "nodes and tasks should parse");
+    }
     bool ok = Expect(nodes.ok() && tasks.ok() &&
                          nodes.command->kind == ClientCommandKind::kNodes &&
                          tasks.command->kind == ClientCommandKind::kTasks &&
@@ -390,9 +582,6 @@ bool TestPoolStatusCommands() {
                              ClientOutputFormat::kJson &&
                          !tasks.command->rich_output,
                      "pool status commands should preserve their output format");
-    if (!nodes.ok() || !tasks.ok()) {
-        return false;
-    }
 
     FakeControllerClient client;
     auto *node = client.node_list_result.response.add_nodes();
@@ -669,15 +858,15 @@ bool TestShortCommandsAndOverview() {
         input.positional_arguments = {name, "short-id"};
         input.compute_share = 25;
         auto parsed = ParseClientCommand(input);
-        ok &= Expect(parsed.ok() && parsed.command->task_id == "short-id",
+        ok &= Expect(parsed.command && parsed.command->task_id == "short-id",
                      "lookup operations should accept a positional task ID");
         if (name == "share") {
-            ok &= Expect(parsed.ok() &&
+            ok &= Expect(parsed.command &&
                              parsed.command->share_request.task_id() == "short-id",
                          "share should send the positional ID");
         }
         if (name == "get") {
-            ok &= Expect(parsed.ok() && parsed.command->details,
+            ok &= Expect(parsed.command && parsed.command->details,
                          "get should expand task details");
         }
         input.task_id = "short-id";
@@ -697,7 +886,7 @@ bool TestShortCommandsAndOverview() {
     input.page_size = 5;
     input.output_format = "table";
     auto parsed = ParseClientCommand(input);
-    if (!Expect(parsed.ok(), "status should parse")) {
+    if (!Expect(parsed.ok(), "status should parse") || !parsed.command) {
         return false;
     }
     FakeControllerClient client;
@@ -954,10 +1143,12 @@ bool TestAdaptiveTableAlignment() {
 } // namespace
 
 int main() {
-    if (TestSubmitParsingAndExecution() && TestGpuSubmitParsing() &&
-        TestRuntimeShareCommand() && TestParsingFailures() &&
+    if (TestDailyCommands() && TestFollowSubmission() &&
+        TestSubmitParsingAndExecution() && TestGpuSubmitParsing() &&
+        TestRuntimeShareCommand() && TestFollowShare() && TestParsingFailures() &&
         TestPoolStatusCommands() && TestDiagnosticTextPresentation() &&
-        TestWideCharacterTableAlignment() && TestLookupCancelAndWait() &&
+        TestWideCharacterTableAlignment() &&
+        TestLookupCancelAndWait() &&
         TestRpcFailure() && TestShortCommandsAndOverview() &&
         TestCompactAndDetailedTables() && TestAdaptiveTableAlignment()) {
         std::cout << "client_command_test: PASS\n";

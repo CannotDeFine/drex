@@ -19,6 +19,9 @@ struct ClientTableOptions {
 // failure through error; presentation helpers never make RPCs or mutate records.
 bool PrintMessage(const google::protobuf::Message &message,
                   std::ostream &output, std::string *error);
+// One bounded, sanitized line for watch and --follow. Lease time is omitted so
+// that callers can print only meaningful changes.
+[[nodiscard]] std::string TaskProgress(const ::drex::control::v1::TaskRecord &task);
 // Render adaptive terminal tables using display columns rather than byte counts.
 // Escape untrusted text, wrap bounded cells, and direct overflow to JSON/details.
 // Terminals too narrow for the headings fail explicitly rather than misaligning.
