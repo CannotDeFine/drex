@@ -24,6 +24,50 @@ service ControllerService {
     rpc ReportTaskState(ReportTaskStateRequest) returns (ReportTaskStateResponse);
     rpc PollNodeCommands(PollNodeCommandsRequest) returns (PollNodeCommandsResponse);
     rpc AckNodeCommand(AckNodeCommandRequest) returns (AckNodeCommandResponse);
+    rpc GetComputePool(GetComputePoolRequest) returns (GetComputePoolResponse);
+    rpc ComputeAdmission(ComputeAdmissionRequest) returns (ComputeAdmissionResponse);
+}
+
+message GetComputePoolRequest {}
+
+// One row per built-in kind and execution mode. The tier counters contain
+// healthy, accepting devices only. Reservations include draining devices.
+message ComputePoolGroup {
+    ComputeKind kind = 1;
+    bool reference = 2;
+    uint64 registered_devices = 3;
+    uint64 ready_low = 4;
+    uint64 ready_medium = 5;
+    uint64 ready_high = 6;
+    uint64 slots = 7;
+    uint64 reserved_slots = 8;
+    uint64 reserved_weight = 9;
+    uint32 max_available_weight = 10;
+    uint64 pending_sessions = 11;
+    uint64 pending_weight = 12;
+    ComputeTier highest_requested_tier = 13;
+    uint32 highest_pending_priority = 14;
+    // Successful primitive batches, including sessions already released
+    // or pruned from task history. Absent on older Controllers.
+    optional uint64 completed_batches_total = 15;
+    // Timings for completed batches, not utilization or wall time. Absent
+    // on earlier Controllers. Counts delimit partial Agent coverage.
+    ComputeServiceTotals service = 16;
+}
+
+message ComputeServiceTotals {
+    uint64 timed_batches = 1;
+    uint64 compute_ns = 2;
+    uint64 contention_samples = 3;
+    uint64 contended_ns = 4;
+}
+
+message GetComputePoolResponse {
+    repeated ComputePoolGroup groups = 1;
+    // Rate samples must belong to one Controller lifetime and advance
+    // in monotonic time. Wall time only identifies the Controller start.
+    optional int64 controller_started_unix_ms = 2;
+    optional uint64 sample_elapsed_ms = 3;
 }
 
 // ErrorCode values are carried by brpc::Controller::ErrorCode(). Keep these
@@ -158,6 +202,9 @@ message NodeDescriptor {
     repeated uint32 cpu_core_ids = 8;
     // Version 1 requires complete per-device runtime status snapshots.
     uint32 execution_model_version = 9;
+    // Dedicated primitive Agents never launch arbitrary processes. Such a
+    // node has one device, so node-wide admission (model 0) is complete.
+    bool compute_sessions_only = 10;
 }
 
 message ComputeResourceStatus {
@@ -183,6 +230,32 @@ message NodeRecord {
     string agent_instance_id = 5;
     string workload_health_error = 6;
     repeated ComputeResourceStatus compute_resources = 7;
+    // Live Controller reservations, not measured device utilization. Older
+    // Controllers omit these records; clients should display unknown, not zero.
+    repeated ComputeReservation compute_reservations = 8;
+    // The compute runtime confirmed it has stopped. Also reported as stale
+    // to keep earlier clients from treating the node as usable.
+    bool compute_retired = 9;
+    // Controller-side drain. Independent of Agent health and admission.
+    bool compute_drain_requested = 10;
+}
+
+message ComputeAdmissionRequest {
+    string node_id = 1;
+    // Omit for a read-only observation. False only releases the operator
+    // hold: it cannot override a stale, stopped or non-accepting Agent.
+    optional bool drain = 2;
+}
+
+message ComputeAdmissionResponse {
+    NodeRecord node = 1;
+    // True iff the Controller has no outstanding reservations on this node.
+    optional bool idle = 2;
+}
+
+message ComputeReservation {
+    string resource_id = 1;
+    ComputeCapacity reserved = 2;
 }
 
 message ComputeRequirement {
@@ -222,6 +295,9 @@ message ProcessSpec {
     repeated string argv = 1;
     map<string, string> environment = 2;
     string working_directory = 3;
+    // Nonempty selects a primitive session instead of a process. Only the
+    // SHA-256 digest of the client's random capability is public.
+    bytes compute_session_digest = 4;
 }
 
 message TaskSpec {
@@ -229,6 +305,15 @@ message TaskSpec {
     string task_id = 1;
     ResourceRequirements resources = 2;
     ProcessSpec process = 3;
+    // Session admission only. 0 is the default; higher values (up to 9)
+    // precede lower ones among live, feasible requests. No preemption.
+    uint32 compute_priority = 4;
+    // Compute acquisition only. Zero retains the 5s default, otherwise
+    // 1..300 seconds. This never changes the running allocation lease.
+    uint32 compute_queue_seconds = 5;
+    // Opportunistic session: admit only onto a currently unreserved
+    // device. Never displace or ask other sessions to yield.
+    bool compute_idle_only = 6;
 }
 
 message ComputeAllocation {
@@ -292,6 +377,21 @@ message TaskRecord {
     string status_message = 4;
     TaskPlacement placement = 5;
     TaskComputeShareUpdate compute_share_update = 6;
+    ComputeProgress compute_progress = 7;
+}
+
+// Cumulative values accepted by the Controller for this session. Not a
+// utilization meter. Bytes count FP32 inputs only, excluding RPC framing.
+message ComputeProgress {
+    uint64 input_bytes = 1;
+    uint64 completed_batches = 2;
+    uint64 slices = 3;
+    uint64 compute_ns = 4;
+    string timer = 5;
+    // Device time when another queue was runnable at dispatch, if measured.
+    optional uint64 contended_ns = 6;
+    // Logical multiply-accumulates; absent for incomplete measurement.
+    optional uint64 macs = 7;
 }
 
 message TaskComputeShareUpdate {
@@ -320,6 +420,9 @@ message HeartbeatRequest {
     uint64 heartbeat_generation = 2;
     string agent_instance_id = 3;
     NodeRuntimeStatus runtime_status = 4;
+    // Last heartbeat of a compute-only instance, after joining all workers.
+    // Must carry a new generation and runtime_status.accepts_tasks=false.
+    bool retire_compute = 5;
 }
 
 message HeartbeatResponse {
@@ -362,6 +465,8 @@ message ListTasksRequest {
     uint32 page_size = 1;
     // Opaque cursor returned by the preceding ListTasks response.
     string page_token = 2;
+    // Filter before pagination: pending or reserved compute sessions only.
+    bool active_compute_only = 3;
 }
 
 message ListTasksResponse {
@@ -369,6 +474,11 @@ message ListTasksResponse {
     // serialized response within its byte budget.
     repeated TaskRecord tasks = 1;
     string next_page_token = 2;
+    // Echo so a filtered client can detect an older Controller.
+    bool active_compute_only = 3;
+    // Present on active compute pages only. Same clock as GetComputePool.
+    optional int64 controller_started_unix_ms = 4;
+    optional uint64 sample_elapsed_ms = 5;
 }
 
 message CancelTaskRequest {
@@ -381,8 +491,8 @@ message CancelTaskResponse {
 
 message UpdateTaskComputeShareRequest {
     string task_id = 1;
-    // Empty selects the task's only non-CPU allocation. A resource ID is
-    // required when the task owns more than one accelerator allocation.
+    // Empty selects the only accelerator or a weighted compute session's
+    // single slot (including CPU). Process CPU reservations are ineligible.
     string resource_id = 2;
     uint32 utilization_percent = 3;
     // Zero disables optimistic-concurrency checking. A nonzero value must

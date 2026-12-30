@@ -1,6 +1,7 @@
 #include "controller/controller_coordinator.h"
 
 #include <cstddef>
+#include <mutex>
 #include <utility>
 
 namespace drex::controller {
@@ -12,13 +13,18 @@ ControllerCoordinator::ControllerCoordinator(ResourceController &controller,
 Status ControllerCoordinator::SubmitTask(
     const TaskSpec &task, std::chrono::milliseconds lease_duration,
     TimePoint now) {
-    Status status = controller_.SubmitTask(task, lease_duration);
+    Status status = controller_.SubmitTask(task, lease_duration, now);
     if (!status.ok() && status.code() != StatusCode::kAlreadyExists) {
         return status;
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<bthread::Mutex> lock(mutex_);
     const auto snapshot = controller_.GetTask(task.task_id);
+    if (snapshot && !snapshot->spec.process.compute_session_digest.empty()) {
+        // Unlike durable process jobs, a compute session has no work to do
+        // without its client. Never dispatch it on a background reconciliation.
+        return status;
+    }
     if (snapshot.has_value() && snapshot->state == TaskState::kPending) {
         TrackPendingLocked(task.task_id);
     }
@@ -27,8 +33,22 @@ Status ControllerCoordinator::SubmitTask(
     return status;
 }
 
+void ControllerCoordinator::TryAcquireCompute(const TaskSnapshot &task, TimePoint now) {
+    if (task.state != TaskState::kPending || task.spec.process.compute_session_digest.empty()) {
+        return;
+    }
+    std::lock_guard<bthread::Mutex> lock(mutex_);
+    const auto allocation = controller_.Allocate(task.spec.task_id, task.lease_duration, now);
+    if (allocation.status.ok()) {
+        const auto assigned = controller_.GetTask(task.spec.task_id);
+        if (assigned && assigned->state == TaskState::kAllocated && !EnqueueAllocationLocked(*assigned)) {
+            TrackPendingLocked(task.spec.task_id);
+        }
+    }
+}
+
 void ControllerCoordinator::Reconcile(TimePoint now) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<bthread::Mutex> lock(mutex_);
     ReconcileLocked(now);
     PruneTerminalHistoryLocked();
 }
@@ -102,7 +122,22 @@ void ControllerCoordinator::ReconcileLocked(TimePoint now) {
 }
 
 void ControllerCoordinator::PruneTerminalHistoryLocked() {
-    controller_.PruneTerminalTasks(command_queue_.ReferencedTaskIds());
+    // A disconnected Agent may never poll again. Do not let a dead
+    // compute lease pin its task or send its cancellation to a replacement.
+    // Snapshot first: never hold the queue lock while reading the pool.
+    auto referenced = command_queue_.PendingReferences();
+    std::set<std::string> ended;
+    for (const auto &[allocation_id, task_id] : referenced.sessions) {
+        const auto task = controller_.GetTask(task_id);
+        if (!task || !task->allocation || task->allocation->allocation_id != allocation_id) {
+            ended.insert(allocation_id);
+        }
+    }
+    if (!ended.empty()) {
+        command_queue_.DiscardEndedSessions(ended);
+        referenced = command_queue_.PendingReferences();
+    }
+    controller_.PruneTerminalTasks(referenced.tasks);
 }
 
 } // namespace drex::controller

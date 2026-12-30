@@ -73,6 +73,9 @@ struct NodeDescriptor {
     std::vector<NetworkChannelDescriptor> network_channels;
     // 0: legacy node-wide admission; 1: independent device admission.
     std::uint32_t execution_model_version{0};
+    // Dedicated primitive-session Agent. Its single device makes legacy
+    // node-wide admission equivalent to per-device admission.
+    bool compute_sessions_only{false};
 };
 
 struct ComputeResourceStatus {

@@ -17,6 +17,7 @@ drex_enable_static_analysis(drex_controller_core)
 add_library(drex::controller_core ALIAS drex_controller_core)
 
 add_library(drex_controller_service
+    compute_relay.cc
     controller_coordinator.cc
     controller_service.cc
     node_command_queue.cc
@@ -29,6 +30,7 @@ target_link_libraries(drex_controller_service
     PUBLIC
         drex::controller_core
         drex_control_v1_proto
+        drex_compute_v1_proto
     PRIVATE
         drex::project_warnings
         ${BRPC_LIB}

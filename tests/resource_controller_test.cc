@@ -2,9 +2,11 @@
 #include "controller/placement_policy.h"
 
 #include "common/control_limits.h"
+#include "compute/shape.h"
 
 #include <algorithm>
 #include <chrono>
+#include <exception>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -17,6 +19,7 @@ namespace {
 using namespace std::chrono_literals;
 using drex::controller::ComputeCapacity;
 using drex::controller::ComputeKind;
+using drex::controller::ComputeProgress;
 using drex::controller::ComputeRequirement;
 using drex::controller::ComputeResourceDescriptor;
 using drex::controller::ComputeTier;
@@ -208,6 +211,705 @@ bool TestCpuUtilizationPlacementAndAccounting() {
     task.memory_bytes = 0;
     ok &= Expect(!controller.SubmitTask(task).ok(), "CPU utilization without a CPU allocation must fail admission");
     return ok;
+}
+
+bool TestPhysicalGpuOwnership() {
+    const auto now = MonotonicClock::now();
+    ResourceController pool;
+    auto owner = MakeGpuNode();
+    owner.compute_resources.front().resource_id = "gpu:GPU-abcd";
+    owner.compute_resources.front().labels["uuid"] = "GPU-abcd";
+    auto other = MakeGpuNode();
+    other.node_id = "second-host";
+    other.compute_sessions_only = true;
+    bool ok = ExpectStatus(pool.RegisterNode(other, "other", 1, now), StatusCode::kInvalidArgument,
+                           "GPU compute slots must advertise physical identity");
+    other.compute_resources.front().labels["uuid"] = "GPU-ABCD";
+    auto duplicate = other;
+    duplicate.compute_resources.push_back(owner.compute_resources.front());
+    ok &= ExpectStatus(pool.RegisterNode(duplicate, "other", 1, now), StatusCode::kInvalidArgument,
+                       "two local names cannot claim the same GPU");
+    ok &= Expect(pool.RegisterNode(owner, kAgentInstance, 1, now).ok() &&
+                     pool.RegisterNode(owner, kAgentInstance, 1, now).ok(),
+                 "same Agent registration must remain idempotent");
+    ok &= ExpectStatus(pool.RegisterNode(other, "other", 1, now), StatusCode::kFailedPrecondition,
+                       "a compute Agent cannot double count a process GPU");
+    ok &= Expect(!pool.GetNode(other.node_id), "failed admission must not leave a node behind");
+    ok &= Expect(pool.SubmitTask(MakeGpuTask("live", 100)).ok() &&
+                     pool.Allocate("live", 30s, now).status.ok(),
+                 "owner should remain usable");
+    ok &= Expect(pool.MarkStaleNodes(now + 10s, 10s) == 1, "owner went offline");
+    ok &= ExpectStatus(pool.RegisterNode(other, "other", 1, now + 10s), StatusCode::kFailedPrecondition,
+                       "a stale owner retains GPU ownership through lease expiry");
+    ok &= Expect(pool.ExpireLeases(now + 30s) == 1 &&
+                     pool.RegisterNode(other, "other", 1, now + 30s).ok(),
+                 "the new Agent can take over once the old lease expires");
+    ok &= Expect(!pool.Heartbeat(owner.node_id, kAgentInstance, 2, now + 31s).ok() &&
+                     !pool.RegisterNode(owner, kAgentInstance, 2, now + 31s).ok(),
+                 "a stale heartbeat or registration cannot undo takeover");
+    owner.compute_resources.front().resource_id = "gpu:GPU-another";
+    owner.compute_resources.front().labels["uuid"] = "GPU-another";
+    ok &= Expect(pool.RegisterNode(owner, kAgentInstance, 2, now + 31s).ok(),
+                 "identical GPU models with distinct UUIDs must be admitted");
+    return ok;
+}
+
+bool StatusContains(const std::optional<drex::controller::TaskSnapshot> &task, const std::string &reason) {
+    return task && task->status_message.find(reason) != std::string::npos;
+}
+
+bool TestActiveQueueLimit() {
+    ResourceController pool;
+    const drex::controller::TimePoint now{};
+    auto task = MakeGpuTask("active", 100);
+    task.compute_queue_seconds = 12;
+    bool ok = Expect(!pool.SubmitTask(task, 30s, now).ok(), "ordinary jobs cannot change the compute queue limit");
+    task.process = {};
+    task.process.compute_session_digest.assign(32, 'q');
+    task.compute_queue_seconds = 301;
+    ok &= Expect(!pool.SubmitTask(task, 30s, now).ok(), "reject waits over 300 seconds");
+    task.compute_queue_seconds = 12;
+    ok &= Expect(pool.SubmitTask(task, 30s, now).ok() &&
+                     !pool.Allocate("active", 30s, now).status.ok(),
+                 "start an extended wait");
+    task.task_id = "orphan";
+    task.compute_queue_seconds = 300;
+    ok &= Expect(pool.SubmitTask(task, 30s, now).ok() &&
+                     !pool.Allocate("orphan", 30s, now).status.ok(),
+                 "queue an inactive client");
+    task.task_id = "brief";
+    task.compute_queue_seconds = 1;
+    ok &= Expect(pool.SubmitTask(task, 30s, now).ok() &&
+                     !pool.Allocate("brief", 30s, now + 999ms).status.ok() &&
+                     pool.ExpireLeases(now + 1s) == 1,
+                 "the shorter absolute deadline wins");
+    ok &= Expect(!pool.Allocate("active", 30s, now + 4s).status.ok() &&
+                     pool.GetTask("orphan").has_value() && pool.ExpireLeases(now + 5s) == 1 &&
+                     StatusContains(pool.GetTask("orphan"), "timed out"),
+                 "observation must not extend an idle request");
+    ok &= Expect(!pool.Allocate("active", 30s, now + 8s).status.ok() &&
+                     !pool.Allocate("active", 30s, now + 11s).status.ok() &&
+                     pool.ExpireLeases(now + 11999ms) == 0 &&
+                     pool.ExpireLeases(now + 12s) == 1 &&
+                     StatusContains(pool.GetTask("active"), "timed out"),
+                 "client retries cannot extend the original queue limit");
+    return ok;
+}
+
+bool TestComputeQueueDeadline() {
+    ResourceController pool;
+    const drex::controller::TimePoint now{};
+    auto task = MakeGpuTask("abandoned", 100);
+    task.process = {};
+    task.process.compute_session_digest.assign(32, 'q');
+    bool ok = Expect(pool.SubmitTask(task, 60s, now).ok(), "queue a compute request");
+    ok &= Expect(!pool.Allocate(task.task_id, 60s, now).status.ok() &&
+                     StatusContains(pool.GetTask(task.task_id), "no ready Agent"),
+                 "explain a missing Agent during the acquisition wait");
+    ok &= Expect(pool.SubmitTask(MakeGpuTask("ordinary", 100), 60s, now).ok(), "queue a process");
+    const auto active = pool.ListTasksPage({}, 1, true);
+    ok &= Expect(active.tasks.size() == 1 && active.tasks.front().spec.task_id == "abandoned" &&
+                     !active.next_task_id,
+                 "an ordinary pending process does not count toward compute pagination");
+    ok &= Expect(pool.ExpireLeases(now + 4999ms) == 0, "queue deadline is not early");
+    auto node = MakeGpuNode();
+    node.compute_sessions_only = true;
+    node.compute_resources.front().resource_id = "gpu:GPU-test";
+    ok &= Expect(pool.RegisterNode(node, kAgentInstance, 1, now + 5s).ok() &&
+                     !pool.Allocate(task.task_id, 60s, now + 5s).status.ok(),
+                 "placement at deadline must fail even before the next sweep");
+    const auto abandoned = pool.GetTask(task.task_id);
+    ok &= Expect(abandoned && abandoned->state == TaskState::kExpired && !abandoned->allocation &&
+                     abandoned->status_message.find("no ready Agent") != std::string::npos,
+                 "a dead queued client never receives capacity");
+    task.task_id = "late";
+    task.compute_resources.front().minimum_tier = ComputeTier::kHigh;
+    ok &= Expect(pool.SubmitTask(task, 60s, now + 6s).ok() &&
+                     !pool.Allocate(task.task_id, 60s, now + 6s).status.ok() &&
+                     pool.ExpireLeases(now + 12s) == 1 &&
+                     StatusContains(pool.GetTask(task.task_id), "minimum tier"),
+                 "maintenance also reaps pending sessions");
+    task.compute_resources.front().minimum_tier.reset();
+    auto batch = task;
+    batch.task_id = "query-batch";
+    batch.compute_resources.front().required_labels["drex.compute.query-batch"] = "columns-f32-v1";
+    ok &= Expect(pool.SubmitTask(batch, 60s, now + 12s).ok() &&
+                     !pool.Allocate(batch.task_id, 60s, now + 12s).status.ok() &&
+                     StatusContains(pool.GetTask(batch.task_id), "drex.compute.query-batch") &&
+                     pool.CancelTask({batch.task_id, "done"}).ok(),
+                 "explain why a legacy Agent cannot accept a search batch");
+    const auto ordinary = pool.GetTask("ordinary");
+    ok &= Expect(ordinary && ordinary->state == TaskState::kPending, "ordinary queued work must be retained");
+    task.task_id = "fresh";
+    ok &= Expect(pool.ListTasksPage({}, 64, true).tasks.empty(), "skip expired, canceled and ordinary tasks");
+    ok &= Expect(pool.SubmitTask(task, 60s, now + 12s).ok() &&
+                     pool.Allocate(task.task_id, 60s, now + 13s).status.ok() &&
+                     pool.ExpireLeases(now + 18s) == 0,
+                 "allocated sessions have a separate deadline");
+    const auto assigned = pool.ListTasksPage({}, 1, true);
+    ok &= Expect(assigned.tasks.size() == 1 && assigned.tasks.front().state == TaskState::kAllocated &&
+                     !assigned.next_task_id && pool.CancelTask({"fresh", "stop"}).ok(),
+                 "filter before taking a page even when history comes first");
+    const auto releasing = pool.ListTasksPage({}, 1, true);
+    ok &= Expect(releasing.tasks.size() == 1 && releasing.tasks.front().state == TaskState::kCanceling,
+                 "a canceling allocation remains active pending release");
+    return ok;
+}
+
+bool TestComputeSessionPlacement() {
+    ResourceController pool;
+    const auto now = MonotonicClock::now();
+    auto session = MakeGpuTask("session", 100);
+    session.process.compute_session_digest.assign(32, 'd');
+    bool ok = Expect(!pool.SubmitTask(session).ok(), "sessions must not include commands");
+    session.process.argv.clear();
+    session.process.working_directory.clear();
+    auto bad = session;
+    bad.process.compute_session_digest.pop_back();
+    ok &= Expect(!pool.SubmitTask(bad).ok(), "malformed digest must fail");
+    bad = session;
+    bad.compute_resources.front().utilization_percent = 50;
+    ok &= Expect(!pool.SubmitTask(bad).ok(), "malformed fractional compute session must fail");
+    auto compute = MakeGpuNode();
+    compute.compute_sessions_only = true;
+    compute.compute_resources.front().resource_id = "gpu:GPU-test";
+    ok &= Expect(pool.RegisterNode(compute, kAgentInstance, 1, now).ok(), "compute registration");
+    ok &= Expect(pool.SubmitTask(MakeGpuTask("process", 100)).ok(), "process submission");
+    ok &= Expect(!pool.Allocate("process", 30s, now).status.ok(), "no processes on a compute node");
+    auto standard = MakeGpuNode();
+    standard.node_id = "node-b";
+    ok &= Expect(pool.RegisterNode(standard, "agent-b", 1, now).ok(), "process registration");
+    ok &= Expect(!pool.ComputeAdmission(standard.node_id, true).status.ok() &&
+                     !pool.ComputeAdmission("missing", false).status.ok(),
+                 "compute admission must not change a process or unknown node");
+    ok &= Expect(pool.ComputeAgentInstance(compute.node_id) == kAgentInstance &&
+                     !pool.ComputeAgentInstance(standard.node_id) && !pool.ComputeAgentInstance("missing"),
+                 "only compute Agents participate in relay routing");
+    ok &= Expect(pool.SubmitTask(session).ok(), "session submission");
+    const auto allocated = pool.Allocate("session", 30s, now);
+    if (!allocated.allocation || allocated.allocation->node_id != compute.node_id) {
+        return Expect(false, "must allocate on compute Agent");
+    }
+    session.task_id = "second";
+    ok &= Expect(pool.SubmitTask(session).ok() && !pool.Allocate("second", 30s, now).status.ok(),
+                 "no sessions on a process node");
+    ok &= Expect(!pool.RenewLease("session", allocated.allocation->lease.generation, 60s, now).status.ok(),
+                 "fixed compute lease cannot be extended");
+    ok &= Expect(pool.ReportTaskState("session", allocated.allocation->lease.generation, TaskState::kRunning, now).ok() &&
+                     !pool.RefreshComputeLease(*allocated.allocation, now + 1s),
+                 "compute session must opt in to refresh at submission");
+    ok &= Expect(pool.ExpireLeases(now + 31s) == 2 && !pool.Allocate("second", 30s, now + 31s).status.ok(),
+                 "an expired request cannot take the released slot");
+    session.task_id = "third";
+    ok &= Expect(pool.SubmitTask(session, 30s, now + 31s).ok() && pool.Allocate("third", 30s, now + 31s).status.ok(),
+                 "expiry returns the computing slot");
+    ok &= Expect(pool.Heartbeat(compute.node_id, kAgentInstance, 2, now + 31s, false).ok() &&
+                     pool.ComputeAgentInstance(compute.node_id) == kAgentInstance,
+                 "draining must not interrupt existing sessions");
+    const auto held = pool.ComputeAdmission(compute.node_id, true);
+    ok &= Expect(held.status.ok() && !held.idle && held.node.compute_drain_requested &&
+                     pool.Heartbeat(compute.node_id, kAgentInstance, 2, now + 32s, true).ok() &&
+                     !pool.ComputeAdmission(compute.node_id, std::nullopt).node.descriptor.accepts_tasks,
+                 "operator drain holds across Agent heartbeats and still accounts for leases");
+    pool.MarkStaleNodes(now + 45s, 10s);
+    ok &= Expect(!pool.ComputeAgentInstance(compute.node_id), "stale Agent must not receive compute calls");
+    ok &= Expect(!pool.RetireComputeNode(standard.node_id, "agent-b", 2, now + 45s).ok() &&
+                     !pool.RetireComputeNode(compute.node_id, "agent-b", 3, now + 45s).ok() &&
+                     !pool.RetireComputeNode(compute.node_id, kAgentInstance, 2, now + 45s).ok(),
+                 "only a new generation of the owning compute Agent may confirm shutdown");
+    ok &= Expect(pool.CancelTask({"third", "stopping"}).ok() &&
+                     pool.RetireComputeNode(compute.node_id, kAgentInstance, 3, now + 45s).ok() &&
+                     pool.RetireComputeNode(compute.node_id, kAgentInstance, 3, now + 45s).ok(),
+                 "final heartbeat must be idempotent");
+    const auto retired = pool.GetNode(compute.node_id);
+    const auto canceled = pool.GetTask("third");
+    ok &= Expect(retired && retired->compute_retired && !retired->descriptor.accepts_tasks &&
+                     retired->used_cpu_core_count == 0 && canceled && !canceled->allocation &&
+                     canceled->state == TaskState::kCanceled,
+                 "retiring a computing device must honor an accepted cancellation");
+    ok &= Expect(!pool.Heartbeat(compute.node_id, kAgentInstance, 4, now + 45s, true).ok() &&
+                     !pool.RegisterNode(compute, kAgentInstance, 5, now + 45s).ok() &&
+                     pool.RegisterNode(compute, "replacement", 1, now + 45s).ok() &&
+                     !pool.RetireComputeNode(compute.node_id, kAgentInstance, 3, now + 45s).ok() &&
+                     pool.ComputeAgentInstance(compute.node_id) == "replacement",
+                 "late messages must not revive a retired instance or stop its replacement");
+    const auto restarted = pool.ComputeAdmission(compute.node_id, std::nullopt);
+    ok &= Expect(restarted.status.ok() && restarted.idle && restarted.node.compute_drain_requested &&
+                     !restarted.node.descriptor.accepts_tasks && !restarted.node.compute_retired,
+                 "operator drain applies to the stable node across compute instance replacement");
+    ok &= Expect(pool.Heartbeat(compute.node_id, "replacement", 2, now + 46s, false).ok() &&
+                     !pool.ComputeAdmission(compute.node_id, false).node.descriptor.accepts_tasks &&
+                     pool.Heartbeat(compute.node_id, "replacement", 3, now + 47s, true).ok() &&
+                     pool.ComputeAdmission(compute.node_id, std::nullopt).node.descriptor.accepts_tasks,
+                 "resume cannot override a non-accepting Agent");
+    return ok;
+}
+
+bool TestSharedComputeSessions(ComputeKind kind) {
+    using namespace drex::compute;
+    ResourceController pool;
+    const auto now = MonotonicClock::now();
+    auto node = MakeGpuNode();
+    node.compute_sessions_only = true;
+    node.memory_bytes = 3 * kHostBytes;
+    auto &slot = node.compute_resources.front();
+    slot.resource_id = kind == ComputeKind::kCpu ? "cpu-0" : "gpu:GPU-weighted";
+    slot.kind = kind;
+    slot.capacity = {3 * kSessionBytes, 3, 100};
+    slot.profile = kProfile;
+    auto task = MakeGpuTask("a", 60);
+    slot.labels[kLeaseLabel] = kLeaseMode;
+    task.cpu_core_count = 1;
+    task.memory_bytes = kHostBytes;
+    task.process = {};
+    task.process.compute_session_digest.assign(32, 'w');
+    auto &requirement = task.compute_resources.front();
+    requirement.kind = kind;
+    requirement.profile = kProfile;
+    requirement.required_labels[kLeaseLabel] = kLeaseMode;
+    requirement.compute_units = 1;
+    requirement.memory_bytes = kSessionBytes;
+    slot.labels["simulated"] = "true";
+    bool ok = Expect(!pool.RegisterNode(node, kAgentInstance, 1, now).ok(), "native profile cannot advertise simulation");
+    slot.labels.erase("simulated");
+    slot.labels["hardware_backed"] = "false";
+    ok &= Expect(!pool.RegisterNode(node, kAgentInstance, 1, now).ok(), "native profile cannot deny hardware");
+    slot.labels.erase("hardware_backed");
+    slot.labels[kNodeLabel] = "not-this-agent";
+    ok &= Expect(!pool.RegisterNode(node, kAgentInstance, 1, now).ok(), "Agent cannot claim another node's label");
+    slot.labels.erase(kNodeLabel);
+    slot.profile = kReferenceProfile;
+    slot.labels["simulated"] = "true";
+    ok &= Expect(!pool.RegisterNode(node, kAgentInstance, 1, now).ok() && pool.GetComputePool(now).empty(),
+                 "CPU and GPU reference targets do not exist");
+    slot.profile = kProfile;
+    slot.labels.erase("simulated");
+    ok &= Expect(pool.RegisterNode(node, kAgentInstance, 1, now).ok(), "legacy registration");
+    ok &= Expect(!pool.SubmitTask(task, 61s, now).ok(), "compute lease is capped at 60 seconds");
+    ok &= Expect(pool.SubmitTask(task, 30s, now).ok() && !pool.Allocate("a", 30s, now).status.ok(),
+                 "a legacy Agent cannot enforce shared sessions");
+    slot.labels[kSharingLabel] = kSharingMode;
+    ok &= Expect(pool.RegisterNode(node, kAgentInstance, 2, now).ok(), "shared registration");
+    const auto first = pool.Allocate("a", 30s, now);
+    if (!first.allocation) {
+        return Expect(false, "first shared session should allocate");
+    }
+    const auto &allocation = first.allocation.value();
+    ok &= Expect(!pool.RefreshComputeLease(allocation, now), "no refresh before launch acknowledgement");
+    ok &= Expect(pool.ReportTaskState("a", allocation.lease.generation, TaskState::kRunning, now).ok(),
+                 "shared session should run");
+    const ComputeProgress batch{32, 1, 2, 450, "host", 240, 128};
+    auto stale = allocation;
+    ++stale.lease.generation;
+    ok &= Expect(!pool.RecordComputeProgress(stale, batch, now) &&
+                     !pool.RecordComputeProgress(allocation, batch, now + 30s) &&
+                     !pool.RecordComputeProgress(allocation, {0, 1, 1, 1, "unknown"}, now) &&
+                     !pool.RecordComputeProgress(allocation, {0, 1, 1, 1, "host", 2}, now) &&
+                     !pool.RecordComputeProgress(allocation, {0, 0, 0, 0, "", 0}, now) &&
+                     !pool.RecordComputeProgress(allocation, {4, 0, 0, 0, "", {}, 1}, now) &&
+                     !pool.RecordComputeProgress(allocation, {4, 1, 1, 1, "host", {}, 0}, now) &&
+                     !pool.RecordComputeProgress(allocation, {4, 1, 1, 1, "host", {}, 17'179'869'185ULL}, now) &&
+                     pool.RecordComputeProgress(allocation, batch, now) &&
+                     !pool.RecordComputeProgress(allocation, {0, 1, 1, 1, "device-event"}, now),
+                 "accept only current compute receipts with a consistent timer");
+    const auto running = pool.GetTask("a");
+    ok &= Expect(running && running->compute_progress.completed_batches == 1 &&
+                     running->compute_progress.input_bytes == 32 && running->compute_progress.compute_ns == 450 &&
+                     running->compute_progress.contended_ns == 240 && running->compute_progress.macs == 128,
+                 "rejected metrics do not change the session");
+    const auto measurements_are = [&](std::optional<std::uint64_t> contention, std::optional<std::uint64_t> macs) {
+        const auto task_record = pool.GetTask("a");
+        return task_record && task_record->compute_progress.contended_ns == contention &&
+               task_record->compute_progress.macs == macs;
+    };
+    ok &= Expect(pool.RecordComputeProgress(allocation, {16, 0, 0, 0, ""}, now) &&
+                     pool.RecordComputeProgress(allocation, batch, now) &&
+                     measurements_are(480, 256) &&
+                     pool.RecordComputeProgress(allocation, {0, 1, 1, 1, "host"}, now) &&
+                     pool.RecordComputeProgress(allocation, batch, now) &&
+                     measurements_are(std::nullopt, std::nullopt),
+                 "uploads preserve measured contention; mixed legacy measurements stay unknown");
+    task.task_id = "b";
+    requirement.utilization_percent = 40;
+    ok &= Expect(pool.SubmitTask(task, 30s, now).ok(), "second task submission");
+    const auto second = pool.Allocate("b", 30s, now);
+    if (!second.allocation) {
+        return Expect(false, "60 + 40 fits one device");
+    }
+    ok &= Expect(pool.ReportTaskState("b", second.allocation->lease.generation, TaskState::kRunning, now).ok(),
+                 "second session should run");
+    ok &= Expect(!pool.StageTaskComputeShareUpdate({"a", {}, 61, 0}, now).status.ok(),
+                 "61 + 40 exceeds one device");
+    task.task_id = "c";
+    requirement.utilization_percent = 20;
+    ok &= Expect(pool.SubmitTask(task, 30s, now).ok(), "queue third session");
+    const auto decrease = pool.StageTaskComputeShareUpdate({"a", {}, 40, 0}, now);
+    if (!decrease.update || !decrease.command_required) {
+        return Expect(false, "shared session should support live weight decreases");
+    }
+    ok &= Expect(!pool.Allocate("c", 30s, now).status.ok(), "do not spend unacknowledged capacity");
+    ok &= Expect(StatusContains(pool.GetTask("c"), "free slot"),
+                 "explain matching but busy capacity");
+    const auto pending = pool.GetComputePool(now);
+    ok &= Expect(pending.size() == 1 && pending.front().kind == kind && !pending.front().reference &&
+                     pending.front().completed_batches_total == 4 &&
+                     pending.front().service.timed_batches == 4 && pending.front().service.compute_ns == 1351 &&
+                     pending.front().service.contention_samples == 3 && pending.front().service.contended_ns == 720 &&
+                     pending.front().ready_medium == 1 && pending.front().reserved_slots == 2 &&
+                     pending.front().slots == 3 && pending.front().reserved_weight == 100 &&
+                     pending.front().max_available_weight == 0 && pending.front().pending_sessions == 1 &&
+                     pending.front().pending_weight == 20,
+                 "capacity shows pending demand and conservatively reserved shares");
+    ok &= Expect(pool.ResolveTaskComputeShareUpdate("a", allocation.allocation_id, decrease.update->revision,
+                                                    true, now)
+                         .ok() &&
+                     pool.Allocate("c", 30s, now).status.ok(),
+                 "acknowledged decrease admits third session");
+    const auto after = pool.GetComputePool(now);
+    const auto admitted = pool.GetTask("c");
+    ok &= Expect(after.size() == 1 && after.front().reserved_slots == 3 && after.front().pending_sessions == 0 &&
+                     admitted && admitted->status_message.empty(),
+                 "admission transfers demand from pending to reserved");
+    ok &= Expect(!pool.RefreshComputeLease(stale, now + 2s) &&
+                     !pool.RenewLease("a", allocation.lease.generation, 30s, now + 2s).status.ok() &&
+                     pool.RefreshComputeLease(allocation, now + 2s) == now + 32s &&
+                     pool.RefreshComputeLease(allocation, now + 4s) == now + 34s &&
+                     !pool.RefreshComputeLease(*second.allocation, now + 30s),
+                 "refresh is generation-bound, not cumulative, and cannot revive an expired allocation");
+    ok &= Expect(pool.ReportTaskState("a", allocation.lease.generation, TaskState::kSucceeded, now + 31s).ok() &&
+                     !pool.RecordComputeProgress(allocation, batch, now + 32s) &&
+                     !pool.RefreshComputeLease(allocation, now + 32s),
+                 "terminal counters are immutable");
+    const auto finished = pool.GetComputePool(now + 32s);
+    ok &= Expect(finished.size() == 1 && finished.front().completed_batches_total == 4 &&
+                     finished.front().service.compute_ns == 1351 && finished.front().service.contended_ns == 720,
+                 "pool completion totals survive release without counting stale or upload-only receipts");
+    return ok;
+}
+
+TaskSpec MakeWeightedSession(const std::string &id, std::uint32_t weight, ComputeTier tier, std::uint32_t priority) {
+    using namespace drex::compute;
+    auto task = MakeGpuTask(id, weight);
+    task.cpu_core_count = 1;
+    task.memory_bytes = kHostBytes;
+    task.compute_priority = priority;
+    task.process = {};
+    task.process.compute_session_digest.assign(32, 's');
+    auto &request = task.compute_resources.front();
+    request.minimum_tier = tier;
+    request.profile = kProfile;
+    request.memory_bytes = kSessionBytes;
+    request.compute_units = 1;
+    return task;
+}
+
+bool TestVoluntaryYield() {
+    using drex::controller::ComputeYield;
+    using namespace drex::compute;
+    ResourceController pool;
+    const auto now = MonotonicClock::now();
+    auto node = MakeGpuNode();
+    node.compute_sessions_only = true;
+    node.memory_bytes = 3 * kHostBytes;
+    auto &device = node.compute_resources.front();
+    device.resource_id = "gpu:GPU-yield";
+    device.capacity = {3 * kSessionBytes, 3, 100};
+    device.profile = kProfile;
+    device.labels[kSharingLabel] = kSharingMode;
+    auto offer = [&](const std::string &id, std::uint32_t weight, std::uint32_t priority,
+                     ComputeTier tier = ComputeTier::kLow) {
+        const auto task = MakeWeightedSession(id, weight, tier, priority);
+        return pool.SubmitTask(task, 30s, now).ok();
+    };
+    auto acquire = [&](const std::string &id) { return pool.Allocate(id, 30s, now).status.ok(); };
+    bool ok = Expect(pool.RegisterNode(node, kAgentInstance, 1, now).ok() && offer("a", 40, 1) && acquire("a") &&
+                         offer("b", 60, 1) && acquire("b"),
+                     "set up shared sessions");
+    const auto owner = pool.GetTask("a");
+    if (!owner || !owner->allocation) {
+        return Expect(false, "missing yield candidate");
+    }
+    const auto allocation = *owner->allocation;
+    ok &= Expect(pool.ReportTaskState("a", allocation.lease.generation, TaskState::kRunning, now).ok(),
+                 "start yield candidate");
+    auto check = [&](std::chrono::milliseconds elapsed, ComputeYield expected) {
+        auto hint = ComputeYield::kDrain;
+        return pool.RecordComputeProgress(allocation, {4, 1, 1, 45, "host"}, now + elapsed, &hint) && hint == expected;
+    };
+    auto idle = MakeWeightedSession("idle", 40, ComputeTier::kLow, 9);
+    idle.compute_idle_only = true;
+    ok &= Expect(pool.SubmitTask(idle, 30s, now).ok() && !acquire("idle") &&
+                     offer("tier", 40, 9, ComputeTier::kHigh) && !acquire("tier") &&
+                     offer("large", 80, 8) && !acquire("large") && offer("equal", 40, 1) && !acquire("equal") &&
+                     check(0ms, ComputeYield::kNone),
+                 "unreachable tier, excessive weight and equal priority must not interrupt work");
+    ok &= Expect(offer("small", 40, 8) && !acquire("small") && check(50ms, ComputeYield::kPriority) &&
+                     check(100ms, ComputeYield::kNone) && check(500ms, ComputeYield::kNone),
+                 "hint once for a live compatible waiter, never on behalf of an abandoned claim");
+    const auto before = pool.ComputeAdmission(node.node_id, true);
+    ok &= Expect(before.status.ok() && !before.idle && before.node.used_cpu_core_count == 2 &&
+                     before.node.compute_resources.front().used.utilization_percent == 100 &&
+                     check(501ms, ComputeYield::kDrain),
+                 "advice does not release reservations; explicit drain takes precedence");
+    return ok;
+}
+
+bool TestJointYield(bool abandon) {
+    using drex::controller::ComputeYield;
+    using namespace drex::compute;
+    ResourceController pool;
+    auto now = MonotonicClock::now();
+    auto node = MakeGpuNode();
+    node.compute_sessions_only = true;
+    node.memory_bytes = 2 * kHostBytes;
+    auto &device = node.compute_resources.front();
+    device.resource_id = "gpu:GPU-joint";
+    device.capacity = {2 * kSessionBytes, 2, 100};
+    device.profile = kProfile;
+    device.labels[kSharingLabel] = kSharingMode;
+    auto submit = [&](const TaskSpec &task) { return pool.SubmitTask(task, 30s, now).ok(); };
+    auto acquire = [&](const std::string &id) { return pool.Allocate(id, 30s, now).status.ok(); };
+    if (!pool.RegisterNode(node, kAgentInstance, 1, now).ok() ||
+        !submit(MakeWeightedSession("a", 40, ComputeTier::kLow, 1)) || !acquire("a") ||
+        !submit(MakeWeightedSession("b", 60, ComputeTier::kLow, 1)) || !acquire("b")) {
+        return Expect(false, "two shared allocations required");
+    }
+    const auto a = pool.GetTask("a");
+    const auto b = pool.GetTask("b");
+    if (!a || !a->allocation || !b || !b->allocation) {
+        return false;
+    }
+    const auto small = *a->allocation;
+    const auto large = *b->allocation;
+    auto report = [&](const auto &slot, TaskState state) {
+        return pool.ReportTaskState(slot.task_id, slot.lease.generation, state, now).ok();
+    };
+    auto check = [&](const auto &slot, ComputeYield expected) {
+        auto hint = ComputeYield::kDrain;
+        return pool.RecordComputeProgress(slot, {4, 1, 1, 50, "host"}, now, &hint) && hint == expected;
+    };
+    bool ok = Expect(report(small, TaskState::kRunning) && report(large, TaskState::kRunning) &&
+                         check(large, ComputeYield::kNone),
+                     "volunteer when there is no demand");
+    now += kClaimWindow;
+    ok &= Expect(submit(MakeWeightedSession("full", 100, ComputeTier::kLow, 8)) && !acquire("full") &&
+                     check(small, ComputeYield::kNone),
+                 "a stale offer cannot justify releasing the remaining worker");
+    ok &= Expect(check(large, ComputeYield::kPriority), "two live offers make the request feasible");
+    now += 25ms;
+    ok &= Expect(check(small, ComputeYield::kNone) && check(large, ComputeYield::kNone) && !acquire("full"),
+                 "no second hint or reservation until the first volunteer really leaves");
+    ok &= Expect(report(large, TaskState::kSucceeded) &&
+                     submit(MakeWeightedSession("new", 60, ComputeTier::kLow, 1)) && !acquire("new"),
+                 "lower priority work cannot steal the partial release");
+    if (abandon) {
+        now += kClaimWindow;
+        return Expect(check(small, ComputeYield::kNone) && acquire("new"),
+                      "an abandoned handoff must stop holding the slot") &&
+               ok;
+    }
+    now += 25ms;
+    ok &= Expect(check(small, ComputeYield::kPriority) && report(small, TaskState::kSucceeded) &&
+                     !acquire("new") && acquire("full"),
+                 "admit the original waiter after all releases");
+    return ok;
+}
+
+bool TestBestFitYield() {
+    using drex::controller::ComputeYield;
+    using namespace drex::compute;
+    ResourceController pool;
+    auto now = MonotonicClock::now();
+    auto node = MakeGpuNode();
+    node.compute_sessions_only = true;
+    node.memory_bytes = 4 * kHostBytes;
+    auto &device = node.compute_resources.front();
+    device.resource_id = "gpu:GPU-best";
+    device.capacity = {4 * kSessionBytes, 4, 100};
+    device.profile = kProfile;
+    device.labels[kSharingLabel] = kSharingMode;
+    if (!pool.RegisterNode(node, kAgentInstance, 1, now).ok()) {
+        return false;
+    }
+    auto check = [&](const auto &slot, ComputeYield expected) {
+        auto hint = ComputeYield::kDrain;
+        return pool.RecordComputeProgress(slot, {4, 1, 1, 50, "host"}, now, &hint) && hint == expected;
+    };
+    std::vector<drex::controller::Allocation> slots;
+    for (const auto weight : {40U, 30U, 20U, 10U}) {
+        const auto task = MakeWeightedSession(std::to_string(weight), weight, ComputeTier::kLow, weight == 40 ? 5 : 1);
+        if (!pool.SubmitTask(task, 30s, now).ok() || !pool.Allocate(task.task_id, 30s, now).status.ok()) {
+            return false;
+        }
+        const auto owner = pool.GetTask(task.task_id);
+        if (!owner || !owner->allocation ||
+            !pool.ReportTaskState(task.task_id, owner->allocation->lease.generation, TaskState::kRunning, now).ok() ||
+            !check(*owner->allocation, ComputeYield::kNone)) {
+            return false;
+        }
+        slots.push_back(*owner->allocation);
+    }
+    auto queue = [&](const TaskSpec &task) {
+        return pool.SubmitTask(task, 30s, now).ok() && !pool.Allocate(task.task_id, 30s, now).status.ok();
+    };
+    auto idle = MakeWeightedSession("idle", 100, ComputeTier::kLow, 9);
+    idle.compute_idle_only = true;
+    bool ok = Expect(queue(idle) && check(slots[0], ComputeYield::kNone) && check(slots[1], ComputeYield::kNone) &&
+                         check(slots[2], ComputeYield::kNone) && check(slots[3], ComputeYield::kNone),
+                     "even a complete set of volunteers must not yield to an idle-only request");
+    now += 25ms;
+    ok &= Expect(queue(MakeWeightedSession("single", 18, ComputeTier::kLow, 8)) &&
+                     check(slots[0], ComputeYield::kNone) && check(slots[1], ComputeYield::kNone) &&
+                     check(slots[2], ComputeYield::kPriority),
+                 "yield 20, not 40 or a pair, for a share of 18");
+    now += 25ms;
+    ok &= Expect(pool.CancelTask({"single", "withdrawn"}).ok() &&
+                     queue(MakeWeightedSession("pair", 50, ComputeTier::kLow, 8)) &&
+                     check(slots[0], ComputeYield::kNone) && check(slots[1], ComputeYield::kPriority),
+                 "prefer lower-priority 30+20 to 40+10 when both fit exactly");
+    return ok;
+}
+
+bool TestSessionAdmissionOrder() {
+    using namespace drex::compute;
+    ResourceController pool;
+    const auto now = MonotonicClock::now();
+    auto node = MakeGpuNode();
+    node.compute_sessions_only = true;
+    node.memory_bytes = kHostBytes;
+    auto &device = node.compute_resources.front();
+    device.resource_id = "gpu:GPU-priority";
+    device.capacity = {kSessionBytes, 1, 100};
+    device.profile = kProfile;
+    auto submit = [&](const std::string &id, std::uint32_t priority, ComputeTier tier = ComputeTier::kLow) {
+        const auto task = MakeWeightedSession(id, 100, tier, priority);
+        return pool.SubmitTask(task, 30s, now).ok();
+    };
+    auto acquire = [&](const std::string &id, std::chrono::milliseconds offset = 0ms) {
+        return pool.Allocate(id, 30s, now + offset).status.ok();
+    };
+    auto finish = [&](const std::string &id) {
+        const auto task = pool.GetTask(id);
+        return task && task->allocation &&
+               pool.ReportTaskState(id, task->allocation->lease.generation, TaskState::kSucceeded, now).ok();
+    };
+    auto process = MakeGpuTask("process", 100);
+    process.compute_priority = 1;
+    bool ok = Expect(!submit("invalid", 10) && !pool.SubmitTask(process).ok(), "invalid compute priority");
+    ok &= Expect(pool.RegisterNode(node, kAgentInstance, 1, now).ok() && submit("owner", 0) && acquire("owner"),
+                 "fill the device");
+    ok &= Expect(submit("z-first", 2) && !acquire("z-first") && submit("a-second", 2) && !acquire("a-second") &&
+                     submit("high", 8) && !acquire("high") && submit("ineligible", 9, ComputeTier::kHigh) &&
+                     !acquire("ineligible"),
+                 "no preemption of an existing allocation");
+    auto idle = MakeWeightedSession("idle", 100, ComputeTier::kLow, 9);
+    idle.compute_idle_only = true;
+    process.compute_priority = 0;
+    process.compute_idle_only = true;
+    idle.compute_queue_seconds = 10;
+    ok &= Expect(!pool.SubmitTask(process).ok() && !pool.SubmitTask(idle).ok(),
+                 "only immediate compute requests support idle-only placement");
+    idle.compute_queue_seconds = 0;
+    ok &= Expect(pool.SubmitTask(idle, 30s, now).ok() && finish("owner") && !acquire("idle"),
+                 "opportunistic requests cannot jump ahead of a waiting regular claim");
+    ok &= Expect(!acquire("a-second") && !acquire("z-first") && acquire("high"),
+                 "highest feasible request wins regardless of retry order");
+    ok &= Expect(finish("high") && !acquire("a-second") && acquire("z-first"), "FIFO tie break, not task ID");
+    ok &= Expect(finish("z-first") && submit("fresh", 0) && !acquire("fresh") && acquire("fresh", kClaimWindow),
+                 "an absent client must not block new work beyond the live claim window");
+    ok &= Expect(finish("fresh") && acquire("idle", kClaimWindow + 1ms),
+                 "an idle device without live claims can be borrowed");
+    return ok;
+}
+
+bool TestBoardOwnership() {
+    const auto now = MonotonicClock::now();
+    bool ok = true;
+    for (const auto kind : {ComputeKind::kNpu, ComputeKind::kFpga, ComputeKind::kDpu, ComputeKind::kAsic}) {
+        ResourceController pool;
+        auto node = MakeGpuNode();
+        node.compute_sessions_only = true;
+        auto &slot = node.compute_resources.front();
+        slot.kind = kind;
+        slot.resource_id = "board-0";
+        slot.profile = drex::compute::kProfile;
+        slot.labels["hardware_backed"] = "true";
+        ok &= ExpectStatus(pool.RegisterNode(node, kAgentInstance, 1, now), StatusCode::kInvalidArgument,
+                           "a native board must have a stable identity");
+        slot.labels["drex.device.uid"] = "board-xyz";
+        ok &= Expect(pool.RegisterNode(node, kAgentInstance, 1, now).ok(), "board registration");
+        auto other = node;
+        other.node_id = "node-b";
+        auto &copy = other.compute_resources.front();
+        copy.resource_id = "renamed";
+        ok &= ExpectStatus(pool.RegisterNode(other, "agent-b", 1, now), StatusCode::kFailedPrecondition,
+                           "physical UID cannot be shared by two Agents");
+        copy.labels["drex.device.uid"] = "board-abc";
+        ok &= Expect(pool.RegisterNode(other, "agent-b", 1, now).ok(), "distinct boards with identical models");
+        ok &= Expect(pool.MarkStaleNodes(now + 10s, 10s) == 2, "board owners stale");
+        other.node_id = "node-c";
+        copy.labels["drex.device.uid"] = "board-xyz";
+        ok &= Expect(pool.RegisterNode(other, "agent-c", 1, now + 10s).ok() &&
+                         !pool.Heartbeat(node.node_id, kAgentInstance, 2, now + 11s).ok(),
+                     "stale owner cannot reclaim a transferred board by heartbeat");
+    }
+    return ok;
+}
+
+bool TestComputeReferenceIsolation() {
+    using namespace drex::compute;
+    const auto now = MonotonicClock::now();
+    for (const auto kind : {ComputeKind::kNpu, ComputeKind::kFpga, ComputeKind::kDpu, ComputeKind::kAsic}) {
+        ResourceController pool;
+        auto node = MakeGpuNode();
+        node.compute_sessions_only = true;
+        node.memory_bytes = kHostBytes;
+        auto &slot = node.compute_resources.front();
+        slot.kind = kind;
+        slot.resource_id = "sim-0";
+        slot.profile = kReferenceProfile;
+        slot.capacity = {kSessionBytes, 1, 100};
+        if (pool.RegisterNode(node, kAgentInstance, 1, now).ok()) {
+            return Expect(false, "reference devices must identify simulation");
+        }
+        slot.labels["simulated"] = "true";
+        slot.labels["hardware_backed"] = "true";
+        if (pool.RegisterNode(node, kAgentInstance, 1, now).ok() || !pool.GetComputePool(now).empty()) {
+            return Expect(false, "reference device cannot simultaneously advertise hardware");
+        }
+        slot.labels["hardware_backed"] = "false";
+        auto task = MakeGpuTask("real", 100);
+        task.cpu_core_count = 1;
+        task.memory_bytes = kHostBytes;
+        task.process = {};
+        task.process.compute_session_digest.assign(32, 'r');
+        auto &request = task.compute_resources.front();
+        request.kind = kind;
+        request.compute_units = 1;
+        request.memory_bytes = kSessionBytes;
+        request.profile = kProfile;
+        if (!pool.RegisterNode(node, kAgentInstance, 1, now).ok() ||
+            !pool.SubmitTask(task, 30s, now).ok() || pool.Allocate("real", 30s, now).status.ok()) {
+            return Expect(false, "native request must never acquire a simulated slot");
+        }
+        task.task_id = "reference";
+        request.profile = kReferenceProfile;
+        if (pool.SubmitTask(task, 30s, now).ok()) {
+            return Expect(false, "reference profile must require explicit simulation mode");
+        }
+        request.required_labels["simulated"] = "true";
+        if (!pool.SubmitTask(task, 30s, now).ok() || !pool.Allocate("reference", 30s, now).status.ok()) {
+            return Expect(false, "reference request should acquire reference slot");
+        }
+        const auto groups = pool.GetComputePool(now);
+        if (groups.size() != 2 || groups[0].reference || groups[0].pending_sessions != 1 ||
+            groups[0].registered_devices != 0 || !groups[1].reference || groups[1].pending_sessions != 0 ||
+            groups[1].reserved_slots != 1 || groups[1].max_available_weight != 0 ||
+            pool.GetComputePool(now + 5s).size() != 1) {
+            return Expect(false, "unavailable native demand must not be mapped to reference capacity");
+        }
+    }
+    return true;
 }
 
 bool TestAllocationAccountingAndIdempotentRelease() {
@@ -596,6 +1298,11 @@ bool TestLeaseRenewalAndExpiry() {
     const auto renewal = controller.RenewLease("leased-task", generation, 20ms, now + 5ms);
     ok &= ExpectStatus(renewal.status, StatusCode::kOk, "active lease should renew");
     ok &= Expect(renewal.lease.has_value() && renewal.lease->expires_at == now + 25ms, "renewal should extend from renewal time");
+    ok &= Expect(controller.ReportTaskState("leased-task", generation, TaskState::kRunning, now + 6ms).ok() &&
+                     controller.CancelTask({"leased-task", "stop"}).ok(),
+                 "cancel a running job before its next Agent renewal");
+    ok &= ExpectStatus(controller.RenewLease("leased-task", generation, 30s, now + 7ms).status,
+                       StatusCode::kFailedPrecondition, "a delayed cancel command must not let the Agent keep renewing");
     ok &= Expect(controller.ExpireLeases(now + 24ms) == 0, "renewed lease should remain active before its deadline");
     ok &= Expect(controller.ExpireLeases(now + 25ms) == 1, "lease should expire at its deadline");
     ok &= Expect(controller.ExpireLeases(now + 30ms) == 0, "expired lease should be released only once");
@@ -1408,11 +2115,15 @@ bool TestReplaceablePlacementPolicy() {
 
 } // namespace
 
-int main() {
-    if (!TestCpuUtilizationPlacementAndAccounting()) {
-        return 1;
-    }
-    const bool ok = TestIndependentDeviceAdmission() && TestAllocationAccountingAndIdempotentRelease() &&
+int main() try {
+    const bool ok = TestIndependentDeviceAdmission() && TestCpuUtilizationPlacementAndAccounting() &&
+                    TestPhysicalGpuOwnership() && TestComputeQueueDeadline() &&
+                    TestActiveQueueLimit() && TestComputeSessionPlacement() && TestVoluntaryYield() &&
+                    TestJointYield(false) && TestJointYield(true) && TestBestFitYield() &&
+                    TestSessionAdmissionOrder() &&
+                    TestSharedComputeSessions(ComputeKind::kCpu) &&
+                    TestSharedComputeSessions(ComputeKind::kGpu) && TestComputeReferenceIsolation() && TestBoardOwnership() &&
+                    TestAllocationAccountingAndIdempotentRelease() &&
                     TestRuntimeComputeShareAccounting() &&
                     TestRuntimeComputeShareAcknowledgementAtLeaseDeadline() &&
                     TestRuntimeComputeShareRequiresUnambiguousResource() &&
@@ -1433,5 +2144,11 @@ int main() {
         std::cout << "resource_controller_test: PASS\n";
         return 0;
     }
+    return 1;
+} catch (const std::exception &error) {
+    std::cerr << "resource_controller_test: " << error.what() << '\n';
+    return 1;
+} catch (...) {
+    std::cerr << "resource_controller_test: unknown exception\n";
     return 1;
 }

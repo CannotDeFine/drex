@@ -48,8 +48,12 @@ The controller owns cluster-wide state:
 It also owns a per-node command queue. Agents pull launch and cancellation
 intent over an outbound bRPC long poll, so task dispatch does not require the
 Controller or Client to open an inbound connection to a device node.
-`ControllerCoordinator` retains pending task order and reconciles it when nodes
-or capacity become available. Resource accounting remains in
+`ControllerCoordinator` reconciles pending processes when nodes or capacity
+become available. Live client retries drive primitive session admission.
+The coordinator uses a bthread mutex because its critical sections call
+the command queue, which can suspend a bthread. Blocking a worker thread
+while another suspended owner needs it can stall concurrent submissions.
+Resource accounting remains in
 `ResourceController`, while a replaceable `PlacementPolicy` chooses among
 already-feasible nodes. The Controller presents one complete node and proposed
 allocation snapshot at a time, so a policy may stop early without materializing
@@ -103,6 +107,44 @@ existing inventory RPCs. Submitted executable and working-directory paths are in
 the selected Agent and must satisfy that Agent's configured policy roots.
 
 ### Scheduling adapters
+
+For work submitted directly to a device by DReX, the Agent can choose the
+next queue before each batch. Its native dispatcher charges the completed
+batch's service cost divided by the queue weight. Only ready queues compete.
+New queues start at the current service frontier. Resumed queues normally
+keep debt but not idle credit. A short, bounded exception for synchronous
+FPGA matrix refills accounts for service received by a peer between
+replies (see FPGA sharing). This is
+cooperative scheduling, not interception of arbitrary processes. The private
+sharing benchmark and compute Agent use the same dispatcher. Compute Agents
+are exclusive by default. Among eligible nodes, primitive sessions prefer the
+lowest reserved share, then the lowest slot occupancy. With an explicit
+minimum tier, equivalent devices favor the closest adequate tier. Active
+waiters for compatible capacity are ordered by admission priority and then
+arrival. Claims lapse if the waiting client stops retrying; they do not
+reserve capacity. Ordinary processes retain first-fit placement. With
+explicit sharing enabled, each allocation has
+its own buffers, pending event, expiry and revision. The device worker runs
+up to 32 output rows per ordinary shared matrix turn. A fused search turn
+uses one matrix-vector tile (at most 512 x 512 multiply-adds). Separate relay pollers
+let another client submit while a Wait is in progress. Only the worker
+advances pending events. Compute requests never silently fall back to CPU.
+The SDK can combine input upload, execution and result retrieval into one
+request for a resident linear transform. The Agent uses the same scheduler
+and row boundaries as the individual matrix operations.
+Native board adapters use a local C ABI loaded only
+from operator configuration. No driver-specific pointer, ordinal or library
+path crosses the bRPC boundary. Scheduling stays in the Agent.
+
+For vector search the client normalizes data and decomposes the dot products
+into the same bounded matrix operations. The compute Agent aggregates
+partial scores and ranks candidates in host memory. Only result indices
+and scores return to the client. This does not require a ranking operation
+in a vendor driver. The relay counts successful operations and FP32 input
+bytes and aggregates Agent-reported metrics without retaining the vectors.
+One handoff wakes only a waiting poller for the assigned node and Agent
+instance. Each completion wakes only its allocation's caller. Groups of
+waiting pollers disappear on the last timeout or delivery.
 
 An adapter translates DReX allocation intent into node-local scheduling
 control. The first `XschedCudaUpBackend` prepares XSched's transparent CUDA UP
@@ -181,6 +223,7 @@ architecture. Hardware experiments remain isolated from runtime code:
 controller/   domain state, placement, leases, and the bRPC service
 agent/        providers, registration runtime, and node scheduling adapters
 client/       reusable Controller client and user-facing CLI
+compute/      client device API, dedicated compute Agent and built-in kernels
 common/       small shared domain types and utilities
 proto/        versioned DReX public RPC contracts
 tests/        unit and integration tests

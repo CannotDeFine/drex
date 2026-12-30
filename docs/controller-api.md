@@ -65,9 +65,60 @@ returns its existing allocation or terminal record. Reusing the ID with a
 different resource specification fails with `ERROR_CODE_ALREADY_EXISTS`. When
 no node currently satisfies a task, the call succeeds with a
 `TASK_STATE_PENDING` record. Node registration, resource release, command
-acknowledgement, and lease maintenance automatically reconcile pending tasks;
-clients do not resubmit work to trigger scheduling. The lease duration from the
-first accepted submission is retained while the task waits.
+acknowledgement, and maintenance automatically reconcile pending process
+tasks. A pending compute session can only acquire a slot on an identical
+`SubmitTask` from the waiting client. The SDK retries the same request while
+pending. Retries do not reset the absolute acquisition deadline. Reading
+status never claims capacity. Both paths retain the lease duration from the
+first accepted submission.
+
+Dedicated compute Agents set `NodeDescriptor.compute_sessions_only`
+(field 10) and keep `execution_model_version` 0: each owns one device, so
+node-wide admission is already per-device. `NodeRecord` reports live
+reservations, retirement and operator drain in fields 8 through 10.
+Development builds made before these numbers were assigned used
+conflicting fields. Upgrade the Controller, compute Agents and Clients
+together when replacing such a build; mixed versions are not supported.
+
+For primitive sessions, `TaskSpec.compute_priority` (field 4) is an
+admission priority, 0 (default) to 9 (highest). Processes must use 0.
+The field participates in idempotency: changing it under an existing ID
+returns `ERROR_CODE_ALREADY_EXISTS`. Clients requesting nonzero priority
+require the response to echo it; an older Controller may ignore the field.
+No Agent changes are needed for priority alone.
+
+`TaskSpec.compute_queue_seconds` (field 5) changes only the maximum wait
+for a primitive session. Zero uses the existing five-second limit; nonzero
+values must be in 1..300, are part of the idempotency check and must be
+echoed by the Controller. An older Controller cannot honor the extension;
+the updated client cancels the submission if its request is not acknowledged.
+No Agent changes are needed. The total deadline starts at submission;
+after five seconds without a valid allocation attempt the Controller
+expires the waiter even if its requested window was longer. The admission
+limit does not decrease or extend the granted execution lease.
+
+`TaskSpec.compute_idle_only` (field 6, default false) is for opportunistic
+primitive sessions without an extended queue wait. It is part of the task
+identity. Clients combine it with immediate admission and check the echo
+before using the session. A compatible slot must have no DReX reservations
+at selection and at commit. Regular feasible claims take precedence over
+these requests regardless of priority; they never cause a voluntary handoff.
+The check does not bar later sharing or measure unrelated host activity.
+
+An explicit admission attempt holds a 350 ms claim, bounded by the current
+queue deadline. Retrying within that window refreshes the claim and
+preserves its order. On each candidate node, the Controller defers to an
+earlier equal-priority or higher-priority live claim if it fits on that
+node now. The exception is a voluntary handoff:
+after the Controller verifies that recent volunteers could make room,
+it can protect the partially released capacity from lower-ranked requests
+for the same kind and profile on that node. Protection ends when the claim
+lapses, the waiter leaves or 350 ms pass without another handoff step.
+The Controller checks again before committing placement.
+An abandoned request can delay a compatible admission for at most the
+remaining claim window. After a lapse a retry takes a new place in line.
+This policy does not preempt active sessions, alter weights, or guarantee
+admission in the face of continuing higher-priority demand.
 
 ## Pool observation
 
@@ -99,6 +150,21 @@ Controller state lock, so an individual response is consistent. A sequence of
 pages is not a transaction: concurrent additions or removals may appear
 according to their stable-ID ordering. `ListTasks` includes active tasks plus
 the bounded terminal history; it is not a durable audit log.
+
+`ListTasksRequest.active_compute_only` (field 3, default false) restricts
+the list to nonterminal compute sessions. The filter runs before selecting
+the page and before determining whether another matching record exists.
+Use the same filter when continuing. `ListTasksResponse.active_compute_only`
+(field 3) echoes the selection even for an empty page. Filtered clients
+must check this flag before showing results from older Controllers.
+Reading a page does not extend a compute acquisition claim or lease.
+
+For the active compute view only, response fields 4 and 5 are optional
+`controller_started_unix_ms` and `sample_elapsed_ms`. They use the
+`GetComputePool` clock. Compare only increasing elapsed times with the
+same start stamp, task, allocation and lease generation. Controllers
+predating these fields still support the original rate-free display if
+they echo the filter. The unfiltered task history does not emit them.
 
 The Controller logs node registration, admission-health changes, task
 submission and state changes, command acknowledgements, stale-node detection,
@@ -241,9 +307,15 @@ An allocation has these guarantees:
    accounting is changed.
 5. Either the complete request is reserved or no resource is changed.
 
-The default placement policy is deterministic first-fit by node ID and then
-compute resource ID. Pool-level selection is behind the DReX-owned
-`PlacementPolicy` interface, so least-loaded, topology-aware, and network-aware
+For processes the default placement policy is deterministic first-fit by
+node ID and then compute resource ID. For primitive sessions the Controller
+chooses a feasible node with the lowest fraction of reserved device weight,
+breaking ties by occupied slot fraction, then the lowest qualifying tier
+if a minimum was requested, then node ID. These are reservation
+snapshots, not sampled device utilization. An idle device at the requested
+tier wins immediately.
+Pool-level selection is behind the DReX-owned
+`PlacementPolicy` interface, so topology-aware and network-aware
 policies can replace it without changing resource accounting. Feasible nodes
 are offered sequentially as complete node and proposed-allocation snapshots;
 the policy retains at most one selection and may stop the scan early. This is
@@ -252,13 +324,109 @@ device work only after the Controller has selected a node and issued an
 allocation lease. Resource correctness remains in the Controller state layer
 and does not depend on XSched.
 
+## Compute pool snapshot
+
+`GetComputePool` is an additive read-only v1 RPC. It returns one
+Controller snapshot, grouped by built-in kind and reference flag. It
+includes dedicated session devices with known primitive profiles and
+pending demand for those profiles, not process inventory or custom kinds.
+Native and CPU-reference devices cannot satisfy one another's requests.
+For known session profiles, registration rejects contradictory
+`simulated` and `hardware_backed` labels. A reference must be identified
+as simulated and target FPGA, NPU, DPU or ASIC. Older native CPU and GPU
+descriptors without these two labels remain valid.
+Deploy the new Controller before using `drex capacity`; older Controllers
+do not implement the RPC.
+
+Each group counts registered devices and slots, healthy accepting devices
+by tier, reserved slots and weight, and the greatest available weight on
+a single suitable device. Availability accounts for host resources,
+remaining slots, buffer capacity and support for sharing. These figures
+are reservations, not hardware utilization or a promise of admission.
+Pending counts, summed weight, highest minimum tier and highest priority
+include requests still within their acquisition deadline even if the
+shorter ordering claim has lapsed. Reading the snapshot refreshes neither.
+
+Newer Controllers also set `ComputePoolGroup.completed_batches_total`
+(15), `GetComputePoolResponse.controller_started_unix_ms` (2) and
+`sample_elapsed_ms` (3). These optional fields allow an activity display
+using just this RPC. Match by kind **and** reference flag. Subtract batch
+counts and divide by the difference in monotonic elapsed milliseconds
+converted to seconds. Do not display a rate after Controller restart,
+missing fields, non-increasing timestamps, or decreasing totals. The
+wall-clock start value is an epoch marker, not the interval clock.
+Successful compute receipts count once, including completed short jobs.
+The bounded per-kind counters survive release and terminal history pruning
+but reset with the Controller. This measures completed batches, not
+utilization, and is not comparable across arbitrary workloads.
+
+`ComputePoolGroup.service` (field 16) adds four cumulative counters for
+the same group and Controller lifetime. `timed_batches` counts completed
+batches with a known timer; `compute_ns` sums their reported service.
+`contention_samples` counts batches that reported contention explicitly,
+including measured zeros, and `contended_ns` sums those durations.
+Individual counters omitted from a present JSON service object are zero.
+An absent service object is unknown.
+
+For an interval of `dt_ms`, show `Δcompute_ns / (1000 * dt_ms)` ms/s
+only if `Δtimed_batches == Δcompleted_batches_total`. Additionally
+require `Δcontention_samples == Δcompleted_batches_total` and positive
+service to compute `100 * Δcontended_ns / Δcompute_ns` percent. Reject
+counter regressions. Old Agents lacking measurements affect the intervals
+they contributed to, not future fully measured intervals. Contention time
+is a subset of service, not wait time or overlap between hardware kernels.
+
+## Compute progress
+
+`TaskRecord.compute_progress` (field 7) is an additive v1 message present
+only for compute sessions on updated Controllers. It is informational, not
+billing or a lease extension. A successful Upload contributes its FP32
+payload to `input_bytes`. Each successful Wait contributes one completed
+batch; fused Search contributes one batch and its FP32 query bytes.
+This counts one request even with multiple query columns. A padded
+query in the last group contributes the same bytes as an ordinary one.
+Fused Apply or Iterate contributes one batch and the variable input's FP32
+bytes. Iteration includes all product slices but no intermediate input
+charges.
+A search using the legacy top-K path counts each tile Wait separately.
+Failed operations are not counted; earlier successful uploads still count.
+`compute_ns` and `slices` sum the Agent's execution metrics; an absent
+`timer` means no timing available. A host clock, CUDA events and provider
+device events are distinct timing sources. The Controller validates the
+active allocation and generation again at accounting time. Totals remain
+in the terminal task record for its normal in-memory retention period.
+Older readers ignore this field and older Controllers omit it.
+
+Optional `ComputeProgress.contended_ns` (6), from
+`ExecutionMetrics.contended_ns` (4), is a subset of `compute_ns`: the sum
+of slices selected when at least one other session was runnable on the
+same dispatcher. This counts service time, not time blocked or simultaneous
+kernel execution. Zero means no such competition; if any completed batch
+lacks this information the total is absent, not estimated. To compare
+two weights, subtract snapshots at both ends of each interval and account
+for work still in flight: only completed batches have contributed.
+
+Optional `ComputeProgress.macs` (7), from `ExecutionMetrics.macs` (5),
+counts logical dense FP32 multiply-accumulates (MACs). For each completed
+matrix product the Agent adds `rows * inner * columns` once, regardless of
+dispatch granularity. Iteration includes every step. Search includes every
+candidate/feature tile and every transmitted query, even padding. This
+does not count sorting, normalization, uploads or the client's reduction.
+It is neither a hardware instruction count nor a scheduling charge.
+The Controller omits the total before the first receipt, on incomplete
+coverage, or on cumulative uint64 overflow. These additive optional fields
+require no negotiation: older components ignore or omit them. A new CLI
+does not report missing counters as measured zeros.
+
 ## Runtime compute-share updates
 
-`UpdateTaskComputeShare` changes one non-CPU allocation's logical scheduling
+`UpdateTaskComputeShare` changes one compute allocation's logical scheduling
 share while its task is `TASK_STATE_RUNNING`. The requested value is an integer
 from 1 through 100 and retains the backend-defined semantics advertised by the
-node. An empty `resource_id` selects the task's only non-CPU allocation; tasks
-with several accelerator allocations must identify one explicitly. The RPC
+node. A primitive session may target its single slot, including CPU,
+if the Agent supports weighted sharing. For a process, an empty
+`resource_id` selects its only non-CPU allocation; tasks with several
+accelerator allocations must identify one explicitly. The RPC
 does not modify CPU cores, memory, compute units, device ownership, or network
 bandwidth.
 
@@ -271,7 +439,11 @@ values, resource ID, state, and diagnostic. A request may include
 Only one revision may be pending per task. Repeating the same target while it
 is pending is idempotent, while a conflicting request fails until the current
 revision resolves. Requesting the already-applied value completes immediately
-without an Agent command.
+without an Agent command. If a competing revision replaces this one before
+the reply snapshot, the RPC fails with `ERROR_CODE_FAILED_PRECONDITION`.
+Inspect the latest task state; the original write may have been applied.
+`drex share ID N --follow` checks the revision, running allocation and
+actual weight via read-only polls without resending the write.
 
 Controller accounting is conservative across the asynchronous boundary:
 
@@ -331,11 +503,67 @@ late heartbeats from the old process. This prevents two processes from
 alternately claiming one physical device node or silently discarding active
 resource accounting.
 
+### Compute admission control
+
+`ComputeAdmission` applies only to a registered compute-only node. Set
+`ComputeAdmissionRequest.node_id` to the stable node ID. Omit the optional
+`drain` to observe, send true to hold new reservations or false to remove
+the hold. The response captures the node and `idle` together under the
+allocation lock. Idle means no outstanding reservations, not measured
+device inactivity. It is possible for a held node to be both busy and
+healthy. The hold does not change an existing lease.
+
+`NodeRecord.compute_drain_requested` (field 10) is independent of the
+Agent's own heartbeat admission. The effective `node.accepts_tasks` requires
+the Agent to accept work **and** no operator hold. Placement also requires
+healthy status. A hold persists across heartbeats and replacement of a
+compute Agent with the same node ID. It is in-memory Controller state,
+lost on Controller restart or reassignment to an ordinary process Agent.
+Older Controllers do not support this RPC. There is no administrator
+authentication: keep this control plane private to trusted operators.
+
+### Orderly compute retirement
+
+Only a dedicated compute Agent may send `HeartbeatRequest.retire_compute`
+(field 5). The owning instance must first stop polling, stop accepting
+commands, finish any executing slice and discard its sessions. It supplies
+a newer heartbeat generation and `runtime_status.accepts_tasks=false`.
+This is a final notification, **not** a request to drain a live Agent.
+As with ordinary heartbeats, use only trusted Agents and clients.
+
+The Controller atomically disables placement, fences the instance, and
+returns all reservations on the node. Interrupted sessions fail, previously
+accepted cancellations become canceled, and already-expired leases become
+expired. Other nodes and pending requests are unaffected. A duplicate final
+heartbeat of the same generation is idempotent until takeover. Earlier or
+later ordinary heartbeats cannot reactivate a retired instance. A fresh
+instance may immediately reclaim the node. `NodeRecord.compute_retired`
+(field 9) distinguishes explicit shutdown from heartbeat loss. Both report
+stale health for compatibility.
+
+If the final heartbeat is lost, normal heartbeat and lease timeouts apply.
+Older Controllers ignore the new field but process the admission change;
+takeover still requires timeout and release or expiry. No such early release
+is allowed for arbitrary processes or from silence alone.
+
+### Physical device ownership
+
+GPU UUIDs have one owner across all node IDs. The Controller checks `uuid`
+labels and NVIDIA `gpu:GPU-...` resource IDs when registering a node and
+when a stale node attempts to return. A stale owner retains its claim until
+its active allocations end. A GPU compute Agent must provide an identity.
+Legacy process-only inventories without UUIDs cannot be deduplicated by
+local ordinal and must not share devices with another Agent.
+
 One Controller stores independent records for every device-node `node_id`.
 Heartbeating one device node never refreshes another, and Agents do not
 communicate with each other. A Controller restart currently loses its in-memory
 records; a surviving Agent detects `ERROR_CODE_NOT_FOUND` on heartbeat and
-registers its complete inventory again.
+registers its complete inventory again. A compute Agent drops orphaned
+buffers before re-registering on this explicit error, not on transient
+connection failures. Allocation generations and compute operation IDs use
+independent randomized starting points on each Controller start. They are
+opaque, nonzero tokens, not durable counters. Old sessions cannot be resumed.
 
 ## Tasks and leases
 
@@ -385,6 +613,13 @@ command is acknowledged or discarded. Active allocations, pending tasks,
 unacknowledged commands, and cancellation work are never evicted by these
 history limits. Persistence remains a separate backend.
 
+Compute session commands are useful only for their exact allocation.
+Reconciliation discards pending launches, cancellations and share updates
+when that allocation has ended, even if the Agent never polls again.
+An acknowledgement already being processed remains protected. A missed
+heartbeat alone does not end an allocation. Ordinary process commands
+keep their existing retry and retention behavior.
+
 The Agent-side `BrpcControllerClient` exposes `ReportTaskState` through a
 strongly typed `TaskStateReport` and propagates the Controller's stable error
 codes. `DurableTaskResultOutbox` places terminal results on local storage before
@@ -397,6 +632,20 @@ apply that duration to their own monotonic clock, so host clock skew cannot
 prematurely expire work.
 
 ## Protocol compatibility
+
+`NodeRecord.compute_reservations` (field 8) is additive. Each entry is keyed
+by the node-local resource ID and reports Controller-reserved memory, units
+and share, including pending increases. Previously deployed Controllers omit
+this field, which means unknown reservation state, not an idle device. The
+read-only records are not part of the immutable node descriptor.
+
+The compute prototype adds
+`NodeDescriptor.compute_sessions_only` (10) and
+`ProcessSpec.compute_session_digest` (4). The latter selects a non-process
+task with empty argv, environment and working directory. The default is a
+fixed lease and exclusive slot. Shared or client-refreshed sessions require
+matching capabilities. Ordinary Agent `RenewLease` never extends a compute
+session. Upgrade the Controller before enabling these tasks.
 
 The package name `drex.control.v1` is part of the public compatibility surface.
 Within v1:

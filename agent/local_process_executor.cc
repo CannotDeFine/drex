@@ -119,6 +119,9 @@ std::optional<std::chrono::milliseconds> LeaseRemaining(
 }
 
 std::string ValidateProcessSpec(const api::ProcessSpec &process) {
+    if (!process.compute_session_digest().empty()) {
+        return "compute sessions cannot launch local processes";
+    }
     if (process.argv().empty() ||
         static_cast<std::size_t>(process.argv_size()) >
             control_limits::kMaximumArguments ||
