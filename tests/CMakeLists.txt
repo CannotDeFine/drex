@@ -1,3 +1,12 @@
+add_executable(weighted_dispatcher_test weighted_dispatcher_test.cc)
+target_link_libraries(weighted_dispatcher_test PRIVATE drex::agent_scheduling drex::project_warnings)
+drex_enable_static_analysis(weighted_dispatcher_test)
+add_test(NAME weighted_dispatcher_test COMMAND weighted_dispatcher_test)
+set_tests_properties(weighted_dispatcher_test PROPERTIES TIMEOUT 5 LABELS "unit;tsan")
+
+get_property(compute_tests DIRECTORY PROPERTY TESTS)
+set_property(TEST ${compute_tests} APPEND PROPERTY LABELS compute)
+
 add_test(NAME cuda_check_script_test
     COMMAND python3 -B ${CMAKE_CURRENT_SOURCE_DIR}/cuda_check_script_test.py)
 set_tests_properties(cuda_check_script_test PROPERTIES TIMEOUT 10 LABELS "unit;repository;tsan")
