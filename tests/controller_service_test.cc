@@ -761,6 +761,17 @@ bool TestNodeCommandPullLifecycle() {
     ok &= ExpectRpcError(rejected_cancel_rpc, api::ERROR_CODE_FAILED_PRECONDITION,
                          "rejected cancellation should remain pending");
 
+    api::RenewLeaseRequest renew_a;
+    renew_a.set_task_id("pull-task-a");
+    renew_a.set_lease_generation(submit_a_response.task().allocation().lease().generation());
+    renew_a.set_lease_duration_ms(40'000);
+    api::RenewLeaseResponse renew_a_response;
+    brpc::Controller renew_a_rpc;
+    service.RenewLease(&renew_a_rpc, &renew_a, &renew_a_response, nullptr);
+    ok &= ExpectRpcError(renew_a_rpc, api::ERROR_CODE_FAILED_PRECONDITION,
+                         "an Agent awaiting cancellation retry cannot renew the lease");
+    ok &= Expect(!renew_a_response.has_lease(), "rejected renewal must not grant a lease");
+
     api::PollNodeCommandsResponse cancellation_retry;
     brpc::Controller cancellation_retry_rpc;
     poll({}, 0, &cancellation_retry, &cancellation_retry_rpc);
