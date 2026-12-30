@@ -12,6 +12,7 @@
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -36,6 +37,13 @@ ABSL_FLAG(std::string, task_id, "", "Stable task identifier.");
 ABSL_FLAG(bool, details, false, "Expand node or task details in table output.");
 ABSL_FLAG(std::string, working_directory, "",
           "Absolute task working directory on the selected Agent.");
+ABSL_FLAG(std::string, dir, "", "Remote working directory for run (default DREX_WORKDIR).");
+ABSL_FLAG(std::string, mem, "", "Host memory for run, e.g. 512M or 2G (default 512M).");
+ABSL_FLAG(std::optional<std::int64_t>, gpu, std::nullopt,
+          "Request one GPU with this scheduling share (1..100) for run.");
+ABSL_FLAG(std::optional<std::int64_t>, dpu, std::nullopt,
+          "Request one DPU with this scheduling weight (1-100).");
+ABSL_FLAG(bool, follow, false, "Wait for a submitted task or a share update.");
 ABSL_FLAG(std::vector<std::string>, environment, {},
           "Comma-separated KEY=VALUE task environment entries.");
 ABSL_FLAG(std::int64_t, cpu_core_count, -1,
@@ -59,10 +67,10 @@ ABSL_FLAG(std::int64_t, gpu_share, 0,
           "GPU scheduling share required by submit (1..100).");
 ABSL_FLAG(std::int64_t, lease_duration_ms, 30'000,
           "Initial allocation lease duration for a submitted task.");
-ABSL_FLAG(std::int64_t, poll_interval_ms, 500,
-          "Task polling interval used by wait.");
-ABSL_FLAG(std::int64_t, wait_timeout_ms, 60'000,
-          "Overall wait timeout; zero waits indefinitely.");
+ABSL_FLAG(std::optional<std::int64_t>, poll_interval_ms, std::nullopt,
+          "Polling interval: 50ms for share --follow, 500ms for task state.");
+ABSL_FLAG(std::optional<std::int64_t>, wait_timeout_ms, std::nullopt,
+          "Timeout in ms: 60000 for wait, 10000 for share --follow, 0 (no limit) for watch or run --follow.");
 ABSL_FLAG(std::int64_t, page_size, 32,
           "Number of records returned by nodes or tasks (1..64).");
 ABSL_FLAG(std::string, page_token, "",
@@ -79,10 +87,18 @@ namespace {
 constexpr std::string_view kUsage = R"(drex controls tasks through the bRPC Controller.
 The legacy drex-client entrypoint accepts the same commands.
 
+Daily use:
+  drex run [--dir=/remote/work] [--gpu=40|--dpu=2] [--mem=512M] [--follow] -- /absolute/program [args...]
+  drex watch ID
+  drex share ID 60 [--follow]   (wait for this weight, not task exit)
+
+Set DREX_WORKDIR to reuse the remote working directory. Run generates a task
+ID unless you pass --task_id.
+
 Commands:
   drex config set controller HOST:PORT
   drex config get controller
-  drex status [flags]
+  drex status [ID] [flags]
   drex nodes [--details] [flags]
   drex tasks [--details] [flags]
   drex get ID [flags]
@@ -194,6 +210,18 @@ drex::client::ClientCommandInput MakeCommandInput(
         input.terminal_columns = terminal_size.ws_col;
     }
     input.working_directory = absl::GetFlag(FLAGS_working_directory);
+    input.directory = absl::GetFlag(FLAGS_dir);
+    input.memory = absl::GetFlag(FLAGS_mem);
+    input.gpu = absl::GetFlag(FLAGS_gpu);
+    input.dpu = absl::GetFlag(FLAGS_dpu);
+    input.follow = absl::GetFlag(FLAGS_follow);
+    if (!input.positional_arguments.empty() &&
+        input.positional_arguments.front() == "run" &&
+        input.working_directory.empty() && input.directory.empty()) {
+        if (const char *directory = std::getenv("DREX_WORKDIR")) {
+            input.directory = directory;
+        }
+    }
     input.cpu_core_count = absl::GetFlag(FLAGS_cpu_core_count);
     input.cpu_utilization_percent = absl::GetFlag(FLAGS_cpu_util);
     input.memory_bytes = absl::GetFlag(FLAGS_memory_bytes);
@@ -204,8 +232,12 @@ drex::client::ClientCommandInput MakeCommandInput(
     input.gpu_compute_units = absl::GetFlag(FLAGS_gpu_compute_units);
     input.gpu_share = absl::GetFlag(FLAGS_gpu_share);
     input.lease_duration_ms = absl::GetFlag(FLAGS_lease_duration_ms);
-    input.poll_interval_ms = absl::GetFlag(FLAGS_poll_interval_ms);
-    input.wait_timeout_ms = absl::GetFlag(FLAGS_wait_timeout_ms);
+    const bool sharing = !input.positional_arguments.empty() && input.positional_arguments.front() == "share";
+    input.poll_interval_ms = absl::GetFlag(FLAGS_poll_interval_ms).value_or(sharing ? 50 : 500);
+    const bool watching = input.follow || (!input.positional_arguments.empty() &&
+                                             input.positional_arguments.front() == "watch");
+    const auto default_timeout = sharing ? 10'000 : (watching ? 0 : 60'000);
+    input.wait_timeout_ms = absl::GetFlag(FLAGS_wait_timeout_ms).value_or(default_timeout);
     input.page_size = absl::GetFlag(FLAGS_page_size);
     input.page_token = absl::GetFlag(FLAGS_page_token);
     input.resource_id = absl::GetFlag(FLAGS_resource_id);
@@ -219,10 +251,13 @@ drex::client::ClientCommandInput MakeCommandInput(
 } // namespace
 
 int main(int argc, char **argv) {
+    if (argc == 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "help")) {
+        std::cout << kUsage << "\nUse --helpfull for all flags.\n";
+        return 0;
+    }
     absl::SetProgramUsageMessage(std::string(kUsage));
     const std::vector<char *> positionals = absl::ParseCommandLine(argc, argv);
     absl::InitializeLog();
-
     bool input_ok = false;
     std::string input_error;
     drex::client::ClientCommandInput input =
@@ -237,10 +272,9 @@ int main(int argc, char **argv) {
         return static_cast<int>(RunConfigCommand(input, config_options));
     }
     drex::client::ClientCommandParseResult parsed =
-        drex::client::ParseClientCommand(input);
+        drex::client::ParseClientCommand(std::move(input));
     if (!parsed.ok()) {
-        std::cerr << parsed.error << "\n\n"
-                  << kUsage;
+        std::cerr << parsed.error << "\nUse drex --help for examples.\n";
         return static_cast<int>(drex::client::ClientExitCode::kUsage);
     }
 

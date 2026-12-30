@@ -2,14 +2,19 @@
 
 #include "client/client_output.h"
 #include "common/control_limits.h"
+#include "common/diagnostic_text.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
+#include <iomanip>
 #include <iterator>
 #include <limits>
 #include <ostream>
+#include <random>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -77,7 +82,7 @@ ClientCommandParseResult ParseSubmit(const ClientCommandInput &input) {
         return ParseFailure("--task_id must contain 1 to 255 bytes");
     }
     if (input.positional_arguments.size() < 2) {
-        return ParseFailure("submit requires an absolute executable path");
+        return ParseFailure(input.positional_arguments.front() + " requires an absolute executable path");
     }
     if (input.positional_arguments[1].empty() ||
         input.positional_arguments[1].front() != '/') {
@@ -93,21 +98,25 @@ ClientCommandParseResult ParseSubmit(const ClientCommandInput &input) {
         return ParseFailure("--cpu_core_count must not exceed 65536");
     }
     const std::int64_t cpu_core_count = input.cpu_core_count == -1
-                                            ? (input.gpu_count > 0 ? 0 : 1)
+                                            ? (input.gpu_count > 0 || input.dpu ? 0 : 1)
                                             : input.cpu_core_count;
     if (input.cpu_utilization_percent < 0 || input.cpu_utilization_percent > 100 ||
         (cpu_core_count == 0 && input.cpu_utilization_percent != 0)) {
         return ParseFailure("--cpu_util must be 1..100 for a CPU allocation, or zero for legacy behavior");
     }
     if ((cpu_core_count == 0) != (input.memory_bytes == 0) ||
-        (cpu_core_count == 0 && input.gpu_count == 0)) {
+        (cpu_core_count == 0 && input.gpu_count == 0 && !input.dpu)) {
         return ParseFailure(
-            "request positive CPU cores and host memory together, or GPU resources without host limits");
+            "request positive CPU cores and host memory together, or an accelerator without host limits");
     }
     const bool has_gpu_constraints =
         !input.gpu_profile.empty() || !input.gpu_minimum_tier.empty() ||
         input.gpu_memory_bytes != 0 || input.gpu_compute_units != 0 ||
         input.gpu_share != 0;
+    if (input.dpu && (has_gpu_constraints || input.gpu_count != 0 || input.gpu ||
+                      *input.dpu < 1 || *input.dpu > 100)) {
+        return ParseFailure("--dpu requires a weight from 1 to 100 and cannot be combined with GPU options");
+    }
     if (input.gpu_count < 0 || input.gpu_count > 1) {
         return ParseFailure(
             "--gpu_count must be 0 or 1 for the current XSched backend");
@@ -188,6 +197,7 @@ ClientCommandParseResult ParseSubmit(const ClientCommandInput &input) {
 
     ClientCommand command;
     command.kind = ClientCommandKind::kSubmit;
+    command.task_id = input.task_id;
     auto *request = &command.submit_request;
     request->set_lease_duration_ms(
         static_cast<std::uint64_t>(input.lease_duration_ms));
@@ -210,6 +220,12 @@ ClientCommandParseResult ParseSubmit(const ClientCommandInput &input) {
         gpu->set_utilization_percent(
             static_cast<std::uint32_t>(input.gpu_share));
     }
+    if (input.dpu) {
+        auto *dpu = task->mutable_resources()->add_compute_resources();
+        dpu->set_kind(api::COMPUTE_KIND_DPU);
+        dpu->set_count(1);
+        dpu->set_utilization_percent(static_cast<std::uint32_t>(*input.dpu));
+    }
     auto *process = task->mutable_process();
     for (auto argument = std::next(input.positional_arguments.begin());
          argument != input.positional_arguments.end(); ++argument) {
@@ -221,10 +237,9 @@ ClientCommandParseResult ParseSubmit(const ClientCommandInput &input) {
     return {std::move(command), {}};
 }
 
-ClientCommandParseResult ParseWait(const ClientCommandInput &input) {
-    ClientCommandParseResult parsed =
-        ParseTaskLookup(input, ClientCommandKind::kWait);
-    if (!parsed.ok()) {
+ClientCommandParseResult WithPolling(ClientCommandParseResult parsed,
+                                     const ClientCommandInput &input) {
+    if (!parsed.command.has_value()) {
         return parsed;
     }
     if (input.poll_interval_ms <= 0) {
@@ -237,13 +252,86 @@ ClientCommandParseResult ParseWait(const ClientCommandInput &input) {
         std::chrono::milliseconds(input.poll_interval_ms);
     parsed.command->wait_timeout =
         std::chrono::milliseconds(input.wait_timeout_ms);
+    parsed.command->follow = input.follow;
     return parsed;
+}
+
+std::optional<std::uint64_t> ParseAmount(std::string_view text) {
+    std::uint64_t value = 0;
+    const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (result.ec != std::errc{} || result.ptr != text.data() + text.size() || value == 0) {
+        return std::nullopt;
+    }
+    return value;
+}
+
+std::optional<std::uint64_t> RunMemory(std::string_view text) {
+    if (text.empty()) {
+        return 512ULL << 20;
+    }
+    const char unit = text.back();
+    if (unit != 'M' && unit != 'G') {
+        return std::nullopt;
+    }
+    const auto value = ParseAmount(text.substr(0, text.size() - 1));
+    const unsigned shift = unit == 'M' ? 20 : 30;
+    if (!value || *value > (std::numeric_limits<std::uint64_t>::max() >> shift)) {
+        return std::nullopt;
+    }
+    return *value << shift;
+}
+
+ClientCommandParseResult ParseRun(ClientCommandInput &input) {
+    if (!input.directory.empty() && !input.working_directory.empty()) {
+        return ParseFailure("choose either --dir or --working_directory");
+    }
+    if (input.working_directory.empty()) {
+        input.working_directory = input.directory;
+    }
+    if (input.working_directory.empty() || input.working_directory.front() != '/') {
+        return ParseFailure("run requires an absolute Agent directory via --dir or DREX_WORKDIR");
+    }
+    if (input.gpu) {
+        if (input.gpu_count != 0 || input.gpu_share != 0) {
+            return ParseFailure("use --gpu alone or --gpu_count with --gpu_share");
+        }
+        if (*input.gpu < 1 || *input.gpu > 100) {
+            return ParseFailure("--gpu must be between 1 and 100");
+        }
+        input.gpu_count = 1;
+        input.gpu_share = *input.gpu;
+    }
+    if (!input.memory.empty() && input.memory_bytes != 0) {
+        return ParseFailure("choose either --mem or --memory_bytes");
+    }
+    // Match submit: accelerator-only work reserves no host capacity unless
+    // the caller asks for memory or cores.
+    const bool accelerator_only = (input.gpu_count > 0 || input.dpu) && input.memory.empty() &&
+                                  input.memory_bytes == 0 && input.cpu_core_count <= 0;
+    if (input.memory_bytes == 0 && !accelerator_only) {
+        const auto bytes = RunMemory(input.memory);
+        if (!bytes) {
+            return ParseFailure("--mem requires a positive size such as 512M or 2G");
+        }
+        input.memory_bytes = *bytes;
+    }
+    if (input.memory_bytes != 0 && input.cpu_core_count == -1) {
+        input.cpu_core_count = 1;
+    }
+    if (input.task_id.empty()) {
+        std::random_device random;
+        std::ostringstream id;
+        id << "job-" << std::hex << std::setfill('0') << std::setw(8) << random()
+           << std::setw(8) << random();
+        input.task_id = id.str();
+    }
+    return ParseSubmit(input);
 }
 
 ClientCommandParseResult ParseShare(const ClientCommandInput &input) {
     ClientCommandParseResult parsed =
         ParseTaskLookup(input, ClientCommandKind::kShare);
-    if (!parsed.ok()) {
+    if (!parsed.command) {
         return parsed;
     }
     if (input.compute_share <= 0 || input.compute_share > 100) {
@@ -265,7 +353,7 @@ ClientCommandParseResult ApplyOutputFormat(ClientCommandParseResult parsed,
                                            const std::string &format,
                                            bool rich_output, bool details,
                                            std::size_t terminal_columns) {
-    if (!parsed.ok()) {
+    if (!parsed.command) {
         return parsed;
     }
     parsed.command->terminal_columns = terminal_columns;
@@ -286,7 +374,7 @@ ClientCommandParseResult ApplyOutputFormat(ClientCommandParseResult parsed,
 ClientExitCode ReportRpcFailure(const ControllerCallStatus &call,
                                 CommandStreams streams) {
     streams.error << "Controller RPC failed (" << call.error_code
-                  << "): " << call.message << '\n';
+                  << "): " << diagnostics::FormatValue(call.message, 1024) << '\n';
     return ClientExitCode::kRpcFailure;
 }
 
@@ -394,16 +482,89 @@ ClientExitCode ShowStatus(ControllerClient &client, const ClientCommand &command
     return ClientExitCode::kSuccess;
 }
 
-ClientExitCode WaitForTask(ControllerClient &client, const ClientCommand &command,
-                           CommandStreams streams) {
+bool PauseBeforePoll(const ClientCommand &command, std::chrono::steady_clock::time_point started) {
+    auto delay = command.poll_interval;
+    if (command.wait_timeout.count() != 0) {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started);
+        if (elapsed >= command.wait_timeout) {
+            return false;
+        }
+        delay = std::min(delay, command.wait_timeout - elapsed);
+    }
+    std::this_thread::sleep_for(delay);
+    return true;
+}
+
+bool SameShareRevision(const api::TaskRecord &task, const api::UpdateTaskComputeShareRequest &request,
+                       const api::TaskComputeShareUpdate &initial) {
+    const auto &update = task.compute_share_update();
+    return task.spec().task_id() == request.task_id() && task.state() == api::TASK_STATE_RUNNING &&
+           !initial.allocation_id().empty() && task.allocation().allocation_id() == initial.allocation_id() &&
+           update.allocation_id() == initial.allocation_id() && update.revision() != 0 &&
+           update.revision() == initial.revision() && update.resource_id() == initial.resource_id() &&
+           (request.resource_id().empty() || update.resource_id() == request.resource_id()) &&
+           update.target_utilization_percent() == request.utilization_percent();
+}
+
+bool AppliedShare(const api::TaskRecord &task) {
+    const auto &update = task.compute_share_update();
+    const auto &resources = task.allocation().compute_resources();
+    return update.state() == api::TASK_COMPUTE_SHARE_UPDATE_STATE_APPLIED &&
+           std::any_of(resources.begin(), resources.end(), [&](const auto &resource) {
+               return resource.resource_id() == update.resource_id() &&
+                      resource.utilization_percent() == update.target_utilization_percent();
+           });
+}
+
+ClientExitCode UpdateShare(ControllerClient &client, const ClientCommand &command, CommandStreams streams) {
     const auto started = std::chrono::steady_clock::now();
+    const auto &request = command.share_request;
+    auto result = client.UpdateTaskComputeShare(request);
+    if (!command.follow || !result.call.ok()) {
+        return FinishCall(result, command, streams);
+    }
+    const auto initial = result.task.compute_share_update();
+    for (;;) {
+        const auto &update = result.task.compute_share_update();
+        const bool matches = SameShareRevision(result.task, request, initial);
+        if (!matches || update.state() != api::TASK_COMPUTE_SHARE_UPDATE_STATE_PENDING) {
+            const auto printed = FinishCall(result, command, streams);
+            if (printed != ClientExitCode::kSuccess) {
+                return printed;
+            }
+            if (matches && AppliedShare(result.task)) {
+                return ClientExitCode::kSuccess;
+            }
+            streams.error << "share revision " << initial.revision()
+                          << " was not confirmed for this running allocation\n";
+            return ClientExitCode::kTaskUnsuccessful;
+        }
+        if (!PauseBeforePoll(command, started)) {
+            streams.error << "timed out waiting for share revision " << initial.revision()
+                          << "; check drex status " << diagnostics::FormatValue(request.task_id(), 1024) << '\n';
+            return ClientExitCode::kWaitTimeout;
+        }
+        result = client.GetTask(request.task_id());
+        if (!result.call.ok()) {
+            return ReportRpcFailure(result.call, streams);
+        }
+    }
+}
+
+ClientExitCode WaitForTask(ControllerClient &client,
+                           const ClientCommand &command,
+                           CommandStreams streams,
+                           std::optional<TaskCallResult> submitted = std::nullopt) {
+    const auto started = std::chrono::steady_clock::now();
+    auto result = submitted ? std::move(*submitted) : client.GetTask(command.task_id);
+    std::string previous;
     while (true) {
-        TaskCallResult result = client.GetTask(command.task_id);
         if (!result.call.ok()) {
             return FinishCall(result, command, streams);
         }
         if (IsTerminalTaskState(result.task.state())) {
-            const auto state = result.task.state();
+            const api::TaskState state = result.task.state();
             const auto printed = FinishCall(result, command, streams);
             if (printed != ClientExitCode::kSuccess) {
                 return printed;
@@ -412,18 +573,21 @@ ClientExitCode WaitForTask(ControllerClient &client, const ClientCommand &comman
                        ? ClientExitCode::kSuccess
                        : ClientExitCode::kTaskUnsuccessful;
         }
-        const auto elapsed = std::chrono::steady_clock::now() - started;
-        if (command.wait_timeout.count() != 0 && elapsed >= command.wait_timeout) {
-            streams.error << "timed out waiting for task " << command.task_id << '\n';
+        if (command.follow) {
+            const std::string progress = TaskProgress(result.task);
+            if (progress != previous) {
+                streams.error << progress << '\n' << std::flush;
+                previous = progress;
+            }
+        }
+
+        if (!PauseBeforePoll(command, started)) {
+            streams.error << "timed out waiting for task " << diagnostics::FormatValue(command.task_id, 1024)
+                          << '\n';
             return ClientExitCode::kWaitTimeout;
         }
-        auto delay = command.poll_interval;
-        if (command.wait_timeout.count() != 0) {
-            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-                command.wait_timeout - elapsed);
-            delay = std::min(delay, std::max(remaining, std::chrono::milliseconds(1)));
-        }
-        std::this_thread::sleep_for(delay);
+
+        result = client.GetTask(command.task_id);
     }
 }
 
@@ -431,49 +595,68 @@ ClientExitCode WaitForTask(ControllerClient &client, const ClientCommand &comman
 
 bool ClientCommandParseResult::ok() const { return command.has_value(); }
 
-ClientCommandParseResult ParseClientCommand(const ClientCommandInput &input) {
+ClientCommandParseResult ParseClientCommand(ClientCommandInput input) {
     if (input.positional_arguments.empty()) {
-        return ParseFailure(
-            "a command is required: status, submit, nodes, get, tasks, cancel, share, or wait");
+        return ParseFailure("a command is required; run drex --help for the list");
     }
 
-    const std::string &name = input.positional_arguments.front();
-    if (name == "submit") {
-        return ApplyOutputFormat(ParseSubmit(input), input.output_format,
-                                 input.rich_output, input.details, input.terminal_columns);
+    auto &args = input.positional_arguments;
+    const auto finish = [&input](ClientCommandParseResult parsed) {
+        return ApplyOutputFormat(std::move(parsed), input.output_format, input.rich_output,
+                                 input.details, input.terminal_columns);
+    };
+    const std::string name = args.front();
+    if (name != "run" && (input.gpu || input.dpu || !input.directory.empty() || !input.memory.empty())) {
+        return ParseFailure("--dir, --mem, --gpu and --dpu are options for run");
     }
-    if (name == "status") {
-        return ApplyOutputFormat(ParseList(input, ClientCommandKind::kStatus),
-                                 input.output_format, input.rich_output, input.details, input.terminal_columns);
+    if (name == "run" || name == "submit") {
+        auto parsed = name == "run" ? ParseRun(input) : ParseSubmit(input);
+        if (input.follow) {
+            parsed = WithPolling(std::move(parsed), input);
+        }
+        return finish(std::move(parsed));
+    }
+    if (input.follow && name != "share") {
+        return ParseFailure("--follow requires run, submit or share");
+    }
+    if (name == "share" && args.size() == 3) {
+        const auto amount = ParseAmount(args.back());
+        if (!amount || *amount > 100 || input.compute_share != 0) {
+            return ParseFailure("share requires one target between 1 and 100");
+        }
+        input.compute_share = static_cast<std::int64_t>(*amount);
+        args.pop_back();
     }
     if (name == "nodes") {
-        return ApplyOutputFormat(ParseList(input, ClientCommandKind::kNodes),
-                                 input.output_format, input.rich_output, input.details, input.terminal_columns);
+        return finish(ParseList(input, ClientCommandKind::kNodes));
     }
-    if (name == "get") {
-        return ApplyOutputFormat(
-            ParseTaskLookup(input, ClientCommandKind::kGet),
-            input.output_format, input.rich_output, input.details, input.terminal_columns);
+    if (name == "get" || (name == "status" && (args.size() > 1 || !input.task_id.empty()))) {
+        return finish(
+            ParseTaskLookup(input, ClientCommandKind::kGet));
+    }
+    if (name == "status") {
+        return finish(ParseList(input, ClientCommandKind::kStatus));
     }
     if (name == "tasks") {
-        return ApplyOutputFormat(ParseList(input, ClientCommandKind::kTasks),
-                                 input.output_format, input.rich_output, input.details, input.terminal_columns);
+        return finish(ParseList(input, ClientCommandKind::kTasks));
     }
     if (name == "cancel") {
-        return ApplyOutputFormat(
-            ParseTaskLookup(input, ClientCommandKind::kCancel),
-            input.output_format, input.rich_output, input.details, input.terminal_columns);
+        return finish(
+            ParseTaskLookup(input, ClientCommandKind::kCancel));
     }
     if (name == "share") {
-        return ApplyOutputFormat(ParseShare(input), input.output_format,
-                                 input.rich_output, input.details, input.terminal_columns);
+        auto parsed = ParseShare(input);
+        if (input.follow) {
+            parsed = WithPolling(std::move(parsed), input);
+        }
+        return finish(std::move(parsed));
     }
-    if (name == "wait") {
-        return ApplyOutputFormat(ParseWait(input), input.output_format,
-                                 input.rich_output, input.details, input.terminal_columns);
+    if (name == "wait" || name == "watch") {
+        input.follow = name == "watch";
+        return finish(
+            WithPolling(ParseTaskLookup(input, ClientCommandKind::kWait), input));
     }
-    return ParseFailure("unknown command '" + name +
-                        "'; expected status, submit, nodes, get, tasks, cancel, share, or wait");
+    return ParseFailure("unknown command '" + name + "'");
 }
 
 ClientExitCode RunClientCommand(ControllerClient &client,
@@ -483,9 +666,16 @@ ClientExitCode RunClientCommand(ControllerClient &client,
     switch (command.kind) {
     case ClientCommandKind::kStatus:
         return ShowStatus(client, command, streams);
-    case ClientCommandKind::kSubmit:
-        return FinishCall(client.SubmitTask(command.submit_request),
-                          command, streams);
+    case ClientCommandKind::kSubmit: {
+        auto result = client.SubmitTask(command.submit_request);
+        if (!result.call.ok()) {
+            streams.error << "task " << diagnostics::FormatValue(command.task_id, 1024) << '\n';
+        }
+        if (command.follow) {
+            return WaitForTask(client, command, streams, std::move(result));
+        }
+        return FinishCall(result, command, streams);
+    }
     case ClientCommandKind::kNodes: {
         api::ListNodesRequest request;
         request.set_page_size(command.page_size);
@@ -507,9 +697,7 @@ ClientExitCode RunClientCommand(ControllerClient &client,
         return FinishCall(client.CancelTask(command.task_id),
                           command, streams);
     case ClientCommandKind::kShare:
-        return FinishCall(
-            client.UpdateTaskComputeShare(command.share_request),
-            command, streams);
+        return UpdateShare(client, command, streams);
     case ClientCommandKind::kWait:
         return WaitForTask(client, command, streams);
     }

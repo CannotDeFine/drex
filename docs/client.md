@@ -76,6 +76,44 @@ The legacy `--task_id=ID` spelling remains supported. If both are supplied,
 they must match. IDs beginning with a hyphen can use `--task_id`.
 Submission retains its existing flags and shell-free executable argument rules.
 
+Set `DREX_WORKDIR` to the **Agent's** existing working directory to reuse it
+across `run` commands. Only `run` uses `DREX_WORKDIR`, and an explicit `--dir` or `--working_directory` takes priority.
+The selected Agent must allow the working directory and executable. The
+client does not upload files or run a local shell on the Agent.
+
+```sh
+drex run --follow -- /usr/bin/sleep 5
+drex run --task_id=fg --gpu=40 --mem=2G -- /srv/drex/bin/gpu-worker
+drex status
+drex status fg
+drex watch fg
+```
+
+`run` submits once and returns immediately unless you add `--follow`. It
+generates a new ID for each invocation. Supply a stable `--task_id` for
+retries or to give the task a memorable name. The defaults are one CPU core,
+512 MiB of host memory and no GPU. With `--gpu` or `--dpu` alone, `run`
+reserves no host CPU or memory, like `submit`; add `--mem` for one core and
+that much host memory. Agents without per-device admission
+require a host reservation. Override the defaults with `--cpu_core_count`,
+`--mem` (positive whole numbers with M for MiB or G for GiB) and `--gpu`
+(one GPU with a scheduling share of 1 through 100). Use `--gpu_profile` to
+restrict placement. The existing explicit `submit` form remains available.
+
+`status` shows the first page of nodes and tasks. `status ID` looks up one
+task like `get ID`. Use `drex nodes` to inspect capacity and admission. While a GPU
+task runs, `drex share fg 60` requests a new share. Use `drex cancel fg` to
+request cancellation. The commands `get`, `share`, `wait`, `watch` and
+`cancel` also accept `--task_id` in place of a positional ID.
+
+`watch ID` and `run --follow` print a short line to standard error when the
+observed state, placement or share update changes. They poll every 500 ms
+by default and may miss brief transitions. Standard output contains only
+the final task record in the selected format. Ctrl+C stops observation and
+leaves the task running. Use `--poll_interval_ms` and `--wait_timeout_ms` to
+adjust polling and the overall timeout. The default timeout is unlimited
+for `watch`, `submit --follow` and `run --follow`, and 60 seconds for plain `wait`.
+
 ## Submit
 
 Submit a CPU task with a stable task ID, resource request, lease, and shell-free
@@ -132,9 +170,11 @@ relative queue weight, not an absolute utilization limit. `--gpu_profile` and
 `--gpu_memory_bytes` and `--gpu_compute_units` request optional device capacity
 that the Controller reserves and accounts. XSched UP does not enforce either
 dimension in hardware. Omitting those four constraints allows any executable
-GPU on the pool. Other accelerator kinds and network requirements remain
-available in the public protobuf API but are not yet exposed as first-party CLI
-flags.
+GPU on the pool. The `run` shorthand also accepts `--dpu=N` for one DPU with
+weight 1 through 100. This submits a resource request, not a DPU driver. No
+first-party Agent provides one yet. GPU and DPU flags are mutually
+exclusive. Other accelerator kinds and network requirements remain available
+in the public protobuf API.
 
 Task IDs contain at most 255 encoded bytes and make submission retries
 idempotent. The CLI rejects an oversized ID and an oversized process
@@ -222,6 +262,24 @@ JSON is the authoritative machine-readable update state. Compact tables include
 a short reason for pending, rejected, or superseded updates on active tasks.
 Use `get` or `--details` for the full revision, resource ID, previous/target
 shares, and diagnostic.
+
+For a direct confirmation, use `drex share ID 25 --follow`. It submits
+one update and polls the task every 50 ms for up to 10 seconds. Override
+with `--poll_interval_ms` and `--wait_timeout_ms` (0 means no limit).
+Only a matching applied revision on the same running allocation succeeds.
+The command prints one final snapshot, not intermediate JSON. A rejected
+or superseded update is unsuccessful. A timeout or RPC error does not
+cancel the task or roll the request back: check `drex status ID` before
+retrying. A poll already in progress may exceed the local timeout.
+
+For two sessions sharing a single device, release weight first:
+
+```bash
+drex share "$TASK_A" 25 --follow && drex share "$TASK_B" 75 --follow
+```
+
+These are separate changes, not a transaction. Another session could
+claim the released capacity between them.
 
 ## Query, cancel, and wait
 
@@ -327,8 +385,8 @@ scripting:
 | 0 | RPC/local config operation succeeded, or `wait` observed `TASK_STATE_SUCCEEDED`. |
 | 1 | Command-line usage, validation, or local configuration error. |
 | 2 | Controller application error or bRPC transport failure. |
-| 3 | `wait` observed failed, canceled, or expired. |
-| 4 | `wait` reached its overall timeout. |
+| 3 | Unsuccessful task or unconfirmed share revision. |
+| 4 | Task or share confirmation wait reached its timeout. |
 | 5 | The Controller response could not be serialized or written. |
 
 Controller application errors include their stable numeric
