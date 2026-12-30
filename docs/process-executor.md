@@ -90,7 +90,9 @@ process.
 GPU-only allocations reserve no host CPU or memory and do not require a task
 isolator. They still use a distinct process group. The executor observes leader
 exit with `waitid(..., WNOWAIT)`, kills remaining group members, and withholds
-the terminal event until no live member remains. It reaps the leader only
+the terminal event until no live member remains. A member whose main thread
+has exited stays live until its last thread exits, because those threads can
+still hold device files. The executor reaps the leader only
 after cleanup, preventing PID/process-group reuse. Cleanup failures drain the
 accelerator path independently. This is not cgroup-equivalent containment:
 trusted workloads must not escape their group with `setsid` or `setpgid`, and
