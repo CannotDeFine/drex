@@ -12,6 +12,8 @@
 /xsched/
 *.a
 *.cubin
+*.xclbin
+*.xo
 *.engine
 *.log
 *.o

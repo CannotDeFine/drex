@@ -122,7 +122,7 @@ The legacy drex-client entrypoint accepts the same commands.
 
 Daily use:
   drex demo [--cuda] [--uneven] [--seconds 3]  (private three-node sharing demo)
-  drex pool [--cuda] [--reference] [--check|--coverage|--demo|--elastic|--fairness]
+  drex pool [--cuda] [--u55c-sim|--u55c] [--reference] [--check|--coverage|--demo|--elastic|--fairness]
   drex probe NODE... [--device DEVICE] [--fairness] [--output=json]  (verify named idle compute Agents)
   drex predict MODEL.json [--device cpu] [--burst auto|--shard]  (CSV features on stdin, scores on stdout)
   drex nearest BANK.csv --features COL... [-k N]  (CSV queries on stdin, matches on stdout)

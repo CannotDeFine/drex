@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Source-tree launcher. Hardware is opt-in; never fall back to simulation.
+set -euo pipefail
+
+root="$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")"
+build=standard
+board=(--u55c-sim)
+mode=(--demo)
+for arg in "$@"; do
+    case "$arg" in
+    --u55c)
+        board=()
+        build=u55c-host
+        ;;
+    --u55c-sim) board=() ;;
+    --demo | --check | --coverage | --elastic | --fairness) mode=() ;;
+    esac
+done
+
+client="${DREX_CLIENT_BINARY:-$root/build/$build/client/drex}"
+if [[ ! -x "$client" ]]; then
+    echo "Missing DReX client: $client. See docs/u55c.md or set DREX_CLIENT_BINARY." >&2
+    exit 1
+fi
+exec "$client" pool "${board[@]}" "${mode[@]}" "$@"
