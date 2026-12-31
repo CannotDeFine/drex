@@ -25,7 +25,7 @@ std::string ReadText(const char *value, std::size_t limit) {
     if (value == nullptr || *value == '\0' || strnlen(value, limit + 1) > limit) {
         throw std::runtime_error("missing or too long provider identity");
     }
-    const std::string result(value);
+    std::string result(value);
     if (std::any_of(result.begin(), result.end(), [](unsigned char c) { return c < 32 || c == 127; })) {
         throw std::runtime_error("invalid provider identity");
     }

@@ -1922,7 +1922,7 @@ Status ResourceController::CancelTask(TaskCancellationRequest request, TaskCance
             record.state = TaskState::kCanceling;
             record.status_message = std::move(request.message);
         } else {
-            const auto status = FinishTask(&record, TaskState::kCanceled, std::move(request.message));
+            auto status = FinishTask(&record, TaskState::kCanceled, std::move(request.message));
             if (!status.ok()) {
                 return status;
             }
