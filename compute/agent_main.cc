@@ -1,6 +1,7 @@
 #include "agent/agent_runtime.h"
 #include "agent/agent_service.h"
 #include "agent/node_command_runtime.h"
+#include "compute/operator_registry.h"
 #include "compute/service.h"
 #include "compute/target.h"
 
@@ -14,19 +15,43 @@
 #include <future>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 ABSL_FLAG(std::string, controller_address, "127.0.0.1:8070", "DReX Controller address.");
 ABSL_FLAG(std::string, listen_address, "127.0.0.1:8064", "Local status endpoint of this compute Agent.");
 ABSL_FLAG(std::string, node_id, "compute-1", "Unique node ID.");
-ABSL_FLAG(std::string, device, "cpu", "cpu, gpu, fpga, npu, dpu, asic or explicit sim-{fpga,npu,dpu,asic}.");
+ABSL_FLAG(std::string, device, "cpu", "cpu, gpu, fpga, npu, dpu, asic, sim-{fpga,npu,dpu,asic} or [sim-]custom:NAME.");
 ABSL_FLAG(std::uint32_t, max_sessions, 1, "Concurrent sessions on this device (1 exclusive, 2..8 weighted).");
 ABSL_FLAG(std::string, tier, "medium", "Operator-assigned device tier: low, medium or high.");
 ABSL_FLAG(std::string, provider, "", "Absolute path to a trusted local DReX compute provider v1 library.");
+ABSL_FLAG(std::vector<std::string>, operators, {},
+          "Absolute paths to trusted operator libraries. They drive the device when it has no compute provider.");
 ABSL_FLAG(std::uint32_t, ordinal, 0, "Zero-based visible CUDA device or provider board ordinal.");
 ABSL_FLAG(std::string, expect_uid, "", "Require this CUDA UUID or provider UID before registration.");
 ABSL_FLAG(std::string, expect_model, "", "Require this exact device model before registration.");
+
+namespace {
+// Built-in kinds keep their own backends. Anything else needs a library
+// that drives it: a compute provider, or operators alone.
+std::unique_ptr<drex::compute::Backend> OpenDevice(const drex::compute::Target &target, const std::string &provider,
+                                                   const std::vector<std::string> &libraries, std::uint32_t ordinal) {
+    using drex::compute::Kind;
+    if (!provider.empty()) {
+        return drex::compute::LoadProvider(target, provider, ordinal);
+    }
+    const bool builtin = target.kind == Kind::kCpu || target.kind == Kind::kGpu;
+    if (builtin || (target.simulated && target.kind != Kind::kCustom)) {
+        return drex::compute::MakeBackend(target.simulated ? "cpu" : target.Name(), ordinal);
+    }
+    if (libraries.empty()) {
+        throw std::invalid_argument("no hardware backend for " + target.Name() + "; add --provider or --operators");
+    }
+    return drex::compute::OperatorRegistry::MakeDevice(target, libraries.front(), ordinal);
+}
+} // namespace
 
 int main(int argc, char **argv) {
     try {
@@ -44,30 +69,34 @@ int main(int argc, char **argv) {
         }
         const auto provider = absl::GetFlag(FLAGS_provider);
         const auto ordinal = absl::GetFlag(FLAGS_ordinal);
-        auto backend = provider.empty() ? drex::compute::MakeBackend(target.simulated ? "cpu" : device, ordinal)
-                                        : drex::compute::LoadProvider(target, provider, ordinal);
+        const auto libraries = absl::GetFlag(FLAGS_operators);
+        auto backend = OpenDevice(target, provider, libraries, ordinal);
         if (const auto expected = absl::GetFlag(FLAGS_expect_uid); !expected.empty()) {
             const auto board = backend->Board();
             if (expected != (board ? board->uid : backend->GpuUuid())) {
                 throw std::invalid_argument("unexpected device UID");
             }
         }
-        auto node = drex::compute::Inventory({absl::GetFlag(FLAGS_node_id), absl::GetFlag(FLAGS_listen_address),
-                                              device, absl::GetFlag(FLAGS_max_sessions),
-                                              drex::compute::ParseTier(absl::GetFlag(FLAGS_tier))},
-                                             *backend);
+        const drex::compute::AgentOptions options{absl::GetFlag(FLAGS_node_id), absl::GetFlag(FLAGS_listen_address),
+                                                  device, absl::GetFlag(FLAGS_max_sessions),
+                                                  drex::compute::ParseTier(absl::GetFlag(FLAGS_tier))};
+        // Check the identity before running anything on the device.
+        const auto identity = drex::compute::Inventory(options, *backend);
         if (const auto model = absl::GetFlag(FLAGS_expect_model);
-            !model.empty() && model != node.compute_resources.front().model) {
+            !model.empty() && model != identity.compute_resources.front().model) {
             throw std::invalid_argument("unexpected device model");
         }
         backend->Prepare();
+        drex::compute::OperatorRegistry operators(*backend, target.Name(), ordinal);
+        for (const auto &library : libraries) {
+            operators.Load(library);
+        }
+        const auto node = drex::compute::Inventory(options, *backend, &operators);
         drex::agent::BrpcControllerClient client({absl::GetFlag(FLAGS_controller_address)});
         if (!client.ready()) {
             throw std::runtime_error(client.initialization_error());
         }
-        drex::compute::Service service(*backend, node, [&client](const drex::agent::TaskStateReport &report) {
-            return client.ReportTaskState(report);
-        });
+        drex::compute::Service service(*backend, node, [&client](const drex::agent::TaskStateReport &report) { return client.ReportTaskState(report); }, &operators);
         brpc::Channel relay;
         brpc::ChannelOptions channel_options;
         channel_options.max_retry = 0;
@@ -89,11 +118,11 @@ int main(int argc, char **argv) {
             return workload;
         });
         brpc::Server server;
-        brpc::ServerOptions options;
-        options.has_builtin_services = false;
-        options.max_concurrency = 4;
+        brpc::ServerOptions server_options;
+        server_options.has_builtin_services = false;
+        server_options.max_concurrency = 4;
         if (server.AddService(&status, brpc::SERVER_DOESNT_OWN_SERVICE) != 0 ||
-            server.Start(node.endpoint.c_str(), &options) != 0) {
+            server.Start(node.endpoint.c_str(), &server_options) != 0) {
             throw std::runtime_error("cannot start compute Agent on " + node.endpoint);
         }
 
@@ -108,15 +137,15 @@ int main(int argc, char **argv) {
         }
         std::cerr << "compute.ready " << node.node_id << " " << node.compute_resources.front().model
                   << " " << node.endpoint << '\n';
-        drex::compute::v1::PollRequest identity;
-        identity.set_node_id(node.node_id);
-        identity.set_agent_instance_id(instance);
+        drex::compute::v1::PollRequest caller;
+        caller.set_node_id(node.node_id);
+        caller.set_agent_instance_id(instance);
         // One blocked Wait must not prevent another session from submitting work.
         std::atomic<bool> stop{false};
         std::vector<std::future<void>> pollers;
         const auto poll = [&]() {
             while (!stop && !brpc::IsAskedToQuit()) {
-                service.Step(relay, identity);
+                service.Step(relay, caller);
             }
         };
         try {

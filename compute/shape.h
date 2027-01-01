@@ -41,6 +41,17 @@ constexpr char kApplyLabel[] = "drex.compute.apply";
 constexpr char kApplyMode[] = "resident-f32-v1";
 constexpr char kIterateLabel[] = "drex.compute.iterate";
 constexpr char kIterateMode[] = "square-f32-v1";
+// Operators are advertised as one label each: prefix + name = version. The
+// Controller matches these labels like any other and never interprets them.
+constexpr char kOperatorLabel[] = "drex.operator.";
+constexpr char kOperatorInfoLabel[] = "drex.operator-info.";
+// Devices that offer operators but no matrix primitives.
+constexpr char kOperatorProfile[] = "drex-operators-v1";
+constexpr char kOperatorReferenceProfile[] = "drex-operators-reference-v1";
+constexpr std::size_t kMaxOperators = 16;
+constexpr std::size_t kMaxOperatorName = 64;
+constexpr std::size_t kMaxOperatorBytes = std::size_t{1024} * 1024;
+constexpr std::uint32_t kMaxOperatorSteps = 16384;
 constexpr std::uint32_t kMaxSteps = 128;
 constexpr std::chrono::seconds kIterationTimeout{15};
 constexpr std::uint32_t kMaxParts = 8;

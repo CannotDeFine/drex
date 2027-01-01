@@ -11,10 +11,13 @@
 #include <openssl/rand.h>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <thread>
+#include <tuple>
 #include <utility>
 
 namespace drex::compute {
@@ -79,6 +82,87 @@ std::vector<Kind> NativeCandidates(client::ControllerClient &controller, const T
     return kinds;
 }
 
+using Label = std::pair<std::string, std::string>;
+
+Label OperatorLabel(const Target::Operator &needs) {
+    return {kOperatorLabel + needs.name, std::to_string(needs.version)};
+}
+
+bool HasLabel(const api::ComputeResourceDescriptor &device, const Label &label) {
+    const auto found = device.labels().find(label.first);
+    return found != device.labels().end() && found->second == label.second;
+}
+
+// "portable 12345" or "native 12345": the last field is nanoseconds.
+std::uint64_t SampleNanoseconds(const api::ComputeResourceDescriptor &device, const std::string &name) {
+    std::uint64_t value = 0;
+    const auto found = device.labels().find(kOperatorInfoLabel + name);
+    if (found != device.labels().end()) {
+        const auto &text = found->second;
+        const auto *end = text.data() + text.size();
+        const auto parsed = std::from_chars(text.data() + text.find(' ') + 1, end, value);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) {
+            value = 0;
+        }
+    }
+    return value == 0 ? std::numeric_limits<std::uint64_t>::max() : value;
+}
+
+// Devices are chosen by what they offer, never by type. Fastest measured
+// sample first, then the least reserved. Like any snapshot this is only a
+// hint: the Controller still decides every admission.
+std::vector<Target> OperatorCandidates(client::ControllerClient &controller, const Target &target, std::uint32_t weight) {
+    struct Candidate {
+        std::uint64_t sample_ns;
+        std::uint64_t reserved;
+        Target target;
+    };
+    const auto &needs = target.needs.value();
+    std::vector<Candidate> found;
+    api::ListNodesRequest query;
+    do {
+        const auto page = controller.ListNodes(query);
+        Require(page.call);
+        for (const auto &record : page.response.nodes()) {
+            const auto &node = record.node();
+            if (!node.compute_sessions_only() || record.health() != api::NODE_HEALTH_HEALTHY || !node.accepts_tasks() ||
+                (target.node_id && *target.node_id != node.node_id())) {
+                continue;
+            }
+            for (const auto &device : node.compute_resources()) {
+                Target choice = target;
+                if (!HasLabel(device, OperatorLabel(needs)) ||
+                    !HasLabel(device, {kNodeLabel, node.node_id()}) || HasLabel(device, {"simulated", "true"}) ||
+                    !wire::ParseComputeKind(device.kind(), &choice.kind)) {
+                    continue;
+                }
+                std::uint64_t reserved = 0;
+                for (const auto &usage : record.compute_reservations()) {
+                    if (usage.resource_id() == device.resource_id()) {
+                        reserved = usage.reserved().utilization_percent();
+                    }
+                }
+                if (reserved + (target.idle_only ? 100U : weight) > device.capacity().utilization_percent()) {
+                    continue;
+                }
+                choice.custom_kind = device.custom_kind();
+                choice.node_id = node.node_id();
+                found.push_back({SampleNanoseconds(device, needs.name), reserved, std::move(choice)});
+            }
+        }
+        query.set_page_token(page.response.next_page_token());
+    } while (!query.page_token().empty());
+    std::stable_sort(found.begin(), found.end(), [](const auto &left, const auto &right) {
+        return std::tie(left.sample_ns, left.reserved) < std::tie(right.sample_ns, right.reserved);
+    });
+    std::vector<Target> targets;
+    targets.reserve(found.size());
+    for (auto &item : found) {
+        targets.push_back(std::move(item.target));
+    }
+    return targets;
+}
+
 api::NodeDescriptor Resolve(client::ControllerClient &controller, const std::string &id) {
     api::ListNodesRequest query;
     do {
@@ -137,7 +221,8 @@ struct Device::Session {
     }
 
     data::ComputeResponse Invoke(data::ComputeRequest &request) {
-        const bool ask = yield_hints && (request.has_wait() || request.has_apply() || request.has_iterate());
+        const bool ask = yield_hints && (request.has_wait() || request.has_apply() || request.has_iterate() ||
+                                         request.has_run_operator());
         request.set_request_yield_hint(ask);
         request.set_task_id(id);
         request.set_capability(capability);
@@ -145,7 +230,7 @@ struct Device::Session {
         request.set_lease_generation(allocation.lease().generation());
         data::ComputeService_Stub stub(&channel);
         brpc::Controller rpc;
-        if (request.has_iterate() && request.iterate().steps() > 1) {
+        if ((request.has_iterate() && request.iterate().steps() > 1) || request.has_run_operator()) {
             constexpr auto timeout = kIterationTimeout + std::chrono::seconds(1);
             rpc.set_timeout_ms(std::chrono::duration_cast<std::chrono::milliseconds>(timeout).count());
         }
@@ -167,6 +252,7 @@ struct Device::Session {
     api::Allocation allocation;
     std::string device_name;
     std::string model;
+    std::optional<Target::Operator> needs;
     bool submitted{false};
     bool supports_ranking{false};
     bool supports_search{false};
@@ -185,6 +271,7 @@ void Device::Session::Open(Target target, const std::string &address, std::uint3
         throw std::invalid_argument("automatic selection requires immediate native admission");
     }
     yield_hints = target.yield_hints;
+    needs = target.needs;
     if (target.node_id && !control_limits::IsStableIdentifier(*target.node_id)) {
         throw std::invalid_argument("--node must contain 1 to 255 bytes");
     }
@@ -209,9 +296,17 @@ void Device::Session::Open(Target target, const std::string &address, std::uint3
         Admit(target, address, weight, on_submitted);
         return;
     }
-    for (const auto kind : NativeCandidates(controller, target, weight)) {
-        target.kind = kind;
-        if (Admit(target, address, weight, on_submitted)) {
+    std::vector<Target> candidates;
+    if (target.needs) {
+        candidates = OperatorCandidates(controller, target, weight);
+    } else {
+        for (const auto kind : NativeCandidates(controller, target, weight)) {
+            candidates.push_back(target);
+            candidates.back().kind = kind;
+        }
+    }
+    for (const auto &candidate : candidates) {
+        if (Admit(candidate, address, weight, on_submitted)) {
             return;
         }
         id = NewId();
@@ -221,7 +316,9 @@ void Device::Session::Open(Target target, const std::string &address, std::uint3
 }
 
 bool Device::Session::Admit(const Target &target, const std::string &address, std::uint32_t weight, const OnSubmitted &on_submitted) {
-    const auto name = target.any_native ? Target{target.kind}.Name() : target.Name();
+    auto named = target;
+    named.any_native = false;
+    const auto name = named.Name();
     const bool renewable = target.renewal_window != std::chrono::seconds::zero();
     api::SubmitTaskRequest request;
     const std::chrono::milliseconds duration = renewable ? target.renewal_window : kMaxSessionLease;
@@ -237,7 +334,13 @@ bool Device::Session::Admit(const Target &target, const std::string &address, st
     resources->set_memory_bytes(kHostBytes);
     auto *slot = resources->add_compute_resources();
     slot->set_kind(wire::ToProto(target.kind));
-    slot->set_profile(target.Profile());
+    slot->set_custom_kind(target.custom_kind);
+    if (target.needs) {
+        const auto label = OperatorLabel(*target.needs);
+        (*slot->mutable_required_labels())[label.first] = label.second;
+    } else {
+        slot->set_profile(target.Profile());
+    }
     if (target.node_id) {
         (*slot->mutable_required_labels())[kNodeLabel] = *target.node_id;
     }
@@ -323,7 +426,9 @@ bool Device::Session::Admit(const Target &target, const std::string &address, st
     for (const auto &resource : node.compute_resources()) {
         if (allocation.compute_resources_size() == 1 &&
             resource.resource_id() == allocation.compute_resources(0).resource_id() &&
-            resource.kind() == slot->kind() && resource.profile() == target.Profile()) {
+            resource.kind() == slot->kind() && resource.custom_kind() == slot->custom_kind() &&
+            (target.needs ? HasLabel(resource, OperatorLabel(*target.needs))
+                          : resource.profile() == target.Profile())) {
             const auto simulated = resource.labels().find("simulated");
             if (target.simulated != (simulated != resource.labels().end() && simulated->second == "true")) {
                 throw std::runtime_error("allocated compute mode does not match requested target");
@@ -425,6 +530,33 @@ std::vector<float> Device::Download(const Buffer &buffer) {
     request.mutable_download()->set_buffer(buffer.id);
     const auto result = session_->Call(request);
     return {result.values().begin(), result.values().end()};
+}
+
+void Device::OpenOperator(const std::string &config) {
+    const auto needs = session_->needs;
+    if (!needs) {
+        throw std::logic_error("this session was not admitted for an operator");
+    }
+    if (config.size() > kMaxOperatorBytes) {
+        throw std::invalid_argument("operator configuration exceeds 1 MiB");
+    }
+    data::ComputeRequest request;
+    auto &open = *request.mutable_open_operator();
+    open.set_name(needs->name);
+    open.set_version(needs->version);
+    open.set_config(config);
+    session_->Call(request);
+}
+
+Device::OperatorResult Device::RunOperator(const std::string &input) {
+    if (input.size() > kMaxOperatorBytes) {
+        throw std::invalid_argument("operator input exceeds 1 MiB");
+    }
+    data::ComputeRequest request;
+    request.mutable_run_operator()->set_input(input);
+    auto reply = session_->Call(request);
+    const auto &metrics = reply.metrics();
+    return {std::move(*reply.mutable_output()), {metrics.compute_ns(), metrics.slices(), metrics.timer()}};
 }
 
 bool Device::SupportsFusedApply() const { return session_->supports_apply; }

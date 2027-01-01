@@ -32,6 +32,7 @@ foreach(target IN ITEMS drex_client drex_cli)
         compute_demo.cc
         compute_interrupt.cc
         compute_stream.cc
+        operator_command.cc
     )
     target_link_libraries(${target}
         PRIVATE

@@ -1,12 +1,12 @@
 #include "compute/backend.h"
 
 #include "common/control_limits.h"
+#include "compute/device_info.h"
 #include "compute/provider_v1.h"
 
 #include <dlfcn.h>
 
 #include <algorithm>
-#include <cstring>
 #include <filesystem>
 #include <array>
 #include <stdexcept>
@@ -19,17 +19,6 @@ void Check(std::int32_t code, const char *operation) {
     if (code != 0) {
         throw std::runtime_error(std::string("compute provider ") + operation + " failed: " + std::to_string(code));
     }
-}
-
-std::string ReadText(const char *value, std::size_t limit) {
-    if (value == nullptr || *value == '\0' || strnlen(value, limit + 1) > limit) {
-        throw std::runtime_error("missing or too long provider identity");
-    }
-    std::string result(value);
-    if (std::any_of(result.begin(), result.end(), [](unsigned char c) { return c < 32 || c == 127; })) {
-        throw std::runtime_error("invalid provider identity");
-    }
-    return result;
 }
 
 struct Unload {
@@ -71,14 +60,14 @@ class Provider final : public Backend {
         void *context = nullptr;
         Check(api->open(name.c_str(), ordinal, &context, &info), "open");
         driver_->context = {context, api->close};
-        if (context == nullptr || ReadText(info.kind, 16) != name ||
+        if (context == nullptr || ReadDeviceText(info.kind, 16) != name ||
             info.hardware_backed != (target.simulated ? 0U : 1U) || info.device_timer > 1 ||
             info.usable_bytes < kSessionBytes) {
             throw std::runtime_error("compute provider returned incompatible device, mode or capacity");
         }
-        model_ = ReadText(info.model, control_limits::kMaximumModelBytes);
-        board_ = BoardInfo{std::move(target), ReadText(info.vendor, control_limits::kMaximumVendorBytes),
-                           ReadText(info.uid, 192), info.usable_bytes};
+        model_ = ReadDeviceText(info.model, control_limits::kMaximumModelBytes);
+        board_ = BoardInfo{std::move(target), ReadDeviceText(info.vendor, control_limits::kMaximumVendorBytes),
+                           ReadDeviceText(info.uid, 192), info.usable_bytes};
         timed_ = info.device_timer == 1;
     }
 

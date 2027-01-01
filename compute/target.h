@@ -3,6 +3,7 @@
 #include "common/resource_model.h"
 #include "compute/shape.h"
 
+#include <algorithm>
 #include <array>
 #include <optional>
 #include <stdexcept>
@@ -51,6 +52,15 @@ struct Target {
     bool any_native{false};
     // Hard placement constraint on a compute Agent, never a fallback preference.
     std::optional<std::string> node_id{};
+    // Set exactly when kind is kCustom: a device type this code has no name for.
+    std::string custom_kind{};
+    // Ask for one operator instead of the matrix primitives. Any device that
+    // offers it qualifies, whatever else it can do.
+    struct Operator {
+        std::string name;
+        std::uint32_t version;
+    };
+    std::optional<Operator> needs{};
 
     static Target AnyNative() {
         Target target{Kind::kCpu}; // kind is resolved before each admission
@@ -69,12 +79,27 @@ struct Target {
                 return {entry.kind, simulated, minimum};
             }
         }
-        throw std::invalid_argument("expected cpu, gpu, fpga, npu, dpu, asic or sim-{fpga,npu,dpu,asic}");
+        if (name.substr(0, kCustomPrefix.size()) == kCustomPrefix) {
+            name.remove_prefix(kCustomPrefix.size());
+            const bool valid = !name.empty() && name.size() <= 32 &&
+                               std::all_of(name.begin(), name.end(), [](char c) {
+                                   return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+                               });
+            if (valid) {
+                Target target{Kind::kCustom, simulated, minimum};
+                target.custom_kind = name;
+                return target;
+            }
+        }
+        throw std::invalid_argument("expected cpu, gpu, fpga, npu, dpu, asic, sim-{fpga,npu,dpu,asic} or [sim-]custom:NAME");
     }
 
     [[nodiscard]] std::string Name() const {
         if (any_native && !simulated) {
             return "auto";
+        }
+        if (kind == Kind::kCustom && !custom_kind.empty()) {
+            return (simulated ? "sim-" : "") + std::string(kCustomPrefix) + custom_kind;
         }
         for (const auto &entry : kKinds) {
             if (kind == entry.kind && (!simulated || entry.reference)) {
@@ -87,6 +112,7 @@ struct Target {
     [[nodiscard]] const char *Profile() const { return simulated ? kReferenceProfile : kProfile; }
 
   private:
+    static constexpr std::string_view kCustomPrefix{"custom:"};
     struct Entry {
         Kind kind;
         const char *name;

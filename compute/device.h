@@ -52,6 +52,10 @@ class Device {
         std::vector<float> values;
         Metrics metrics;
     };
+    struct OperatorResult {
+        std::string output;
+        Metrics metrics;
+    };
 
     explicit Device(Kind kind, const std::string &controller = "127.0.0.1:8070",
                     std::uint32_t weight = 100);
@@ -83,6 +87,11 @@ class Device {
     // For multiple steps, the weights must be square. Both non-weight
     // buffers are scratch; the returned values are the final state.
     [[nodiscard]] Product Apply(const Transform &plan, const std::vector<float> &input, std::uint32_t steps);
+    // For a Target with needs set, which then offers none of the matrix
+    // calls. Open once, then run any number of inputs in order. The device
+    // keeps whatever the configuration prepared, such as a model.
+    void OpenOperator(const std::string &config);
+    [[nodiscard]] OperatorResult RunOperator(const std::string &input);
     [[nodiscard]] bool SupportsFusedApply() const;
     // Latest successful Wait/Apply advice: "drain", "priority" or empty.
     [[nodiscard]] std::string_view LastYieldHint() const;

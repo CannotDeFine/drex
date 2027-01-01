@@ -912,6 +912,89 @@ bool TestComputeReferenceIsolation() {
     return true;
 }
 
+// The Controller has no table of device types or operations. It must place
+// both by what Agents advertise, without mixing hardware and simulation.
+bool TestOperatorPlacement() {
+    using namespace drex::compute;
+    const auto now = MonotonicClock::now();
+    const std::string label = std::string(kOperatorLabel) + "example.transform";
+    ResourceController pool;
+    const auto device = [&](const std::string &name, bool simulated) {
+        auto node = MakeGpuNode();
+        node.node_id = name;
+        node.compute_sessions_only = true;
+        node.memory_bytes = kHostBytes;
+        auto &slot = node.compute_resources.front();
+        slot.kind = ComputeKind::kCustom;
+        slot.custom_kind = "example-dsp";
+        slot.resource_id = name;
+        slot.vendor = "example";
+        slot.profile = simulated ? kOperatorReferenceProfile : kOperatorProfile;
+        slot.capacity = {kSessionBytes, 1, 100};
+        slot.labels = {{label, "2"},
+                       {"simulated", simulated ? "true" : "false"},
+                       {"hardware_backed", simulated ? "false" : "true"}};
+        return node;
+    };
+    const auto request = [&](const std::string &id, std::uint32_t version, bool simulated) {
+        auto task = MakeGpuTask(id, 100);
+        task.cpu_core_count = 1;
+        task.memory_bytes = kHostBytes;
+        task.process = {};
+        task.process.compute_session_digest.assign(32, 'o');
+        auto &slot = task.compute_resources.front();
+        slot.kind = ComputeKind::kCustom;
+        slot.custom_kind = "example-dsp";
+        slot.profile.clear();
+        slot.compute_units = 1;
+        slot.memory_bytes = kSessionBytes;
+        slot.required_labels = {{label, std::to_string(version)}};
+        if (simulated) {
+            slot.required_labels["simulated"] = "true";
+        }
+        return task;
+    };
+    const auto placed = [&](const TaskSpec &task) {
+        return pool.SubmitTask(task, 30s, now).ok() && pool.Allocate(task.task_id, 30s, now).status.ok();
+    };
+    const auto node_of = [&](const std::string &id) {
+        const auto task = pool.GetTask(id);
+        return task && task->allocation ? task->allocation->node_id : std::string();
+    };
+
+    auto board = device("board", false);
+    bool ok = Expect(!pool.RegisterNode(board, kAgentInstance, 1, now).ok(), "a physical device needs an identity");
+    board.compute_resources.front().labels["drex.device.uid"] = "dsp-7";
+    auto matrix = board;
+    matrix.compute_resources.front().profile = kProfile;
+    ok &= Expect(!pool.RegisterNode(matrix, kAgentInstance, 1, now).ok(), "an unknown kind must not claim matrix primitives");
+    auto anonymous = board;
+    anonymous.compute_resources.front().labels["simulated"] = "true";
+    ok &= Expect(!pool.RegisterNode(anonymous, kAgentInstance, 1, now).ok(), "a device is either physical or simulated");
+
+    ok &= Expect(pool.RegisterNode(device("model", true), kAgentInstance, 1, now).ok(), "simulated custom device");
+    ok &= Expect(!placed(request("native", 2, false)), "a native request must not use the simulation");
+    ok &= Expect(pool.RegisterNode(board, kAgentInstance, 1, now).ok(), "physical custom device");
+    ok &= Expect(!placed(request("old", 1, false)), "operator versions are exact");
+    ok &= Expect(placed(request("simulated", 2, true)) && node_of("simulated") == "model",
+                 "a simulated request uses the simulation");
+    ok &= Expect(pool.Allocate("native", 30s, now).status.ok() && node_of("native") == "board",
+                 "the waiting native request uses the board");
+    auto other = request("other", 2, false);
+    other.compute_resources.front().custom_kind = "example-other";
+    ok &= Expect(!placed(other), "custom kinds are distinct");
+    auto wildcard = request("wildcard", 2, false);
+    wildcard.compute_resources.front().required_labels.clear();
+    ok &= Expect(!pool.SubmitTask(wildcard, 30s, now).ok(), "an unnamed operation must be rejected");
+
+    const auto groups = pool.GetComputePool(now);
+    const auto reserved = std::count_if(groups.begin(), groups.end(), [](const auto &group) {
+        return group.custom_kind == "example-dsp" && group.registered_devices == 1 && group.reserved_slots == 1;
+    });
+    ok &= Expect(reserved == 2, "the pool view keeps the physical and simulated device apart");
+    return ok;
+}
+
 bool TestAllocationAccountingAndIdempotentRelease() {
     ResourceController controller;
     const auto now = MonotonicClock::time_point{};
@@ -2122,7 +2205,8 @@ int main() try {
                     TestJointYield(false) && TestJointYield(true) && TestBestFitYield() &&
                     TestSessionAdmissionOrder() &&
                     TestSharedComputeSessions(ComputeKind::kCpu) &&
-                    TestSharedComputeSessions(ComputeKind::kGpu) && TestComputeReferenceIsolation() && TestBoardOwnership() &&
+                    TestSharedComputeSessions(ComputeKind::kGpu) && TestComputeReferenceIsolation() && TestOperatorPlacement() &&
+                    TestBoardOwnership() &&
                     TestAllocationAccountingAndIdempotentRelease() &&
                     TestRuntimeComputeShareAccounting() &&
                     TestRuntimeComputeShareAcknowledgementAtLeaseDeadline() &&

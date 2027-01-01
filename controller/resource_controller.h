@@ -169,6 +169,7 @@ struct ComputeServiceTotals {
 
 struct ComputePoolGroup {
     ComputeKind kind{ComputeKind::kCustom};
+    std::string custom_kind;
     bool reference{false};
     std::uint64_t registered_devices{0};
     std::uint64_t ready_low{0};
@@ -477,13 +478,15 @@ class ResourceController {
     std::map<std::string, NodeRecord> nodes_;
     std::map<std::string, TaskRecord> tasks_;
     std::set<std::string> pending_sessions_;
-    // One counter per supported (kind, reference) pair, independent of
-    // task-history retention and session churn.
+    // Kind, custom kind and whether the device is a software reference.
+    using DeviceGroup = std::tuple<ComputeKind, std::string, bool>;
+    // One counter per device group, independent of task-history retention
+    // and session churn.
     struct GroupActivity {
         std::uint64_t batches{0};
         ComputeServiceTotals service;
     };
-    std::map<std::pair<ComputeKind, bool>, GroupActivity> activity_;
+    std::map<DeviceGroup, GroupActivity> activity_;
     std::uint64_t next_claim_order_{1};
     std::deque<std::string> terminal_task_order_;
     std::size_t max_terminal_tasks_{4'096};

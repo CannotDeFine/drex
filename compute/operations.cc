@@ -137,7 +137,10 @@ void Operations::Submit(const v1::Search &search) {
 }
 
 bool Operations::HasWork() const {
-    return pending_ && !pending_->error && pending_->next < pending_->products.size();
+    if (!pending_ || pending_->error) {
+        return false;
+    }
+    return pending_->operator_call ? !pending_->operator_done : pending_->next < pending_->products.size();
 }
 
 bool Operations::WaitingFor(std::uint64_t event) const {
@@ -152,7 +155,8 @@ std::uint32_t Operations::SharedSliceRows(bool cuda) const {
     // A search tile has at most 32 output columns, costing at most
     // 512*512*32 multiply-adds even when dispatched in full.
     static_assert(kMaxQueryBatch <= kBaseRows);
-    if (IsSearch()) {
+    // An operator bounds its own steps.
+    if (IsSearch() || pending_->operator_call) {
         return static_cast<std::uint32_t>(kMaxDimension);
     }
     if (!cuda) {
@@ -176,22 +180,30 @@ std::chrono::nanoseconds Operations::RunSlice(std::uint32_t max_rows, bool conte
         throw std::logic_error("invalid compute slice");
     }
     auto &work = pending_.value();
-    const auto &op = work.products.at(work.next);
-    const auto count = std::min(max_rows, op.rows() - work.row);
-    try {
-        const auto elapsed = backend_.TimedMatmul({Lookup(op.left()).data.get(), Lookup(op.right()).data.get(), Lookup(op.output()).data.get(), {count, op.inner(), op.columns()}, work.row});
+    const auto charge = [&work, contended](std::chrono::nanoseconds elapsed) {
         const auto cost = std::max(std::chrono::nanoseconds{1}, elapsed);
-        work.row += count;
-        if (work.row == op.rows()) {
-            work.row = 0;
-            ++work.next;
-        }
         ++work.slices;
         work.elapsed += cost;
         if (contended) {
             work.contended += cost;
         }
         return cost;
+    };
+    try {
+        if (work.operator_call) {
+            const auto start = std::chrono::steady_clock::now();
+            work.operator_done = operator_->Step();
+            return charge(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start));
+        }
+        const auto &op = work.products.at(work.next);
+        const auto count = std::min(max_rows, op.rows() - work.row);
+        const auto elapsed = backend_.TimedMatmul({Lookup(op.left()).data.get(), Lookup(op.right()).data.get(), Lookup(op.output()).data.get(), {count, op.inner(), op.columns()}, work.row});
+        work.row += count;
+        if (work.row == op.rows()) {
+            work.row = 0;
+            ++work.next;
+        }
+        return charge(elapsed);
     } catch (...) {
         // Surface a backend failure only to the owner of this event.
         work.error = std::current_exception();
@@ -296,6 +308,12 @@ std::optional<Operations::Ranking> Operations::Execute(const v1::ComputeRequest 
         metrics->set_compute_ns(static_cast<std::uint64_t>(work.elapsed.count()));
         metrics->set_contended_ns(static_cast<std::uint64_t>(work.contended.count()));
         metrics->set_slices(work.slices);
+        if (work.operator_call) {
+            // Steps can mix host work, transfers and device work.
+            metrics->set_timer("host");
+            reply.set_output(operator_->TakeOutput());
+            return std::nullopt;
+        }
         metrics->set_timer(backend_.TimingSource());
         std::uint64_t macs = 0;
         for (const auto &op : work.products) {
@@ -315,6 +333,28 @@ std::optional<Operations::Ranking> Operations::Execute(const v1::ComputeRequest 
     }
     if (request.has_release()) {
         return std::nullopt;
+    }
+    if (request.has_open_operator()) {
+        const auto &open = request.open_operator();
+        if (operators_ == nullptr || operator_ || !buffers_.empty()) {
+            throw std::invalid_argument("an operator must be the first and only one opened by its session");
+        }
+        operator_ = operators_->Open(open.name(), open.version(), open.config());
+        return std::nullopt;
+    }
+    if (request.has_run_operator()) {
+        if (!operator_) {
+            throw std::invalid_argument("open an operator before running it");
+        }
+        operator_->Begin(request.run_operator().input());
+        Pending work;
+        work.operator_call = true;
+        pending_.emplace(std::move(work));
+        reply.set_event(++event_);
+        return std::nullopt;
+    }
+    if (operator_ || !backend_.HasPrimitives()) {
+        throw std::invalid_argument("matrix operations are not available in this session");
     }
     if (request.has_allocate()) {
         const std::size_t size = request.allocate().elements();

@@ -47,7 +47,7 @@ def check_target(client, device, sessions):
 
 
 @contextmanager
-def local_pool(build, devices, sessions, *, providers=None):
+def local_pool(build, devices, sessions, *, providers=None, operators=None):
     installed = (build / "drex-controller").is_file()
     controller = build / ("drex-controller" if installed else "controller/drex-controller")
     agent = build / ("drex-compute-agent" if installed else "compute/drex-compute-agent")
@@ -62,6 +62,8 @@ def local_pool(build, devices, sessions, *, providers=None):
                        f"--listen_address={endpoint()}", f"--max_sessions={sessions}"]
             if providers and device in providers:
                 command.append(f"--provider={providers[device]}")
+            if operators:
+                command.append(f"--operators={operators}")
             processes.append(stack.enter_context(service(command, b"compute.ready")))
         yield client, address, processes
 
@@ -83,14 +85,18 @@ def coverage(client, address, devices, sessions, output, providers=None):
         table(result)
 
 
+def module_directory(build):
+    return build if (build / "drex-controller").is_file() else build / "compute"
+
+
 def run(args):
     devices = ["cpu"]
     providers = {}
+    operators = (module_directory(args.build) / "drex-operators.so").resolve(strict=True) if args.operators else None
     if args.u55c_sim or args.u55c:
         target = "sim-fpga" if args.u55c_sim else "fpga"
         module = "drex-u55c-csim.so" if args.u55c_sim else "drex-u55c.so"
-        directory = args.build if (args.build / "drex-controller").is_file() else args.build / "compute"
-        path = (directory / module).resolve(strict=True)
+        path = (module_directory(args.build) / module).resolve(strict=True)
         providers[target] = path
         devices.append(target)
         if args.output != "json":
@@ -102,7 +108,8 @@ def run(args):
         if not providers:
             devices.append("sim-fpga")
         devices.extend(["sim-npu", "sim-dpu", "sim-asic"])
-    with local_pool(args.build, devices, args.sessions, providers=providers) as (client, address, processes):
+    with local_pool(args.build, devices, args.sessions, providers=providers,
+                    operators=operators) as (client, address, processes):
         if args.fairness:
             measure(client, address, devices, args.seconds or 3, args.uneven, args.output or "table",
                     steps=args.steps)
@@ -135,6 +142,8 @@ if __name__ == "__main__":
     board.add_argument("--u55c-sim", action="store_true", help="run the U55C HLS kernel in software (no XRT)")
     board.add_argument("--u55c", action="store_true", help="attach to the already loaded DReX U55C kernel")
     parser.add_argument("--reference", action="store_true", help="add missing reference kinds: FPGA, NPU, DPU, ASIC")
+    parser.add_argument("--operators", action="store_true",
+                        help="also offer the bundled operators on every device (see drex operators)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="verify each device then exit")
     mode.add_argument("--coverage", action="store_true", help="probe models, transforms, search and release; report gaps")

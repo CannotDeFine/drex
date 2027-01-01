@@ -1,6 +1,7 @@
 #pragma once
 
 #include "compute/backend.h"
+#include "compute/operator_registry.h"
 #include "drex/compute/v1/compute.pb.h"
 
 #include <cstdint>
@@ -13,7 +14,8 @@ namespace drex::compute {
 // One live lease, serialized by the owning Agent. At most one in-flight event.
 class Operations {
   public:
-    explicit Operations(Backend &backend) : backend_(backend) {}
+    explicit Operations(Backend &backend, const OperatorRegistry *operators = nullptr)
+        : backend_(backend), operators_(operators) {}
     // A snapshot owns every score it needs. It may outlive both the
     // session and the device lock; finish the reply after unlocking.
     struct Ranking {
@@ -25,7 +27,9 @@ class Operations {
     [[nodiscard]] std::optional<Ranking> Execute(const v1::ComputeRequest &request, v1::ComputeResponse &reply);
     [[nodiscard]] bool HasWork() const;
     [[nodiscard]] bool IsSearch() const { return pending_ && pending_->rank.count() != 0; }
-    [[nodiscard]] bool HasLocalWaiter() const { return pending_ && (pending_->return_product || IsSearch()); }
+    [[nodiscard]] bool HasLocalWaiter() const {
+        return pending_ && (pending_->return_product || pending_->operator_call || IsSearch());
+    }
     [[nodiscard]] std::uint32_t SharedSliceRows(bool cuda) const;
     [[nodiscard]] bool WaitingFor(std::uint64_t event) const;
     // Work is advanced by a single device dispatcher, never by an RPC waiter.
@@ -46,6 +50,8 @@ class Operations {
     Ranking CollectScores(const v1::TopK &op, std::uint32_t queries = 1);
 
     Backend &backend_;
+    const OperatorRegistry *operators_;
+    std::unique_ptr<OperatorInstance> operator_;
     std::vector<Buffer> buffers_;
     std::size_t bytes_{0};
     std::uint64_t event_{0};
@@ -59,6 +65,8 @@ class Operations {
         std::chrono::nanoseconds contended{};
         std::uint32_t slices{0};
         bool return_product{false};
+        bool operator_call{false};
+        bool operator_done{false};
     };
     std::optional<Pending> pending_;
 };

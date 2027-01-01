@@ -51,6 +51,16 @@ message TopK {
     uint32 count = 3;
 }
 
+// Bind the session to one advertised operator and its configuration. The
+// session then only runs that operator. Names and bytes are opaque here:
+// adding an operator never changes this protocol.
+message OpenOperator {
+    string name = 1;
+    uint32 version = 2;
+    bytes config = 3;
+}
+message RunOperator { bytes input = 1; }
+
 message Match {
     uint32 index = 1;
     float score = 2;
@@ -90,6 +100,8 @@ message ComputeRequest {
         Refresh refresh = 18;
         Apply apply = 19;
         Iterate iterate = 20;
+        OpenOperator open_operator = 21;
+        RunOperator run_operator = 22;
     }
 }
 
@@ -103,6 +115,8 @@ message ComputeResponse {
     // True only after the Agent has applied a Refresh grant.
     bool refreshed = 6;
     YieldHint yield_hint = 7;
+    // Result of RunOperator.
+    bytes output = 8;
 }
 
 enum YieldHint {
