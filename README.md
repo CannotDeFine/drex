@@ -38,6 +38,10 @@ DReX follows a Controller-Agent-Client architecture:
 
 ## Capabilities
 
+- Extend the pool without changing it: [operators and new device types](docs/operators.md)
+  are plug-in libraries. Applications ask for an operation such as
+  `drex call auto thermal.hotspot` and DReX finds a device that offers it.
+  Run `drex operators` to list what a pool can do.
 - Run `drex demo` for a [three-node sharing demo](docs/sharing-demo.md).
   Add `--cuda` to run the primary queue on an actual NVIDIA GPU. Add
   `--uneven` to compare native weighted service with unequal batch costs.
@@ -117,6 +121,7 @@ the heterogeneous control-plane model with deterministic tests.
 | Heterogeneous control plane | Implemented for six built-in compute kinds, custom resources, and network channels |
 | Multi-node CPU execution | Implemented with cgroup v2 enforcement and repeatable acceptance coverage |
 | Primitive compute sessions | Native CPU and cuBLAS execution, weighted sharing, runtime reweighting, and resident vector search across Agents; no XSched required |
+| Plug-in operators | One contract on CPU, CUDA and the simulated U55C kernel with identical results; new device types added by library alone; 1 MiB per call through the Controller |
 | NVIDIA GPU support | Discovery, Client requests, and opt-in XSched CUDA UP execution implemented; lifecycle and throughput acceptance must be recorded per deployment |
 | XSched integration | Launch-time and runtime weighted, work-conserving XQueue control implemented; GPU isolation remains unavailable and physical validation must be run per deployment |
 | NPU, FPGA, DPU, and ASIC | Explicit CPU references and a [board provider ABI](docs/compute-provider.md); actual vendor integrations and hardware validation remain open |
@@ -132,6 +137,8 @@ untrusted network.
 - **Everyday commands:** [Submit and watch a task with drex](docs/client.md#everyday-commands)
 - **System design:** [Architecture](docs/architecture.md) and
   [Heterogeneous Resource Requirements](docs/requirements.md)
+- **Extending DReX:** [Operators and new device types](docs/operators.md) and
+  [Native compute providers](docs/compute-provider.md)
 - **Public interfaces:** [Controller API](docs/controller-api.md),
   [Agent API](docs/agent-api.md), and [Client CLI](docs/client.md)
 - **Node runtime:** [Resource Providers](docs/resource-providers.md),

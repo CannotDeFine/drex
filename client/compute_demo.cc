@@ -17,8 +17,7 @@
 #include <vector>
 
 namespace drex::client {
-namespace {
-compute::Device::OnSubmitted Notice(ComputeInterrupt &interrupt, const ComputeOptions &options) {
+compute::Device::OnSubmitted SubmissionNotice(ComputeInterrupt &interrupt, const ComputeOptions &options) {
     return [track = interrupt.OnSubmit(), print = options.print_task_id](const std::string &id) {
         track(id);
         if (print) {
@@ -42,6 +41,7 @@ compute::Target ParseTarget(std::string_view device, const ComputeOptions &optio
     return target;
 }
 
+namespace {
 std::uint32_t Dimension(std::string_view input, std::size_t limit = compute::kMaxDimension) {
     std::uint32_t value = 0;
     const auto *end = input.data() + input.size();
@@ -83,7 +83,7 @@ int RunMatmul(const std::string &controller, const std::vector<char *> &args, co
         if (!stream && io.More()) {
             throw std::invalid_argument("extra data after the two matrices");
         }
-        compute::Device remote(target, controller, options.weight, Notice(interrupt, options));
+        compute::Device remote(target, controller, options.weight, SubmissionNotice(interrupt, options));
         if (target.simulated) {
             std::cerr << "simulation: " << diagnostics::FormatValue(remote.Model(), 1024) << '\n';
         }
@@ -151,7 +151,7 @@ int RunMatmul(const std::string &controller, const std::vector<char *> &args, co
 int RunComputeDemo(const std::string &controller, const std::string &device, const ComputeOptions &options) {
     try {
         ComputeInterrupt interrupt(controller);
-        compute::Device remote(ParseTarget(device, options), controller, options.weight, Notice(interrupt, options));
+        compute::Device remote(ParseTarget(device, options), controller, options.weight, SubmissionNotice(interrupt, options));
         std::cout << remote.TaskId() << "  " << diagnostics::FormatValue(remote.NodeId(), 1024) << "  " << diagnostics::FormatValue(remote.Model(), 1024) << '\n';
         const auto a = remote.Allocate(6);
         const auto b = remote.Allocate(6);
@@ -204,7 +204,7 @@ int RunSearch(const std::string &controller, const std::vector<char *> &args, co
             io.Read(query);
         }
         compute::VectorIndex index(target, controller, options.weight, layout, std::move(bank),
-                                   Notice(interrupt, options));
+                                   SubmissionNotice(interrupt, options));
         if (target.simulated) {
             std::cerr << "simulation: CPU reference for " << target.Name() << '\n';
         }

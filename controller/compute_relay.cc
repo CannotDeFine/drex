@@ -91,7 +91,7 @@ void ComputeRelay::Invoke(google::protobuf::RpcController *rpc, const data::Comp
         poller->second.available.notify_one();
     }
     const char *failure = "compute operation timed out";
-    if (request->has_iterate() && request->iterate().steps() > 1) {
+    if ((request->has_iterate() && request->iterate().steps() > 1) || request->has_run_operator()) {
         // A shared device can need several seconds to rotate through all
         // sessions. Allow more time only once the Agent has taken ownership.
         // Do not renew the lease or keep waiting on a canceled assignment.
@@ -129,7 +129,7 @@ void ComputeRelay::Invoke(google::protobuf::RpcController *rpc, const data::Comp
         }
         ComputeYield hint = ComputeYield::kNone;
         if (request->has_upload() || request->has_wait() || request->has_search() || request->has_apply() ||
-            request->has_iterate()) {
+            request->has_iterate() || request->has_open_operator() || request->has_run_operator()) {
             ComputeProgress delta;
             int elements = request->upload().values_size();
             if (request->has_search()) {
@@ -139,8 +139,9 @@ void ComputeRelay::Invoke(google::protobuf::RpcController *rpc, const data::Comp
             } else if (request->has_iterate()) {
                 elements = request->iterate().initial().values_size();
             }
-            delta.input_bytes = static_cast<std::uint64_t>(elements) * sizeof(float);
-            if (!request->has_upload()) {
+            delta.input_bytes = static_cast<std::uint64_t>(elements) * sizeof(float) +
+                                request->open_operator().config().size() + request->run_operator().input().size();
+            if (!request->has_upload() && !request->has_open_operator()) {
                 delta.completed_batches = 1;
                 const auto &metrics = completion->result().metrics();
                 delta.slices = metrics.slices();
@@ -154,7 +155,8 @@ void ComputeRelay::Invoke(google::protobuf::RpcController *rpc, const data::Comp
                 }
             }
             const bool asked = request->request_yield_hint() &&
-                               (request->has_apply() || request->has_iterate() || request->has_wait());
+                               (request->has_apply() || request->has_iterate() || request->has_wait() ||
+                                request->has_run_operator());
             if (!pool_.RecordComputeProgress(*task->allocation, delta, MonotonicClock::now(), asked ? &hint : nullptr)) {
                 rpc->SetFailed("stale session or invalid compute metrics");
                 return;

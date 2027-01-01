@@ -70,7 +70,8 @@ void DescribeHostCpu(resource::ComputeResourceDescriptor &slot) {
 }
 } // namespace
 
-resource::NodeDescriptor Inventory(const AgentOptions &options, const Backend &backend) {
+resource::NodeDescriptor Inventory(const AgentOptions &options, const Backend &backend,
+                                   const OperatorRegistry *operators) {
     const auto &[id, endpoint, device, limit, tier] = options;
     resource::NodeDescriptor node;
     node.cpu_core_ids = HostCpus(limit);
@@ -83,15 +84,16 @@ resource::NodeDescriptor Inventory(const AgentOptions &options, const Backend &b
     auto &slot = node.compute_resources.emplace_back();
     const auto target = Target::Parse(device);
     slot.kind = target.kind;
+    slot.custom_kind = target.custom_kind;
     slot.tier = tier;
     if (const auto board = backend.Board()) {
-        if (board->target.kind != target.kind || board->target.simulated != target.simulated ||
+        if (board->target.Name() != target.Name() ||
             board->usable_bytes < limit * kSessionBytes) {
             throw std::invalid_argument("provider identity or capacity does not match requested sessions");
         }
         slot.vendor = board->vendor;
         slot.resource_id = target.Name() + ":" + board->uid;
-        slot.labels["drex.provider"] = "native-v1";
+        slot.labels["drex.provider"] = backend.HasPrimitives() ? "native-v1" : "operators-v1";
         slot.labels["drex.device.uid"] = board->uid;
     } else if (slot.kind == resource::ComputeKind::kGpu) {
         const auto uuid = backend.GpuUuid();
@@ -107,23 +109,37 @@ resource::NodeDescriptor Inventory(const AgentOptions &options, const Backend &b
     } else {
         throw std::invalid_argument("no hardware backend for " + device);
     }
-    slot.model = target.simulated ? "CPU reference: " + device + " (" + backend.Model() + ")" : backend.Model();
+    const bool primitives = backend.HasPrimitives();
+    slot.model = target.simulated && primitives ? "CPU reference: " + device + " (" + backend.Model() + ")" : backend.Model();
     if (target.kind == Kind::kCpu) {
         DescribeHostCpu(slot);
     } else if (target.kind == Kind::kGpu) {
         slot.vendor = "NVIDIA";
     }
-    slot.profile = target.Profile();
+    if (primitives) {
+        slot.profile = target.Profile();
+    } else {
+        slot.profile = target.simulated ? kOperatorReferenceProfile : kOperatorProfile;
+    }
     slot.labels["simulated"] = target.simulated ? "true" : "false";
     slot.labels["hardware_backed"] = target.simulated ? "false" : "true";
     slot.capacity = {limit * kSessionBytes, limit, 100};
     slot.labels["drex.runtime"] = "compute-v1";
     slot.labels[kNodeLabel] = id;
-    slot.labels[kRankingLabel] = kRankingMode;
-    slot.labels[kSearchLabel] = kSearchMode;
-    slot.labels[kQueryBatchLabel] = kQueryBatchMode;
-    slot.labels[kApplyLabel] = kApplyMode;
-    slot.labels[kIterateLabel] = kIterateMode;
+    if (primitives) {
+        slot.labels[kRankingLabel] = kRankingMode;
+        slot.labels[kSearchLabel] = kSearchMode;
+        slot.labels[kQueryBatchLabel] = kQueryBatchMode;
+        slot.labels[kApplyLabel] = kApplyMode;
+        slot.labels[kIterateLabel] = kIterateMode;
+    }
+    if (operators != nullptr) {
+        for (const auto &item : operators->List()) {
+            slot.labels[kOperatorLabel + item.name] = std::to_string(item.version);
+            slot.labels[kOperatorInfoLabel + item.name] =
+                std::string(item.native ? "native" : "portable") + " " + std::to_string(item.sample_time.count());
+        }
+    }
     slot.labels[kLeaseLabel] = kLeaseMode;
     if (limit > 1) {
         slot.labels[kSharingLabel] = kSharingMode;
@@ -131,15 +147,16 @@ resource::NodeDescriptor Inventory(const AgentOptions &options, const Backend &b
         slot.labels["drex.control.policy"] = "weighted-service";
         slot.labels["drex.control.share"] = "relative";
         slot.labels["drex.control.timer"] = backend.TimingSource();
-        slot.labels["drex.control.granularity"] = "matmul-rows";
+        slot.labels["drex.control.granularity"] = primitives ? "matmul-rows" : "operator-steps";
         slot.labels["drex.isolation.compute"] = "false";
         slot.labels["drex.isolation.memory"] = "false";
     }
     return node;
 }
 
-Service::Service(Backend &backend, const resource::NodeDescriptor &node, Reporter report)
-    : backend_(backend), report_(std::move(report)), node_(node), generations_(node.cpu_core_count),
+Service::Service(Backend &backend, const resource::NodeDescriptor &node, Reporter report,
+                 const OperatorRegistry *operators)
+    : backend_(backend), operators_(operators), report_(std::move(report)), node_(node), generations_(node.cpu_core_count),
       worker_(&Service::Dispatch, this) {}
 
 Service::~Service() {
@@ -278,7 +295,8 @@ Result Service::Launch(const api::LaunchTaskCommand &launch) {
         !process.argv().empty() || !process.environment().empty() || !process.working_directory().empty() ||
         process.compute_session_digest().size() != 32 ||
         a.compute_resources_size() != 1 || a.compute_resources(0).resource_id() != slot.resource_id ||
-        a.compute_resources(0).kind() != kind || a.compute_resources(0).profile() != slot.profile ||
+        a.compute_resources(0).kind() != kind || a.compute_resources(0).custom_kind() != slot.custom_kind ||
+        a.compute_resources(0).profile() != slot.profile ||
         a.compute_resources(0).tier() != wire::ToProto(slot.tier) ||
         a.compute_resources(0).compute_units() != 1 ||
         host >= node_.cpu_core_count ||
@@ -320,7 +338,7 @@ Result Service::Launch(const api::LaunchTaskCommand &launch) {
         return Result::Rejected("invalid compute queue");
     }
     dispatcher_.SetReady(id, false);
-    sessions_.try_emplace(id, launch, deadline, backend_);
+    sessions_.try_emplace(id, launch, deadline, backend_, operators_);
     generation = a.lease().generation();
     changed_.notify_all();
     return Result::Applied("compute session active");
@@ -408,7 +426,8 @@ void Service::Execute(const v1::ComputeRequest &request, v1::ComputeResponse &re
             ranking->WriteTo(reply);
             return;
         }
-        const bool fused = operation.has_search() || operation.has_apply() || operation.has_iterate();
+        const bool fused = operation.has_search() || operation.has_apply() || operation.has_iterate() ||
+                           operation.has_run_operator();
         if (operation.has_matmul() || fused) {
             auto &until = it->second.refill_until;
             if (until != Clock::time_point{}) {

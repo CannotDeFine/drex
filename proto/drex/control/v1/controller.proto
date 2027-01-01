@@ -53,6 +53,8 @@ message ComputePoolGroup {
     // Timings for completed batches, not utilization or wall time. Absent
     // on earlier Controllers. Counts delimit partial Agent coverage.
     ComputeServiceTotals service = 16;
+    // Names the device type when kind is COMPUTE_KIND_CUSTOM.
+    string custom_kind = 17;
 }
 
 message ComputeServiceTotals {

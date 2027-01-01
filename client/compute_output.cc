@@ -2,7 +2,6 @@
 
 #include "client/output_style.h"
 #include "common/diagnostic_text.h"
-#include "compute/shape.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -372,7 +371,8 @@ DisplayRates SampleRates(const api::GetComputePoolResponse &previous, const api:
         return {};
     }
     for (const auto &sample : previous.groups()) {
-        if (sample.kind() == entry.kind() && sample.reference() == entry.reference()) {
+        if (sample.kind() == entry.kind() && sample.custom_kind() == entry.custom_kind() &&
+            sample.reference() == entry.reference()) {
             return MeasureGroup(sample, entry, elapsed);
         }
     }
@@ -403,7 +403,7 @@ bool PrintSessionsTable(const api::ListTasksResponse &response, bool rich_output
     const auto elapsed = SampleIntervalMs(previous, response);
     // Leave room for the full generated task ID in an 80-column terminal.
     std::vector<TableColumn> columns = {
-        {"TASK", 32}, {"STATE", 9, 0, 6}, {"TARGET", 8}, {"NODE", 14, 0, 8},
+        {"TASK", 32}, {"STATE", 9, 0, 6}, {"TARGET", 24}, {"NODE", 14, 0, 8},
         {"WT", 3, 0, 1}, {"P", 1, 0, 7}, {"BATCH", 5, 0, 9},
     };
     if (follow) {
@@ -417,8 +417,8 @@ bool PrintSessionsTable(const api::ListTasksResponse &response, bool rich_output
     for (const auto &task : response.tasks()) {
         const auto &spec = task.spec();
         const auto &slot = spec.resources().compute_resources(0);
-        const bool reference = slot.profile() == compute::kReferenceProfile;
-        const auto target = (reference ? "sim-" : "") + LowerEnumName(api::ComputeKind_Name(slot.kind()), "COMPUTE_KIND_");
+        const bool reference = IsReferenceRequest(slot);
+        const auto target = TargetLabel(slot.kind(), slot.custom_kind(), reference);
         const auto weight = task.allocation().compute_resources_size() == 1
                                 ? task.allocation().compute_resources(0).utilization_percent()
                                 : slot.utilization_percent();
@@ -450,7 +450,7 @@ bool PrintCapacityTable(const api::GetComputePoolResponse &response,
                         bool rich_output, std::ostream &output, std::string *error,
                         const api::GetComputePoolResponse *previous) {
     std::vector<TableColumn> columns = {
-        {"TARGET", 12}, {"READY", 13, 0, 6}, {"L/M/H", 17, 0, 7}, {"SLOTS", 13, 0, 2},
+        {"TARGET", 24}, {"READY", 13, 0, 6}, {"L/M/H", 17, 0, 7}, {"SLOTS", 13, 0, 2},
         {"MAX FREE", 8, 0, 1}, {"WAITING", 10, 0, 3},
     };
     if (previous != nullptr) {
@@ -469,7 +469,7 @@ bool PrintCapacityTable(const api::GetComputePoolResponse &response,
         const auto waiting = entry.pending_sessions();
         TableRow row;
         row.cells = {
-            Cell((entry.reference() ? "sim-" : "") + LowerEnumName(api::ComputeKind_Name(entry.kind()), "COMPUTE_KIND_"),
+            Cell(TargetLabel(entry.kind(), entry.custom_kind(), entry.reference()),
                  entry.reference() ? TableTone::kWarning : TableTone::kAccent),
             Cell(std::to_string(ready) + "/" + std::to_string(entry.registered_devices())),
             Cell(tiers),
@@ -506,6 +506,29 @@ bool PrintCapacityTable(const api::GetComputePoolResponse &response,
     const auto summary = std::to_string(reserved) + " reserved  |  " + std::to_string(pending) +
                          " waiting  |  max free = weight on one device";
     return PrintTable({"COMPUTE POOL", summary, "No compute Agents or pending sessions.", previous ? 2U : 3U, previous != nullptr},
+                      columns, rows, rich_output, output, error);
+}
+
+bool PrintOperatorsTable(const std::vector<OperatorRow> &operators, bool rich_output, std::ostream &output,
+                         std::string *error) {
+    const std::vector<TableColumn> columns = {
+        {"OPERATOR", 30}, {"VER", 4}, {"DEVICE", 20}, {"NODE", 20}, {"CODE", 8}, {"CHECK MS", 9}, {"STATE", 7},
+    };
+    std::vector<TableRow> rows;
+    for (const auto &item : operators) {
+        std::ostringstream time;
+        time << std::fixed << std::setprecision(3) << static_cast<double>(item.sample_ns) / 1'000'000.0;
+        TableRow row;
+        row.cells = {
+            Cell(item.name, TableTone::kAccent), Cell(item.version),
+            Cell(item.target, item.target.rfind("sim-", 0) == 0 ? TableTone::kWarning : TableTone::kDefault),
+            Cell(item.node), Cell(item.implementation), Cell(item.sample_ns == 0 ? "-" : time.str()),
+            Cell(item.ready ? "ready" : "offline", item.ready ? TableTone::kSuccess : TableTone::kError),
+        };
+        rows.push_back(std::move(row));
+    }
+    return PrintTable({"OPERATORS", std::to_string(rows.size()) + " shown  |  check = one built-in sample",
+                       "No compute Agent offers operators."},
                       columns, rows, rich_output, output, error);
 }
 

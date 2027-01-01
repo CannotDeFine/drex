@@ -37,6 +37,10 @@ void WriteCell(std::ostream &output, std::string_view text, TableTone tone,
                std::size_t width, bool rich_output);
 [[nodiscard]] std::string LowerEnumName(std::string name, std::string_view prefix);
 [[nodiscard]] std::string HumanBytes(std::uint64_t bytes);
+// The name a compute command accepts, such as gpu, sim-npu or custom:dsp.
+[[nodiscard]] std::string TargetLabel(::drex::control::v1::ComputeKind kind, const std::string &custom_kind, bool reference);
+// True if the session asked for a software reference, by profile or label.
+[[nodiscard]] bool IsReferenceRequest(const ::drex::control::v1::ComputeRequirement &slot);
 [[nodiscard]] std::string TaskNode(const ::drex::control::v1::TaskRecord &task);
 [[nodiscard]] TableTone TaskStateTone(::drex::control::v1::TaskState state);
 

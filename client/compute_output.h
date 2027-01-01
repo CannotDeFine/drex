@@ -2,8 +2,10 @@
 
 #include "client/client_output.h"
 
+#include <cstdint>
 #include <iosfwd>
 #include <string>
+#include <vector>
 
 namespace drex::client {
 
@@ -19,6 +21,19 @@ namespace drex::client {
 bool PrintSessionsTable(const ::drex::control::v1::ListTasksResponse &response, bool rich_output,
                         std::ostream &output, std::string *error,
                         const ::drex::control::v1::ListTasksResponse &previous, bool follow);
+// One operator on one registered device.
+struct OperatorRow {
+    std::string name;
+    std::string version;
+    std::string node;
+    std::string target;
+    std::string model;
+    std::string implementation; // native or portable
+    std::uint64_t sample_ns{0}; // startup check, zero if unknown
+    bool ready{false};
+};
+bool PrintOperatorsTable(const std::vector<OperatorRow> &operators, bool rich_output, std::ostream &output,
+                         std::string *error);
 // A null previous sample selects the static view without rate columns.
 bool PrintCapacityTable(const ::drex::control::v1::GetComputePoolResponse &response,
                         bool rich_output, std::ostream &output, std::string *error,

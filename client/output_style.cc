@@ -1,6 +1,7 @@
 #include "client/output_style.h"
 
 #include "common/diagnostic_text.h"
+#include "compute/shape.h"
 
 #include <algorithm>
 #include <cctype>
@@ -71,6 +72,19 @@ std::string HumanBytes(std::uint64_t bytes) {
     output << std::fixed << std::setprecision(value < 10.0 && unit != 0 ? 1 : 0)
            << value << ' ' << units[unit];
     return output.str();
+}
+
+std::string TargetLabel(api::ComputeKind kind, const std::string &custom_kind, bool reference) {
+    const auto name = kind == api::COMPUTE_KIND_CUSTOM && !custom_kind.empty()
+                          ? "custom:" + custom_kind
+                          : LowerEnumName(api::ComputeKind_Name(kind), "COMPUTE_KIND_");
+    return (reference ? "sim-" : "") + name;
+}
+
+bool IsReferenceRequest(const api::ComputeRequirement &slot) {
+    const auto simulated = slot.required_labels().find("simulated");
+    return slot.profile() == compute::kReferenceProfile ||
+           (simulated != slot.required_labels().end() && simulated->second == "true");
 }
 
 std::string TaskNode(const api::TaskRecord &task) {

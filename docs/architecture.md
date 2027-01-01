@@ -106,6 +106,14 @@ Controller configuration, and composes a read-only pool overview from the
 existing inventory RPCs. Submitted executable and working-directory paths are interpreted by
 the selected Agent and must satisfy that Agent's configured policy roots.
 
+### Extension boundary
+
+The framework schedules compute sessions by what Agents advertise, not by a
+list of known devices. An operator library adds named operations, and can add
+a device type of its own. The Controller only compares labels and capacities:
+it has no branch for any single operator. See
+[operators and new device types](operators.md) for the model and its limits.
+
 ### Scheduling adapters
 
 For work submitted directly to a device by DReX, the Agent can choose the

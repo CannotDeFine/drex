@@ -1002,6 +1002,7 @@ void ControllerServiceImpl::GetComputePool(google::protobuf::RpcController *rpc_
     for (const auto &item : controller_.GetComputePool(now.monotonic)) {
         auto &row = *response->add_groups();
         row.set_kind(wire::ToProto(item.kind));
+        row.set_custom_kind(item.custom_kind);
         row.set_reference(item.reference);
         row.set_registered_devices(item.registered_devices);
         row.set_ready_low(item.ready_low);

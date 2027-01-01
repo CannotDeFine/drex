@@ -24,7 +24,8 @@ namespace drex::compute {
 class Service final : public agent::NodeCommandExecutor {
   public:
     using Reporter = std::function<agent::ControllerCallResult(const agent::TaskStateReport &)>;
-    Service(Backend &backend, const resource::NodeDescriptor &node, Reporter report);
+    Service(Backend &backend, const resource::NodeDescriptor &node, Reporter report,
+            const OperatorRegistry *operators = nullptr);
     ~Service() override;
     agent::CommandExecutionResult Launch(const control::v1::LaunchTaskCommand &launch) override;
     agent::CommandExecutionResult Cancel(const control::v1::CancelTaskCommand &cancel) override;
@@ -39,9 +40,10 @@ class Service final : public agent::NodeCommandExecutor {
   private:
     using Clock = std::chrono::steady_clock;
     struct Session {
-        Session(const control::v1::LaunchTaskCommand &launch, Clock::time_point expiry, Backend &backend)
+        Session(const control::v1::LaunchTaskCommand &launch, Clock::time_point expiry, Backend &backend,
+                const OperatorRegistry *operators)
             : allocation(launch.allocation()), digest(launch.process().compute_session_digest()),
-              deadline(expiry), operations(backend), weight(allocation.compute_resources(0).utilization_percent()) {}
+              deadline(expiry), operations(backend, operators), weight(allocation.compute_resources(0).utilization_percent()) {}
         control::v1::Allocation allocation;
         std::string digest;
         Clock::time_point deadline;
@@ -58,6 +60,7 @@ class Service final : public agent::NodeCommandExecutor {
     void ExpireLocked();
 
     Backend &backend_;
+    const OperatorRegistry *operators_;
     Reporter report_;
     resource::NodeDescriptor node_;
     std::vector<std::uint64_t> generations_;
@@ -78,6 +81,7 @@ struct AgentOptions {
     resource::ComputeTier tier{resource::ComputeTier::kMedium};
 };
 
-resource::NodeDescriptor Inventory(const AgentOptions &options, const Backend &backend);
+resource::NodeDescriptor Inventory(const AgentOptions &options, const Backend &backend,
+                                   const OperatorRegistry *operators = nullptr);
 
 } // namespace drex::compute

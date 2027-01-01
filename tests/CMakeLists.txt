@@ -24,6 +24,14 @@ add_test(NAME compute_provider_test
 )
 set_tests_properties(compute_provider_test PROPERTIES TIMEOUT 60 LABELS integration)
 
+add_library(operator_fixture MODULE operator_fixture.c)
+target_include_directories(operator_fixture PRIVATE "${PROJECT_SOURCE_DIR}")
+target_link_libraries(operator_fixture PRIVATE drex::project_warnings drex::project_options)
+add_test(NAME operator_framework_test
+    COMMAND python3 -B -W error::ResourceWarning "${CMAKE_CURRENT_SOURCE_DIR}/operator_framework_test.py"
+            "${PROJECT_BINARY_DIR}" "$<TARGET_FILE:operator_fixture>" "--compiler=${CMAKE_C_COMPILER}")
+set_tests_properties(operator_framework_test PROPERTIES TIMEOUT 120 LABELS "compute;integration;acceptance")
+
 add_executable(u55c_kernel_test u55c_kernel_test.cc "${PROJECT_SOURCE_DIR}/compute/fpga/drex_matmul.cpp")
 target_link_libraries(u55c_kernel_test PRIVATE drex::project_options drex::project_warnings)
 drex_enable_static_analysis(u55c_kernel_test)
@@ -233,6 +241,9 @@ if(DREX_COMPUTE_CUDA_TESTS)
     add_test(NAME sharded_index_cuda_test
         COMMAND python3 -B -W error::ResourceWarning "${CMAKE_CURRENT_SOURCE_DIR}/sharded_index_test.py"
                 "${PROJECT_BINARY_DIR}" cpu gpu sim-fpga sim-npu sim-dpu sim-asic)
+    add_test(NAME operator_framework_cuda_test
+        COMMAND python3 -B -W error::ResourceWarning "${CMAKE_CURRENT_SOURCE_DIR}/operator_framework_test.py"
+                "${PROJECT_BINARY_DIR}" "$<TARGET_FILE:operator_fixture>" --cuda)
     add_test(NAME compute_pool_cuda_test COMMAND drex_client pool --cuda --reference --check)
     add_test(NAME compute_fairness_cuda_test
         COMMAND python3 -B -W error::ResourceWarning "${PROJECT_SOURCE_DIR}/scripts/compute_fairness.py"
@@ -266,7 +277,7 @@ if(DREX_COMPUTE_CUDA_TESTS)
     add_test(NAME compute_elastic_cuda_test COMMAND drex_client pool --cuda --reference --elastic)
     add_test(NAME compute_pool_coverage_cuda_test
         COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/compute_pool_coverage_test.py" "$<TARGET_FILE:drex_client>" --cuda)
-    list(APPEND cuda_tests compute_elastic_cuda_test compute_pool_coverage_cuda_test)
+    list(APPEND cuda_tests compute_elastic_cuda_test compute_pool_coverage_cuda_test operator_framework_cuda_test)
     add_test(NAME pool_demo_cuda_test COMMAND drex_client demo --cuda --seconds 3 --plain)
     add_test(NAME pool_uneven_cuda_test COMMAND drex_client demo --cuda --uneven --seconds 3 --plain)
     set_tests_properties(${cuda_tests} sharded_index_cuda_test compute_pool_cuda_test compute_burst_cuda_test

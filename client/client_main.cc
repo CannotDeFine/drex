@@ -2,6 +2,7 @@
 #include "client/client_config.h"
 #include "client/compute_demo.h"
 #include "client/controller_client.h"
+#include "client/operator_command.h"
 
 #include <absl/flags/flag.h>
 #include <absl/flags/parse.h>
@@ -112,6 +113,8 @@ ABSL_FLAG(bool, idle_only, false, "With --try_now, only start on a device with n
 ABSL_FLAG(bool, print_task_id, false, "Print the acknowledged compute task ID on stderr, even while pending.");
 ABSL_FLAG(bool, f32, false, "Use little-endian binary FP32 matrix I/O; search still prints JSON.");
 ABSL_FLAG(std::uint32_t, renew_seconds, 0, "Refresh a 3..60 second lease during active compute (0: fixed 60s).");
+ABSL_FLAG(std::string, config, "", "File with the configuration of the operator used by call.");
+ABSL_FLAG(std::uint64_t, frame, 0, "Split call input into blocks of this many bytes, one result each.");
 ABSL_FLAG(std::uint64_t, expected_revision, 0,
           "Optional compute-share revision for optimistic concurrency.");
 
@@ -130,7 +133,10 @@ Daily use:
   drex matmul DEVICE M K N [--weight=N]  (read M x K then K x N floats from stdin)
   drex apply DEVICE M K N [--weight=N] [--steps=N] [--prepare] [--timings]  (read K x N once, then M x K blocks)
   drex search DEVICE ROWS DIM TOP_K [--metric=cosine|dot] [--query_batch=N] [--prepare] [--timings]  (candidate vectors, then queries)
+  drex call DEVICE|auto NAME[@VERSION] [--config=FILE] [--frame=BYTES] [--timings]  (run one operator on stdin)
+  drex operators   (what the pool can do, on which devices)
     DEVICE: cpu, gpu, fpga, npu, dpu, asic (requires matching hardware Agent)
+    Device types added by a library: custom:NAME, or sim-custom:NAME in software.
     Use auto for immediate placement on an available native kind (no queue).
     CPU references: sim-fpga, sim-npu, sim-dpu, sim-asic (loopback only)
     Add --min_tier=low|medium|high to require a minimum device tier.
@@ -374,7 +380,8 @@ int main(int argc, char **argv) {
                                                 absl::GetFlag(FLAGS_yield_hints), absl::GetFlag(FLAGS_idle_only),
                                                 absl::GetFlag(FLAGS_node).id, absl::GetFlag(FLAGS_metric)};
     const std::string_view action = positionals.size() >= 2 ? positionals[1] : "";
-    const bool automatic = (action == "compute" || action == "matmul" || action == "apply" || action == "search") &&
+    const bool automatic = (action == "compute" || action == "matmul" || action == "apply" || action == "search" ||
+                            action == "call") &&
                            positionals.size() >= 3 && std::string_view(positionals[2]) == "auto";
     if (compute.idle_only && !compute.try_now && !automatic) {
         std::cerr << "--idle_only requires --try_now\n";
@@ -421,7 +428,12 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    if (action == "search" || action == "matmul" || action == "apply" || action == "compute") {
+    const drex::client::OperatorOptions operators{absl::GetFlag(FLAGS_config), absl::GetFlag(FLAGS_frame)};
+    if (action != "call" && (!operators.config_path.empty() || operators.frame_bytes != 0)) {
+        std::cerr << "--config and --frame require call\n";
+        return 2;
+    }
+    if (action == "search" || action == "matmul" || action == "apply" || action == "compute" || action == "call") {
         const auto controller = drex::client::ResolveClientController(ConfigOptions());
         if (!controller.ok()) {
             std::cerr << controller.error << '\n';
@@ -429,6 +441,9 @@ int main(int argc, char **argv) {
         }
         if (action == "search") {
             return drex::client::RunSearch(controller.address, positionals, compute);
+        }
+        if (action == "call") {
+            return drex::client::RunOperatorCall(controller.address, positionals, compute, operators);
         }
         if (action == "compute") {
             return drex::client::RunComputeDemo(controller.address, positionals.size() == 3 ? positionals[2] : "",
@@ -453,6 +468,14 @@ int main(int argc, char **argv) {
         return static_cast<int>(drex::client::ClientExitCode::kUsage);
     }
     const auto config_options = ConfigOptions();
+    if (action == "operators") {
+        const auto controller = drex::client::ResolveClientController(config_options);
+        if (!controller.ok()) {
+            std::cerr << controller.error << '\n';
+            return static_cast<int>(drex::client::ClientExitCode::kUsage);
+        }
+        return drex::client::RunOperatorList(controller.address, positionals, input.output_format, input.rich_output);
+    }
     if (!input.positional_arguments.empty() &&
         input.positional_arguments.front() == "config") {
         return static_cast<int>(RunConfigCommand(input, config_options));

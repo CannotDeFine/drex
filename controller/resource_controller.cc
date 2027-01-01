@@ -150,15 +150,41 @@ bool HasRequiredLabels(const std::map<std::string, std::string> &available,
     });
 }
 
+bool IsReferenceProfile(const std::string &profile) {
+    return profile == compute::kReferenceProfile || profile == compute::kOperatorReferenceProfile;
+}
+
+bool IsOperatorProfile(const std::string &profile) {
+    return profile == compute::kOperatorProfile || profile == compute::kOperatorReferenceProfile;
+}
+
 bool IsSessionProfile(const std::string &profile) {
-    return profile == compute::kProfile || profile == compute::kReferenceProfile;
+    return profile == compute::kProfile || IsReferenceProfile(profile) || IsOperatorProfile(profile);
+}
+
+// A request by capability: no profile, and at least one operator label.
+bool RequestsOperator(const ComputeRequirement &requirement) {
+    const std::string_view prefix = compute::kOperatorLabel;
+    return requirement.profile.empty() &&
+           std::any_of(requirement.required_labels.begin(), requirement.required_labels.end(), [prefix](const auto &label) {
+               return label.first.size() > prefix.size() && label.first.compare(0, prefix.size(), prefix) == 0;
+           });
+}
+
+// Simulated devices only ever serve requests that say so.
+bool RequestsReference(const ComputeRequirement &requirement) {
+    if (!RequestsOperator(requirement)) {
+        return IsReferenceProfile(requirement.profile);
+    }
+    const auto simulated = requirement.required_labels.find("simulated");
+    return simulated != requirement.required_labels.end() && simulated->second == "true";
 }
 
 bool HasConsistentSessionMode(const ComputeResourceDescriptor &descriptor) {
     const auto simulated = descriptor.labels.find("simulated");
     const auto physical = descriptor.labels.find("hardware_backed");
     const bool builtin = descriptor.kind == ComputeKind::kCpu || descriptor.kind == ComputeKind::kGpu;
-    if (descriptor.profile == compute::kReferenceProfile) {
+    if (IsReferenceProfile(descriptor.profile)) {
         return !builtin && simulated != descriptor.labels.end() && simulated->second == "true" &&
                (physical == descriptor.labels.end() || physical->second == "false");
     }
@@ -176,8 +202,8 @@ bool SupportsSessionSharing(const ComputeResourceDescriptor &descriptor) {
 bool MatchesSessionMode(const ComputeResourceDescriptor &descriptor, const ComputeRequirement &requirement) {
     const auto label = descriptor.labels.find("simulated");
     const bool simulated = label != descriptor.labels.end() && label->second == "true";
-    const bool reference = requirement.profile == compute::kReferenceProfile;
-    if (reference != simulated || reference != (descriptor.profile == compute::kReferenceProfile)) {
+    const bool reference = RequestsReference(requirement);
+    if (reference != simulated || reference != IsReferenceProfile(descriptor.profile)) {
         return false;
     }
     if (requirement.utilization_percent < 100 && !SupportsSessionSharing(descriptor)) {
@@ -258,6 +284,11 @@ std::string WaitingFor(SessionMatch depth, const ComputeRequirement &request) {
                                 compute::kQueryBatchLabel}) {
             if (request.required_labels.count(key) != 0) {
                 message += " " + std::string(key);
+            }
+        }
+        for (const auto &label : request.required_labels) {
+            if (label.first.rfind(compute::kOperatorLabel, 0) == 0) {
+                message += " " + label.first + "=" + label.second;
             }
         }
         return message + " (check drex nodes --output=json)";
@@ -532,14 +563,15 @@ Status ResourceController::ValidateNode(const NodeDescriptor &node, const std::s
             return Status::Error(StatusCode::kInvalidArgument, "compute node label must equal node_id");
         }
         if (node.compute_sessions_only && IsSessionProfile(resource.profile) &&
-            (resource.kind == ComputeKind::kCustom || !HasConsistentSessionMode(resource))) {
+            ((resource.kind == ComputeKind::kCustom && !IsOperatorProfile(resource.profile)) ||
+             !HasConsistentSessionMode(resource))) {
             return Status::Error(StatusCode::kInvalidArgument, "compute session profile and device mode disagree");
         }
         const auto identity = PhysicalIdentity(resource);
         if (identity && !devices.insert(*identity).second) {
             return Status::Error(StatusCode::kInvalidArgument, "duplicate physical device within a node");
         }
-        if (node.compute_sessions_only && resource.profile == compute::kProfile &&
+        if (node.compute_sessions_only && IsSessionProfile(resource.profile) && !IsReferenceProfile(resource.profile) &&
             resource.kind != ComputeKind::kCpu && !identity) {
             return Status::Error(StatusCode::kInvalidArgument, "physical accelerator session requires a device identity");
         }
@@ -615,16 +647,17 @@ Status ResourceController::ValidateNode(const NodeDescriptor &node, const std::s
 
 static bool ValidSessionSlot(const TaskSpec &task) {
     const auto &slot = task.compute_resources.front();
-    if (slot.count != 1 || slot.kind == ComputeKind::kCustom) {
+    const bool by_operator = RequestsOperator(slot);
+    if (slot.count != 1 || (slot.kind == ComputeKind::kCustom && !by_operator)) {
         return false;
     }
     const bool native = slot.kind == ComputeKind::kCpu || slot.kind == ComputeKind::kGpu;
-    if (!IsSessionProfile(slot.profile)) {
+    if (!by_operator && !IsSessionProfile(slot.profile)) {
         // Preserve exclusive legacy CPU/GPU sessions. They cannot target a
         // reference device, even using an empty profile as a wildcard.
         return native && slot.utilization_percent == 100;
     }
-    if (slot.profile == compute::kReferenceProfile) {
+    if (IsReferenceProfile(slot.profile)) {
         const auto simulation = slot.required_labels.find("simulated");
         if (native || simulation == slot.required_labels.end() || simulation->second != "true") {
             return false;
@@ -1856,8 +1889,8 @@ bool ResourceController::RecordComputeProgress(const Allocation &allocation, con
     progress.input_bytes += delta.input_bytes;
     if (delta.completed_batches != 0) {
         const auto &slot = record->spec.compute_resources.front();
-        if (IsSessionProfile(slot.profile)) {
-            auto &group = activity_[{slot.kind, slot.profile == compute::kReferenceProfile}];
+        if (IsSessionProfile(slot.profile) || RequestsOperator(slot)) {
+            auto &group = activity_[{slot.kind, slot.custom_kind, RequestsReference(slot)}];
             ++group.batches;
             if (!delta.timer.empty()) {
                 ++group.service.timed_batches;
@@ -2285,11 +2318,11 @@ NodeSnapshot ResourceController::MakeNodeSnapshot(const NodeRecord &node) {
 }
 
 std::vector<ComputePoolGroup> ResourceController::GetComputePool(TimePoint now) const {
-    std::map<std::pair<ComputeKind, bool>, ComputePoolGroup> groups;
-    auto group = [&](ComputeKind kind, const std::string &profile) -> ComputePoolGroup & {
-        const bool reference = profile == compute::kReferenceProfile;
-        auto &result = groups[{kind, reference}];
+    std::map<DeviceGroup, ComputePoolGroup> groups;
+    auto group = [&](ComputeKind kind, const std::string &custom_kind, bool reference) -> ComputePoolGroup & {
+        auto &result = groups[{kind, custom_kind, reference}];
         result.kind = kind;
+        result.custom_kind = custom_kind;
         result.reference = reference;
         return result;
     };
@@ -2302,10 +2335,10 @@ std::vector<ComputePoolGroup> ResourceController::GetComputePool(TimePoint now) 
         }
         for (const auto &item : node.compute_resources) {
             const auto &[slot, used] = item.second;
-            if (!IsSessionProfile(slot.profile) || slot.kind == ComputeKind::kCustom) {
+            if (!IsSessionProfile(slot.profile)) {
                 continue;
             }
-            auto &row = group(slot.kind, slot.profile);
+            auto &row = group(slot.kind, slot.custom_kind, IsReferenceProfile(slot.profile));
             ++row.registered_devices;
             row.slots += slot.capacity.compute_units;
             row.reserved_slots += used.compute_units;
@@ -2343,10 +2376,10 @@ std::vector<ComputePoolGroup> ResourceController::GetComputePool(TimePoint now) 
             continue;
         }
         const auto &slot = task.spec.compute_resources.front();
-        if (!IsSessionProfile(slot.profile)) {
+        if (!IsSessionProfile(slot.profile) && !RequestsOperator(slot)) {
             continue;
         }
-        auto &row = group(slot.kind, slot.profile);
+        auto &row = group(slot.kind, slot.custom_kind, RequestsReference(slot));
         ++row.pending_sessions;
         row.pending_weight += slot.utilization_percent;
         row.highest_pending_priority = std::max(row.highest_pending_priority, task.spec.compute_priority);

@@ -36,6 +36,8 @@ class Backend {
     virtual std::string Model() const = 0;
     virtual std::string GpuUuid() const { return {}; }
     virtual std::optional<BoardInfo> Board() const { return std::nullopt; }
+    // False for a device driven only by an operator library.
+    virtual bool HasPrimitives() const { return true; }
     // Load device kernels before the Agent advertises readiness.
     virtual void Prepare() {}
     virtual Memory Allocate(std::size_t count) = 0;

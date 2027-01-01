@@ -6,6 +6,9 @@ local primitives in [provider_v1.h](../compute/provider_v1.h). The header is
 also installed as `drex/compute/provider_v1.h`. It is a Linux C ABI, not a
 network protocol. No vendor SDK is required in the Controller or client.
 
+A provider supplies matrix primitives. To add other computations, or a device
+without matrix products, see [operators and new device types](operators.md).
+
 For Alveo U55C see the [HLS kernel, offline simulation and XRT module](u55c.md).
 
 ## Agent setup

@@ -1,8 +1,11 @@
 #pragma once
 
+#include "compute/device.h"
+
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace drex::client {
@@ -24,6 +27,9 @@ struct ComputeOptions {
     std::optional<std::string> node_id{};
     std::string metric{"cosine"};
 };
+class ComputeInterrupt;
+compute::Target ParseTarget(std::string_view device, const ComputeOptions &options);
+compute::Device::OnSubmitted SubmissionNotice(ComputeInterrupt &interrupt, const ComputeOptions &options);
 int RunComputeDemo(const std::string &controller, const std::string &device, const ComputeOptions &options);
 int RunMatmul(const std::string &controller, const std::vector<char *> &args, const ComputeOptions &options);
 int RunSearch(const std::string &controller, const std::vector<char *> &args, const ComputeOptions &options);

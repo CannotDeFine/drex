@@ -3,7 +3,6 @@
 #include "client/compute_output.h"
 #include "client/output_style.h"
 #include "common/diagnostic_text.h"
-#include "compute/shape.h"
 
 #include <google/protobuf/util/json_util.h>
 
@@ -387,7 +386,7 @@ std::string ComputeShareSummary(const ComputeResources &resources) {
 std::string SessionLabel(const api::TaskRecord &task) {
     const auto &slot = task.spec().resources().compute_resources(0);
     std::string label = ComputeKindLabel(slot.kind(), slot.custom_kind());
-    if (slot.profile() == compute::kReferenceProfile) {
+    if (IsReferenceRequest(slot)) {
         label += " (sim)";
     }
     auto weight = slot.utilization_percent();

@@ -12,6 +12,15 @@ drex_enable_static_analysis(drex_u55c_csim)
 set_target_properties(drex_u55c_csim PROPERTIES PREFIX "" OUTPUT_NAME "drex-u55c-csim")
 install(TARGETS drex_u55c_csim LIBRARY DESTINATION "${CMAKE_INSTALL_BINDIR}")
 
+# Operators built from device primitives. Loaded by name at Agent startup and
+# never linked, exactly like a library from outside this repository.
+add_library(drex_operators MODULE operators/thermal.cc)
+target_include_directories(drex_operators PRIVATE "${PROJECT_SOURCE_DIR}")
+target_link_libraries(drex_operators PRIVATE drex::project_options drex::project_warnings)
+drex_enable_static_analysis(drex_operators)
+set_target_properties(drex_operators PROPERTIES PREFIX "" OUTPUT_NAME "drex-operators")
+install(TARGETS drex_operators LIBRARY DESTINATION "${CMAKE_INSTALL_BINDIR}")
+
 option(DREX_COMPUTE_U55C "Build the U55C attachment provider and separate operator utility" OFF)
 if(DREX_COMPUTE_U55C)
     find_path(DREX_XRT_INCLUDE xrt/xrt_device.h HINTS ENV XILINX_XRT /opt/xilinx/xrt PATH_SUFFIXES include REQUIRED)
@@ -34,7 +43,7 @@ if(DREX_COMPUTE_U55C)
         LIBRARY DESTINATION "${CMAKE_INSTALL_BINDIR}" RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 endif()
 
-add_library(drex_compute_engine backend.cc operations.cc provider.cc)
+add_library(drex_compute_engine backend.cc operations.cc operator_registry.cc provider.cc)
 if(NOT DREX_COMPUTE_SIMD)
     target_compile_definitions(drex_compute_engine PRIVATE DREX_PORTABLE_CPU=1)
 endif()
@@ -43,7 +52,7 @@ target_link_libraries(drex_compute_engine
     PUBLIC drex::project_options drex_compute_v1_proto
     PRIVATE drex::project_warnings ${CMAKE_DL_LIBS}
 )
-install(FILES provider_v1.h DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/drex/compute")
+install(FILES operator_v1.h provider_v1.h DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/drex/compute")
 if(DREX_COMPUTE_CUDA)
     find_package(CUDAToolkit QUIET)
     if(TARGET CUDA::cublas AND TARGET CUDA::cudart)
@@ -74,7 +83,7 @@ target_link_libraries(drex_compute_service
 drex_enable_static_analysis(drex_compute_service)
 
 add_executable(drex_compute_agent agent_main.cc)
-add_dependencies(drex_compute_agent drex_u55c_csim)
+add_dependencies(drex_compute_agent drex_operators drex_u55c_csim)
 if(TARGET drex_u55c)
     add_dependencies(drex_compute_agent drex_u55c drex_u55c_tool)
 endif()
