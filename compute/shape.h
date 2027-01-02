@@ -50,7 +50,13 @@ constexpr char kOperatorProfile[] = "drex-operators-v1";
 constexpr char kOperatorReferenceProfile[] = "drex-operators-reference-v1";
 constexpr std::size_t kMaxOperators = 16;
 constexpr std::size_t kMaxOperatorName = 64;
-constexpr std::size_t kMaxOperatorBytes = std::size_t{1024} * 1024;
+// Largest operator configuration, input or output. The direct limit keeps an
+// input and its output within the host memory reserved for the session.
+constexpr std::size_t kMaxRelayedBytes = std::size_t{1024} * 1024;
+constexpr std::size_t kMaxDirectBytes = kHostBytes / 2;
+// The value is the address where clients reach this Agent for their data.
+constexpr char kDirectLabel[] = "drex.compute.direct";
+constexpr std::size_t kMaxProgressReport = 64;
 constexpr std::uint32_t kMaxOperatorSteps = 16384;
 constexpr std::uint32_t kMaxSteps = 128;
 constexpr std::chrono::seconds kIterationTimeout{15};

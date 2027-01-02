@@ -33,7 +33,12 @@ class Service final : public agent::NodeCommandExecutor {
     agent::CommandExecutionResult UpdateComputeShare(const control::v1::UpdateTaskComputeShareCommand &update) override;
     std::size_t ActiveCount();
     void ForgetRegistration();
-    // For operations already authorized by the Controller's relay.
+    // True if this Agent currently holds the session. Proves nothing about
+    // the caller, which has not presented its capability yet.
+    bool Holds(const v1::AttachRequest &request);
+    // For a client that did not come through the Controller's relay.
+    bool Authorized(const v1::ComputeRequest &request);
+    // For operations already authorized by the relay or by Authorized.
     void Execute(const v1::ComputeRequest &request, v1::ComputeResponse &reply,
                  std::optional<std::chrono::steady_clock::time_point> refresh_deadline = std::nullopt);
 
@@ -50,11 +55,16 @@ class Service final : public agent::NodeCommandExecutor {
         Operations operations;
         std::uint32_t weight;
         std::uint64_t revision{0};
+        // One data operation at a time, whichever path it arrived on.
+        bool busy{false};
         Clock::time_point refill_until{};
     };
     using Sessions = std::map<std::string, Session>;
+    class Turn;
     void Dispatch();
     std::unique_lock<std::mutex> Enter();
+    template <class Request>
+    Sessions::iterator FindLocked(const Request &request);
     Sessions::iterator RemoveLocked(Sessions::iterator session);
     std::uint32_t ReservedLocked() const;
     void ExpireLocked();
@@ -79,6 +89,8 @@ struct AgentOptions {
     std::string device;
     std::uint32_t max_sessions{1};
     resource::ComputeTier tier{resource::ComputeTier::kMedium};
+    // Where clients reach this Agent for their data. Empty: relay only.
+    std::string direct_address{};
 };
 
 resource::NodeDescriptor Inventory(const AgentOptions &options, const Backend &backend,

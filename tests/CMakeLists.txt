@@ -14,6 +14,14 @@ drex_enable_static_analysis(compute_service_test)
 add_test(NAME compute_service_test COMMAND compute_service_test)
 set_tests_properties(compute_service_test PROPERTIES TIMEOUT 15 LABELS "unit;tsan")
 
+add_executable(compute_direct_test compute_direct_test.cc)
+target_link_libraries(compute_direct_test PRIVATE
+    drex_compute_service drex::project_warnings ${BRPC_LIB} ${BRPC_DEPS} ${ABSL_LIBRARIES}
+)
+drex_enable_static_analysis(compute_direct_test)
+add_test(NAME compute_direct_test COMMAND compute_direct_test)
+set_tests_properties(compute_direct_test PROPERTIES TIMEOUT 15 LABELS "compute;unit;tsan")
+
 add_library(compute_provider_fixture MODULE compute_provider_fixture.c)
 target_include_directories(compute_provider_fixture PRIVATE "${PROJECT_SOURCE_DIR}")
 target_link_libraries(compute_provider_fixture PRIVATE drex::project_warnings drex::project_options)
@@ -31,6 +39,10 @@ add_test(NAME operator_framework_test
     COMMAND python3 -B -W error::ResourceWarning "${CMAKE_CURRENT_SOURCE_DIR}/operator_framework_test.py"
             "${PROJECT_BINARY_DIR}" "$<TARGET_FILE:operator_fixture>" "--compiler=${CMAKE_C_COMPILER}")
 set_tests_properties(operator_framework_test PROPERTIES TIMEOUT 120 LABELS "compute;integration;acceptance")
+add_test(NAME compute_direct_data_test
+    COMMAND python3 -B -W error::ResourceWarning "${CMAKE_CURRENT_SOURCE_DIR}/compute_direct_data_test.py"
+            "${PROJECT_BINARY_DIR}" "$<TARGET_FILE:operator_fixture>" "--compiler=${CMAKE_C_COMPILER}")
+set_tests_properties(compute_direct_data_test PROPERTIES TIMEOUT 90 LABELS "compute;integration;acceptance")
 
 add_executable(u55c_kernel_test u55c_kernel_test.cc "${PROJECT_SOURCE_DIR}/compute/fpga/drex_matmul.cpp")
 target_link_libraries(u55c_kernel_test PRIVATE drex::project_options drex::project_warnings)

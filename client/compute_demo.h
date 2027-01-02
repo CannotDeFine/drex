@@ -26,6 +26,7 @@ struct ComputeOptions {
     bool idle_only{false};
     std::optional<std::string> node_id{};
     std::string metric{"cosine"};
+    std::string data_path{"auto"};
 };
 class ComputeInterrupt;
 compute::Target ParseTarget(std::string_view device, const ComputeOptions &options);

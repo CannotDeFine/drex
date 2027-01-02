@@ -57,10 +57,12 @@ typedef struct DrexOperatorCallV1 {
 } DrexOperatorCallV1;
 
 typedef struct DrexOperatorV1 {
-    const char *name;         // 1..64 of [a-z0-9.-], for example "thermal.hotspot"
-    uint32_t version;         // the input, output and config contract, from 1
-    uint32_t native;          // 1: specific to this device, 0: built from primitives
-    uint64_t max_input_bytes; // per call, at most 1 MiB
+    const char *name; // 1..64 of [a-z0-9.-], for example "thermal.hotspot"
+    uint32_t version; // the input, output and config contract, from 1
+    uint32_t native;  // 1: specific to this device, 0: built from primitives
+    // Per call, at most 8 MiB. More than 1 MiB needs a direct data path
+    // between the client and the Agent.
+    uint64_t max_input_bytes;
     uint64_t max_output_bytes;
     // Validate the configuration and keep whatever later calls reuse.
     // primitives is null on a device without them.

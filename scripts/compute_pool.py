@@ -47,7 +47,7 @@ def check_target(client, device, sessions):
 
 
 @contextmanager
-def local_pool(build, devices, sessions, *, providers=None, operators=None):
+def local_pool(build, devices, sessions, *, providers=None, operators=None, direct=True):
     installed = (build / "drex-controller").is_file()
     controller = build / ("drex-controller" if installed else "controller/drex-controller")
     agent = build / ("drex-compute-agent" if installed else "compute/drex-compute-agent")
@@ -58,8 +58,11 @@ def local_pool(build, devices, sessions, *, providers=None, operators=None):
         processes = [stack.enter_context(service(
             [controller, f"--listen_address={address}"], b"server.started"))]
         for device in devices:
+            listen = endpoint()
             command = [agent, target, f"--device={device}", f"--node_id=local-{device}",
-                       f"--listen_address={endpoint()}", f"--max_sessions={sessions}"]
+                       f"--listen_address={listen}", f"--max_sessions={sessions}"]
+            if direct:
+                command.append(f"--direct_address={listen}")
             if providers and device in providers:
                 command.append(f"--provider={providers[device]}")
             if operators:
@@ -109,7 +112,7 @@ def run(args):
             devices.append("sim-fpga")
         devices.extend(["sim-npu", "sim-dpu", "sim-asic"])
     with local_pool(args.build, devices, args.sessions, providers=providers,
-                    operators=operators) as (client, address, processes):
+                    operators=operators, direct=not args.relay) as (client, address, processes):
         if args.fairness:
             measure(client, address, devices, args.seconds or 3, args.uneven, args.output or "table",
                     steps=args.steps)
@@ -144,6 +147,8 @@ if __name__ == "__main__":
     parser.add_argument("--reference", action="store_true", help="add missing reference kinds: FPGA, NPU, DPU, ASIC")
     parser.add_argument("--operators", action="store_true",
                         help="also offer the bundled operators on every device (see drex operators)")
+    parser.add_argument("--relay", action="store_true",
+                        help="send all data through the Controller instead of directly to the Agents")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="verify each device then exit")
     mode.add_argument("--coverage", action="store_true", help="probe models, transforms, search and release; report gaps")

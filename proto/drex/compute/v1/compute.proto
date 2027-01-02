@@ -7,10 +7,16 @@ option cc_generic_services = true;
 
 // Data operations only. The Controller's launch command creates the session.
 service ComputeService {
-    // All endpoints live on the Controller. Only the selected Agent polls.
+    // On the Controller, which relays to the Agent, or directly on an Agent
+    // that advertises an address for it. The same capability admits both.
     rpc Invoke(ComputeRequest) returns (ComputeResponse);
+    // On the Controller. Only the selected Agent polls.
     rpc Poll(PollRequest) returns (Work);
     rpc Complete(Completion) returns (CompletionAck);
+    // On an Agent, before a client sends it the capability or any data.
+    rpc Attach(AttachRequest) returns (AttachResponse);
+    // On the Controller, from an Agent that served clients directly.
+    rpc ReportProgress(ProgressReport) returns (ProgressAck);
 }
 
 message Allocate { uint32 elements = 1; }
@@ -158,3 +164,37 @@ message Completion {
 }
 
 message CompletionAck {}
+
+message AttachRequest {
+    string task_id = 1;
+    string allocation_id = 2;
+    uint64 lease_generation = 3;
+}
+
+message AttachResponse {
+    string node_id = 1;
+    // Largest operator configuration, input or output on this path.
+    uint64 max_payload_bytes = 2;
+}
+
+// What one completed operation adds to the account of its session.
+message Progress {
+    string task_id = 1;
+    string allocation_id = 2;
+    uint64 lease_generation = 3;
+    uint64 input_bytes = 4;
+    // False for an upload or configuration, which is not a unit of work.
+    bool completed_batch = 5;
+    ExecutionMetrics metrics = 6;
+    bool request_yield_hint = 7;
+}
+
+// Delivered at most once. A lost report is not replayed, so that work is
+// never counted twice.
+message ProgressReport {
+    PollRequest agent = 1;
+    repeated Progress operations = 2;
+}
+
+// One hint per reported operation, in order.
+message ProgressAck { repeated YieldHint yield_hints = 1; }

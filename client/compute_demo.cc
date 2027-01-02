@@ -35,6 +35,7 @@ compute::Target ParseTarget(std::string_view device, const ComputeOptions &optio
     target.node_id = options.node_id;
     target.queue_seconds = options.queue_seconds;
     target.yield_hints = options.yield_hints;
+    target.data_path = compute::ParseDataPath(options.data_path);
     if (!options.minimum_tier.empty()) {
         target.minimum_tier = compute::ParseTier(options.minimum_tier);
     }
@@ -90,6 +91,7 @@ int RunMatmul(const std::string &controller, const std::vector<char *> &args, co
         if (options.timings) {
             std::cerr << "task=" << remote.TaskId() << " node=" << diagnostics::FormatValue(remote.NodeId(), 1024) << " weight=" << options.weight
                       << (target.any_native ? " device=" + remote.DeviceName() : "") << " steps=" << options.steps
+                      << " data=" << remote.DataPathName()
                       << " calls_per_batch=" << (target.require_iteration || remote.SupportsFusedApply() ? 1 : 4) << '\n';
         }
         const auto a = remote.Allocate(m * k);
@@ -211,6 +213,7 @@ int RunSearch(const std::string &controller, const std::vector<char *> &args, co
         if (options.timings) {
             std::cerr << "task=" << index.TaskId() << " node=" << diagnostics::FormatValue(index.NodeId(), 1024)
                       << (target.any_native ? " device=" + index.DeviceName() : "")
+                      << " data=" << index.DataPathName()
                       << " bank_bytes=" << static_cast<std::size_t>(rows) * dim * sizeof(float)
                       << " calls_per_query=" << index.CallsPerQuery() << '\n';
         }

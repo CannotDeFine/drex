@@ -189,11 +189,61 @@ void CheckBurst() {
         Check(caller.get().empty(), "completion did not reach the original caller");
     }
 }
+
+void CheckDirectProgress() {
+    control::ResourceController pool;
+    control::ComputeRelay relay(pool);
+    const auto mine = Start(pool, 0);
+    const auto other = Start(pool, kSlots); // on node-1
+    data::ProgressReport report;
+    report.mutable_agent()->set_node_id("node-0");
+    report.mutable_agent()->set_agent_instance_id("agent-node-0");
+    const auto add = [&report](const data::ComputeRequest &session, std::uint64_t bytes) {
+        auto &item = *report.add_operations();
+        item.set_task_id(session.task_id());
+        item.set_allocation_id(session.allocation_id());
+        item.set_lease_generation(session.lease_generation());
+        item.set_input_bytes(bytes);
+        item.set_completed_batch(true);
+        item.mutable_metrics()->set_timer("host");
+        item.mutable_metrics()->set_slices(1);
+        item.mutable_metrics()->set_compute_ns(10);
+    };
+    const auto send = [&] {
+        brpc::Controller rpc;
+        data::ProgressAck ack;
+        relay.ReportProgress(&rpc, &report, &ack, nullptr);
+        Check(rpc.Failed() || ack.yield_hints_size() == report.operations_size(), "one answer per operation");
+        return !rpc.Failed();
+    };
+    add(mine, compute::kMaxDirectBytes); // more than the relay would carry
+    add(other, 1);                       // another Agent's session
+    add(mine, compute::kMaxDirectBytes + 1);
+    add(mine, 2);
+    Check(send(), "valid report refused");
+    const auto account = [&pool](const data::ComputeRequest &session) {
+        return pool.GetTask(session.task_id())->compute_progress;
+    };
+    Check(account(mine).completed_batches == 2 && account(mine).input_bytes == compute::kMaxDirectBytes + 2 &&
+              account(mine).compute_ns == 20 && account(other).completed_batches == 0,
+          "wrong account for a mixed report");
+    report.mutable_operations(0)->set_lease_generation(99);
+    report.mutable_operations()->DeleteSubrange(1, 3);
+    Check(send() && account(mine).completed_batches == 2, "stale lease was accounted");
+    report.mutable_agent()->set_agent_instance_id("replaced");
+    Check(!send(), "a replaced Agent can still report");
+    report.mutable_agent()->set_agent_instance_id("agent-node-0");
+    for (std::size_t i = 0; i < compute::kMaxProgressReport; ++i) {
+        add(mine, 1);
+    }
+    Check(!send() && account(mine).completed_batches == 2, "unbounded report");
+}
 } // namespace
 
 int main() {
     try {
         CheckBurst();
+        CheckDirectProgress();
         CheckLongIterations();
         return 0;
     } catch (const std::exception &error) {

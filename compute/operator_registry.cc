@@ -123,7 +123,7 @@ class Primitives {
 };
 
 bool ValidBytes(const DrexBytesV1 &bytes) {
-    return bytes.size <= kMaxOperatorBytes && (bytes.size == 0 || bytes.data != nullptr);
+    return bytes.size <= kMaxDirectBytes && (bytes.size == 0 || bytes.data != nullptr);
 }
 
 std::string_view View(const DrexBytesV1 &bytes) {
@@ -141,8 +141,8 @@ std::string CheckedName(const DrexOperatorV1 &api) {
         throw std::runtime_error("operator library declares an invalid operator name");
     }
     if (api.version == 0 || api.native > 1 || !api.create || !api.destroy || !api.step ||
-        api.max_input_bytes == 0 || api.max_input_bytes > kMaxOperatorBytes ||
-        api.max_output_bytes == 0 || api.max_output_bytes > kMaxOperatorBytes ||
+        api.max_input_bytes == 0 || api.max_input_bytes > kMaxDirectBytes ||
+        api.max_output_bytes == 0 || api.max_output_bytes > kMaxDirectBytes ||
         !ValidBytes(api.sample_config) || !ValidBytes(api.sample_input) || !ValidBytes(api.sample_output) ||
         api.sample_input.size > api.max_input_bytes || api.sample_output.size > api.max_output_bytes) {
         throw std::runtime_error("operator " + name + " has an invalid v1 description");

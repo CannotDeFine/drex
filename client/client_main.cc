@@ -113,6 +113,8 @@ ABSL_FLAG(bool, idle_only, false, "With --try_now, only start on a device with n
 ABSL_FLAG(bool, print_task_id, false, "Print the acknowledged compute task ID on stderr, even while pending.");
 ABSL_FLAG(bool, f32, false, "Use little-endian binary FP32 matrix I/O; search still prints JSON.");
 ABSL_FLAG(std::uint32_t, renew_seconds, 0, "Refresh a 3..60 second lease during active compute (0: fixed 60s).");
+ABSL_FLAG(std::string, data_path, "auto",
+          "How compute data reaches its Agent: auto (direct if possible), direct (or fail) or relay (by the Controller).");
 ABSL_FLAG(std::string, config, "", "File with the configuration of the operator used by call.");
 ABSL_FLAG(std::uint64_t, frame, 0, "Split call input into blocks of this many bytes, one result each.");
 ABSL_FLAG(std::uint64_t, expected_revision, 0,
@@ -142,6 +144,7 @@ Daily use:
     Add --min_tier=low|medium|high to require a minimum device tier.
     Add --node=ID for one specific compute Agent (no fallback).
     Add --renew_seconds=30 to refresh a lease while processing input.
+    Add --data_path=direct|relay to require or skip the direct connection to the Agent.
     Add --priority=1..9 for earlier admission, without preemption or a weight change.
     Add --try_now for one placement attempt (exit 6 if unavailable).
     Add --idle_only with --try_now for unoccupied devices only.
@@ -378,7 +381,8 @@ int main(int argc, char **argv) {
                                                 absl::GetFlag(FLAGS_try_now), absl::GetFlag(FLAGS_print_task_id),
                                                 absl::GetFlag(FLAGS_query_batch), absl::GetFlag(FLAGS_queue_seconds),
                                                 absl::GetFlag(FLAGS_yield_hints), absl::GetFlag(FLAGS_idle_only),
-                                                absl::GetFlag(FLAGS_node).id, absl::GetFlag(FLAGS_metric)};
+                                                absl::GetFlag(FLAGS_node).id, absl::GetFlag(FLAGS_metric),
+                                                absl::GetFlag(FLAGS_data_path)};
     const std::string_view action = positionals.size() >= 2 ? positionals[1] : "";
     const bool automatic = (action == "compute" || action == "matmul" || action == "apply" || action == "search" ||
                             action == "call") &&
@@ -454,8 +458,8 @@ int main(int argc, char **argv) {
 
     if (compute.weight != 100 || compute.timings || !compute.minimum_tier.empty() ||
         compute.renew_seconds != 0 || compute.priority != 0 || compute.try_now || compute.print_task_id ||
-        compute.queue_seconds != 0 || compute.node_id) {
-        std::cerr << "--weight, --try_now, --queue_seconds, --print_task_id, --priority, --timings, --node, --min_tier and --renew_seconds apply only to compute sessions\n";
+        compute.queue_seconds != 0 || compute.node_id || compute.data_path != "auto") {
+        std::cerr << "--weight, --data_path, --try_now, --queue_seconds, --print_task_id, --priority, --timings, --node, --min_tier and --renew_seconds apply only to compute sessions\n";
         return 2;
     }
 

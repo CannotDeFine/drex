@@ -21,7 +21,8 @@ DReX follows a Controller-Agent-Client architecture:
   the Controller, and enforces allocations through node-local providers and
   execution backends.
 - **Client** submits and manages remote tasks through the Controller without
-  connecting directly to device nodes.
+  connecting directly to device nodes. Compute sessions can send their data
+  [straight to the Agent](docs/compute.md#send-data-directly-to-an-agent).
 
 ```text
                           resource pool
@@ -121,7 +122,8 @@ the heterogeneous control-plane model with deterministic tests.
 | Heterogeneous control plane | Implemented for six built-in compute kinds, custom resources, and network channels |
 | Multi-node CPU execution | Implemented with cgroup v2 enforcement and repeatable acceptance coverage |
 | Primitive compute sessions | Native CPU and cuBLAS execution, weighted sharing, runtime reweighting, and resident vector search across Agents; no XSched required |
-| Plug-in operators | One contract on CPU, CUDA and the simulated U55C kernel with identical results; new device types added by library alone; 1 MiB per call through the Controller |
+| Plug-in operators | One contract on CPU, CUDA and the simulated U55C kernel with identical results; new device types added by library alone |
+| Direct data path | Clients exchange up to 8 MiB per call directly with an Agent that advertises an address; the Controller keeps admission, leases and accounting and relays when there is no route |
 | NVIDIA GPU support | Discovery, Client requests, and opt-in XSched CUDA UP execution implemented; lifecycle and throughput acceptance must be recorded per deployment |
 | XSched integration | Launch-time and runtime weighted, work-conserving XQueue control implemented; GPU isolation remains unavailable and physical validation must be run per deployment |
 | NPU, FPGA, DPU, and ASIC | Explicit CPU references and a [board provider ABI](docs/compute-provider.md); actual vendor integrations and hardware validation remain open |

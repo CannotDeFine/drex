@@ -2,6 +2,7 @@
 
 #include "compute/shape.h"
 #include "compute/capability.h"
+#include "compute/progress.h"
 
 #include <brpc/closure_guard.h>
 #include <openssl/crypto.h>
@@ -15,7 +16,8 @@ namespace data = compute::v1;
 namespace {
 using namespace std::chrono_literals;
 
-constexpr std::size_t kMaxMessage = compute::kMaxElements * sizeof(float) + 4096;
+static_assert(compute::kMaxRelayedBytes == compute::kMaxElements * sizeof(float));
+constexpr std::size_t kMaxMessage = compute::kMaxRelayedBytes + 4096;
 // Six full eight-session Agents plus headroom for late release replies.
 constexpr std::size_t kMaxPending = 64;
 
@@ -38,6 +40,33 @@ bool WaitUntil(bthread::ConditionVariable &condition, std::unique_lock<bthread::
     return true;
 }
 } // namespace
+
+std::optional<data::YieldHint> ComputeRelay::Record(const Allocation &allocation, const data::Progress &progress) {
+    ComputeProgress delta;
+    delta.input_bytes = progress.input_bytes();
+    if (progress.completed_batch()) {
+        const auto &metrics = progress.metrics();
+        delta.completed_batches = 1;
+        delta.slices = metrics.slices();
+        delta.compute_ns = metrics.compute_ns();
+        delta.timer = metrics.timer();
+        if (metrics.has_contended_ns()) {
+            delta.contended_ns = metrics.contended_ns();
+        }
+        if (metrics.has_macs()) {
+            delta.macs = metrics.macs();
+        }
+    }
+    ComputeYield hint = ComputeYield::kNone;
+    if (!pool_.RecordComputeProgress(allocation, delta, MonotonicClock::now(),
+                                     progress.request_yield_hint() ? &hint : nullptr)) {
+        return std::nullopt;
+    }
+    if (hint == ComputeYield::kDrain) {
+        return data::YIELD_HINT_DRAIN;
+    }
+    return hint == ComputeYield::kPriority ? data::YIELD_HINT_PRIORITY : data::YIELD_HINT_NONE;
+}
 
 void ComputeRelay::Invoke(google::protobuf::RpcController *rpc, const data::ComputeRequest *request,
                           data::ComputeResponse *reply, google::protobuf::Closure *done) {
@@ -127,48 +156,20 @@ void ComputeRelay::Invoke(google::protobuf::RpcController *rpc, const data::Comp
             rpc->SetFailed("compute session no longer active");
             return;
         }
-        ComputeYield hint = ComputeYield::kNone;
-        if (request->has_upload() || request->has_wait() || request->has_search() || request->has_apply() ||
-            request->has_iterate() || request->has_open_operator() || request->has_run_operator()) {
-            ComputeProgress delta;
-            int elements = request->upload().values_size();
-            if (request->has_search()) {
-                elements = request->search().values_size();
-            } else if (request->has_apply()) {
-                elements = request->apply().values_size();
-            } else if (request->has_iterate()) {
-                elements = request->iterate().initial().values_size();
-            }
-            delta.input_bytes = static_cast<std::uint64_t>(elements) * sizeof(float) +
-                                request->open_operator().config().size() + request->run_operator().input().size();
-            if (!request->has_upload() && !request->has_open_operator()) {
-                delta.completed_batches = 1;
-                const auto &metrics = completion->result().metrics();
-                delta.slices = metrics.slices();
-                delta.compute_ns = metrics.compute_ns();
-                delta.timer = metrics.timer();
-                if (metrics.has_contended_ns()) {
-                    delta.contended_ns = metrics.contended_ns();
-                }
-                if (metrics.has_macs()) {
-                    delta.macs = metrics.macs();
-                }
-            }
-            const bool asked = request->request_yield_hint() &&
-                               (request->has_apply() || request->has_iterate() || request->has_wait() ||
-                                request->has_run_operator());
-            if (!pool_.RecordComputeProgress(*task->allocation, delta, MonotonicClock::now(), asked ? &hint : nullptr)) {
+        auto hint = data::YIELD_HINT_NONE;
+        if (const auto progress = compute::ProgressOf(*request, completion->result())) {
+            const auto recorded = Record(*task->allocation, *progress);
+            if (!recorded) {
                 rpc->SetFailed("stale session or invalid compute metrics");
                 return;
             }
+            hint = *recorded;
         }
         reply->Swap(completion->mutable_result());
         // The Agent cannot grant, revoke or suggest changing admission.
         reply->clear_yield_hint();
-        if (hint == ComputeYield::kDrain) {
-            reply->set_yield_hint(data::YIELD_HINT_DRAIN);
-        } else if (hint == ComputeYield::kPriority) {
-            reply->set_yield_hint(data::YIELD_HINT_PRIORITY);
+        if (hint != data::YIELD_HINT_NONE) {
+            reply->set_yield_hint(hint);
         }
     }
 }
@@ -231,6 +232,32 @@ void ComputeRelay::Complete(google::protobuf::RpcController *rpc, const data::Co
     }
     found->second.completion = *request;
     found->second.completed.notify_one();
+}
+
+void ComputeRelay::ReportProgress(google::protobuf::RpcController *rpc, const data::ProgressReport *request,
+                                  data::ProgressAck *reply, google::protobuf::Closure *done) {
+    brpc::ClosureGuard guard(done);
+    const auto &agent = request->agent();
+    if (pool_.ComputeAgentInstance(agent.node_id()) != agent.agent_instance_id()) {
+        rpc->SetFailed("unregistered compute Agent");
+        return;
+    }
+    if (request->operations_size() > static_cast<int>(compute::kMaxProgressReport)) {
+        rpc->SetFailed("too many operations in one report");
+        return;
+    }
+    for (const auto &progress : request->operations()) {
+        auto hint = data::YIELD_HINT_NONE;
+        // A session can end before its last report arrives. Skip it: the
+        // other sessions in this report are still valid.
+        const auto task = pool_.GetTask(progress.task_id());
+        if (task && task->allocation && task->allocation->node_id == agent.node_id() &&
+            task->allocation->allocation_id == progress.allocation_id() &&
+            task->allocation->lease.generation == progress.lease_generation()) {
+            hint = Record(*task->allocation, progress).value_or(data::YIELD_HINT_NONE);
+        }
+        reply->add_yield_hints(hint);
+    }
 }
 
 } // namespace drex::controller
