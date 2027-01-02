@@ -96,7 +96,10 @@ int main(int argc, char **argv) {
         if (!client.ready()) {
             throw std::runtime_error(client.initialization_error());
         }
-        drex::compute::Service service(*backend, node, [&client](const drex::agent::TaskStateReport &report) { return client.ReportTaskState(report); }, &operators);
+        const auto report_state = [&client](const drex::agent::TaskStateReport &report) {
+            return client.ReportTaskState(report);
+        };
+        drex::compute::Service service(*backend, node, report_state, &operators);
         brpc::Channel relay;
         brpc::ChannelOptions channel_options;
         channel_options.max_retry = 0;
