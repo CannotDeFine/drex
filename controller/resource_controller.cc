@@ -1865,7 +1865,7 @@ bool ResourceController::RecordComputeProgress(const Allocation &allocation, con
                                                ComputeYield *hint) {
     constexpr auto max_macs = std::uint64_t{compute::kMaxSteps} * compute::kMaxElements * compute::kMaxDimension;
     static_assert(compute::kMaxScoreBuffers <= compute::kMaxSteps);
-    if (delta.completed_batches > 1 || delta.input_bytes > compute::kMaxElements * sizeof(float) ||
+    if (delta.completed_batches > 1 || delta.input_bytes > compute::kMaxDirectBytes ||
         (delta.macs && (delta.completed_batches == 0 || *delta.macs == 0 || *delta.macs > max_macs)) ||
         delta.slices > compute::kMaxScoreBuffers * compute::kMaxDimension ||
         delta.compute_ns > 60'000'000'000ULL ||

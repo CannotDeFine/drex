@@ -75,7 +75,7 @@ if(DREX_COMPUTE_CUDA_TESTS AND
 endif()
 drex_enable_static_analysis(drex_compute_engine)
 
-add_library(drex_compute_service service.cc relay_worker.cc)
+add_library(drex_compute_service direct_service.cc progress_reporter.cc relay_worker.cc service.cc)
 target_link_libraries(drex_compute_service
     PUBLIC drex_compute_engine drex::agent_control drex::agent_scheduling
     PRIVATE drex::agent_inventory drex::project_warnings ${BRPC_LIB} ${BRPC_DEPS} ${ABSL_LIBRARIES}

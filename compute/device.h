@@ -75,6 +75,8 @@ class Device {
     const std::string &NodeId() const;
     const std::string &DeviceName() const;
     const std::string &Model() const;
+    // "direct" or "relay". Fixed before the first data is sent.
+    [[nodiscard]] std::string_view DataPathName() const;
 
     [[nodiscard]] Buffer Allocate(std::uint32_t elements);
     void Upload(const Buffer &buffer, const std::vector<float> &values);

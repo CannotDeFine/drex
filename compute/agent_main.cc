@@ -1,13 +1,16 @@
 #include "agent/agent_runtime.h"
 #include "agent/agent_service.h"
 #include "agent/node_command_runtime.h"
+#include "compute/direct_service.h"
 #include "compute/operator_registry.h"
+#include "compute/progress_reporter.h"
 #include "compute/service.h"
 #include "compute/target.h"
 
 #include <absl/flags/flag.h>
 #include <absl/flags/parse.h>
 #include <absl/log/initialize.h>
+#include <brpc/channel.h>
 #include <brpc/server.h>
 #include <gflags/gflags.h>
 
@@ -16,12 +19,16 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 ABSL_FLAG(std::string, controller_address, "127.0.0.1:8070", "DReX Controller address.");
 ABSL_FLAG(std::string, listen_address, "127.0.0.1:8064", "Local status endpoint of this compute Agent.");
+ABSL_FLAG(std::string, direct_address, "",
+          "HOST:PORT where clients can reach --listen_address to exchange data without the Controller. Empty: relay only.");
 ABSL_FLAG(std::string, node_id, "compute-1", "Unique node ID.");
 ABSL_FLAG(std::string, device, "cpu", "cpu, gpu, fpga, npu, dpu, asic, sim-{fpga,npu,dpu,asic} or [sim-]custom:NAME.");
 ABSL_FLAG(std::uint32_t, max_sessions, 1, "Concurrent sessions on this device (1 exclusive, 2..8 weighted).");
@@ -51,6 +58,20 @@ std::unique_ptr<drex::compute::Backend> OpenDevice(const drex::compute::Target &
     }
     return drex::compute::OperatorRegistry::MakeDevice(target, libraries.front(), ordinal);
 }
+
+bool IsLoopback(const std::string &address) { return address.rfind("127.0.0.1:", 0) == 0; }
+
+void CheckDirectAddress(const std::string &address) {
+    const auto colon = address.rfind(':');
+    if (colon == 0 || colon == std::string::npos || colon + 1 == address.size()) {
+        throw std::invalid_argument("--direct_address must be HOST:PORT");
+    }
+    // A wildcard is somewhere to listen, not somewhere to connect to.
+    const auto host = address.substr(0, colon);
+    if (host == "0.0.0.0" || host == "[::]") {
+        throw std::invalid_argument("--direct_address must name a host that clients can reach, not " + host);
+    }
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -63,8 +84,13 @@ int main(int argc, char **argv) {
         (void)brpc::IsAskedToQuit(); // Install both handlers before announcing readiness.
         const auto device = absl::GetFlag(FLAGS_device);
         const auto target = drex::compute::Target::Parse(device);
-        if (target.simulated && (absl::GetFlag(FLAGS_controller_address).rfind("127.0.0.1:", 0) != 0 ||
-                                 absl::GetFlag(FLAGS_listen_address).rfind("127.0.0.1:", 0) != 0)) {
+        const auto direct_address = absl::GetFlag(FLAGS_direct_address);
+        if (!direct_address.empty()) {
+            CheckDirectAddress(direct_address);
+        }
+        if (target.simulated && (!IsLoopback(absl::GetFlag(FLAGS_controller_address)) ||
+                                 !IsLoopback(absl::GetFlag(FLAGS_listen_address)) ||
+                                 (!direct_address.empty() && !IsLoopback(direct_address)))) {
             throw std::invalid_argument("reference backends require a private loopback pool");
         }
         const auto provider = absl::GetFlag(FLAGS_provider);
@@ -79,7 +105,8 @@ int main(int argc, char **argv) {
         }
         const drex::compute::AgentOptions options{absl::GetFlag(FLAGS_node_id), absl::GetFlag(FLAGS_listen_address),
                                                   device, absl::GetFlag(FLAGS_max_sessions),
-                                                  drex::compute::ParseTier(absl::GetFlag(FLAGS_tier))};
+                                                  drex::compute::ParseTier(absl::GetFlag(FLAGS_tier)),
+                                                  direct_address};
         // Check the identity before running anything on the device.
         const auto identity = drex::compute::Inventory(options, *backend);
         if (const auto model = absl::GetFlag(FLAGS_expect_model);
@@ -120,10 +147,38 @@ int main(int argc, char **argv) {
             workload.active_task_leases = service.ActiveCount();
             return workload;
         });
+        drex::compute::v1::PollRequest caller;
+        caller.set_node_id(node.node_id);
+        caller.set_agent_instance_id(instance);
+        bool reporting = true;
+        drex::compute::ProgressReporter progress(caller, [&](const drex::compute::v1::ProgressReport &report) {
+            drex::compute::v1::ComputeService_Stub stub(&relay);
+            std::optional<drex::compute::v1::ProgressAck> ack{std::in_place};
+            brpc::Controller rpc;
+            stub.ReportProgress(&rpc, &report, &*ack, nullptr);
+            if (rpc.Failed()) {
+                ack.reset();
+            }
+            if (reporting != ack.has_value()) {
+                reporting = ack.has_value();
+                std::cerr << (reporting ? "compute progress reports resumed"
+                                        : "compute progress not reported, its counters stay low: " + rpc.ErrorText())
+                          << '\n';
+            }
+            return ack;
+        });
+        drex::compute::DirectService direct(service, progress, node.node_id, node.cpu_core_count);
         brpc::Server server;
         brpc::ServerOptions server_options;
         server_options.has_builtin_services = false;
         server_options.max_concurrency = 4;
+        if (!direct_address.empty()) {
+            // Bounds the memory that waiting requests can hold.
+            server_options.max_concurrency += 2 * static_cast<int>(node.cpu_core_count);
+            if (server.AddService(&direct, brpc::SERVER_DOESNT_OWN_SERVICE) != 0) {
+                throw std::runtime_error("cannot serve compute data directly");
+            }
+        }
         if (server.AddService(&status, brpc::SERVER_DOESNT_OWN_SERVICE) != 0 ||
             server.Start(node.endpoint.c_str(), &server_options) != 0) {
             throw std::runtime_error("cannot start compute Agent on " + node.endpoint);
@@ -140,9 +195,6 @@ int main(int argc, char **argv) {
         }
         std::cerr << "compute.ready " << node.node_id << " " << node.compute_resources.front().model
                   << " " << node.endpoint << '\n';
-        drex::compute::v1::PollRequest caller;
-        caller.set_node_id(node.node_id);
-        caller.set_agent_instance_id(instance);
         // One blocked Wait must not prevent another session from submitting work.
         std::atomic<bool> stop{false};
         std::vector<std::future<void>> pollers;
@@ -166,6 +218,9 @@ int main(int argc, char **argv) {
         commands.Stop();
         heartbeat.Stop();
         server.Stop(0);
+        // Ends direct operations at their next step instead of waiting for
+        // all of their work. Nothing can launch a new session any more.
+        service.ForgetRegistration();
         server.Join();
         // No more commands, relay calls or ordinary heartbeats can race the
         // final notification. ForgetRegistration waits out the current slice

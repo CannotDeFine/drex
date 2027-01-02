@@ -29,6 +29,23 @@ drex-client ----------> drex-controller
                         +---- XSched adapter
 ```
 
+Compute sessions separate control from data. The Controller admits, renews,
+cancels and accounts for every session. Inputs and results can go straight
+from the client to the Agent that holds the session:
+
+```text
+client ---- admission, lease, cancel ----> Controller
+   |                                           ^  |
+   |                                  progress |  | launch, cancel
+   |                                           |  v
+   +------- inputs and results --------> compute Agent ---> device
+```
+
+This path is optional. An Agent offers it by advertising an address that
+clients can reach. Otherwise the Controller relays the same operations, and
+the Agent needs no inbound connection. See
+[direct data](compute.md#send-data-directly-to-an-agent).
+
 There is one logical global Controller for a resource pool and one Agent per
 device node. A device node may advertise multiple local compute devices and
 network channels. Agents do not form a peer-to-peer cluster and never make a
@@ -44,6 +61,8 @@ The controller owns cluster-wide state:
 - task admission and placement;
 - allocation leases and resource accounting;
 - task state transitions and failure recovery.
+
+It does not need to carry the data of a compute session.
 
 It also owns a per-node command queue. Agents pull launch and cancellation
 intent over an outbound bRPC long poll, so task dispatch does not require the

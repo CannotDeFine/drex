@@ -55,8 +55,8 @@ std::string ReadAll(std::istream &input, const std::string &what) {
     char block[65536];
     while (input.read(block, sizeof(block)) || input.gcount() != 0) {
         data.append(block, static_cast<std::size_t>(input.gcount()));
-        if (data.size() > compute::kMaxOperatorBytes) {
-            throw std::invalid_argument(what + " exceeds 1 MiB");
+        if (data.size() > compute::kMaxDirectBytes) {
+            throw std::invalid_argument(what + " exceeds 8 MiB");
         }
     }
     if (input.bad()) {
@@ -88,8 +88,8 @@ int RunOperatorCall(const std::string &controller, const std::vector<char *> &ar
     try {
         auto target = ParseTarget(args[2], options);
         target.needs = ParseOperator(args[3]);
-        if (operators.frame_bytes > compute::kMaxOperatorBytes) {
-            throw std::invalid_argument("--frame must not exceed 1048576 bytes");
+        if (operators.frame_bytes > compute::kMaxDirectBytes) {
+            throw std::invalid_argument("--frame must not exceed 8388608 bytes");
         }
         std::string config;
         if (!operators.config_path.empty()) {
@@ -114,7 +114,8 @@ int RunOperatorCall(const std::string &controller, const std::vector<char *> &ar
         compute::Device remote(target, controller, options.weight, SubmissionNotice(interrupt, options));
         if (options.timings) {
             std::cerr << "task=" << remote.TaskId() << " node=" << diagnostics::FormatValue(remote.NodeId(), 1024)
-                      << " device=" << remote.DeviceName() << " weight=" << options.weight << '\n';
+                      << " device=" << remote.DeviceName() << " weight=" << options.weight
+                      << " data=" << remote.DataPathName() << '\n';
         }
         remote.OpenOperator(config);
         for (std::uint64_t call = 1; more; ++call) {

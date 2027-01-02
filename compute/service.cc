@@ -3,8 +3,10 @@
 #include "agent/providers/linux_cpu_provider.h"
 #include "common/compute_wire.h"
 #include "common/control_limits.h"
+#include "compute/capability.h"
 #include "compute/target.h"
 
+#include <openssl/crypto.h>
 #include <sched.h>
 
 #include <algorithm>
@@ -72,7 +74,7 @@ void DescribeHostCpu(resource::ComputeResourceDescriptor &slot) {
 
 resource::NodeDescriptor Inventory(const AgentOptions &options, const Backend &backend,
                                    const OperatorRegistry *operators) {
-    const auto &[id, endpoint, device, limit, tier] = options;
+    const auto &[id, endpoint, device, limit, tier, direct_address] = options;
     resource::NodeDescriptor node;
     node.cpu_core_ids = HostCpus(limit);
     node.node_id = id;
@@ -141,6 +143,9 @@ resource::NodeDescriptor Inventory(const AgentOptions &options, const Backend &b
         }
     }
     slot.labels[kLeaseLabel] = kLeaseMode;
+    if (!direct_address.empty()) {
+        slot.labels[kDirectLabel] = direct_address;
+    }
     if (limit > 1) {
         slot.labels[kSharingLabel] = kSharingMode;
         slot.labels["drex.control.backend"] = "drex-native";
@@ -383,15 +388,75 @@ Result Service::UpdateComputeShare(const api::UpdateTaskComputeShareCommand &upd
     return Result::Applied("compute share applied");
 }
 
+template <class Request>
+Service::Sessions::iterator Service::FindLocked(const Request &request) {
+    const auto it = sessions_.find(request.allocation_id());
+    return it != sessions_.end() && request.task_id() == it->second.allocation.task_id() &&
+                   request.lease_generation() == it->second.allocation.lease().generation()
+               ? it
+               : sessions_.end();
+}
+
+bool Service::Holds(const v1::AttachRequest &request) {
+    auto lock = Enter();
+    ExpireLocked();
+    return FindLocked(request) != sessions_.end();
+}
+
+bool Service::Authorized(const v1::ComputeRequest &request) {
+    const auto digest = Digest(request.capability());
+    auto lock = Enter();
+    ExpireLocked();
+    const auto it = FindLocked(request);
+    return it != sessions_.end() && it->second.digest.size() == digest.size() &&
+           CRYPTO_memcmp(it->second.digest.data(), digest.data(), digest.size()) == 0;
+}
+
+// Marks a session busy for the length of one Execute call. The session can
+// disappear during the call, so look it up again instead of keeping a pointer.
+class Service::Turn {
+  public:
+    Turn(Service &service, const v1::ComputeRequest &request) : service_(service), id_(request.allocation_id()) {
+        // More time can be granted while the session works.
+        if (request.has_refresh()) {
+            return;
+        }
+        const auto it = service_.FindLocked(request);
+        if (it != service_.sessions_.end()) {
+            if (it->second.busy) {
+                throw std::runtime_error("compute session is busy with another operation");
+            }
+            it->second.busy = owner_ = true;
+        }
+    }
+    Turn(const Turn &) = delete;
+    Turn &operator=(const Turn &) = delete;
+    ~Turn() { EndLocked(); }
+    void EndLocked() {
+        if (owner_) {
+            const auto it = service_.sessions_.find(id_);
+            if (it != service_.sessions_.end()) {
+                it->second.busy = false;
+            }
+            owner_ = false;
+        }
+    }
+
+  private:
+    Service &service_;
+    const std::string &id_;
+    bool owner_{false};
+};
+
 void Service::Execute(const v1::ComputeRequest &request, v1::ComputeResponse &reply,
                       std::optional<Clock::time_point> refresh_deadline) {
     auto lock = Enter();
     ExpireLocked();
+    Turn turn(*this, request);
     v1::ComputeRequest wait;
     for (;;) {
-        const auto it = sessions_.find(request.allocation_id());
-        if (it == sessions_.end() || request.task_id() != it->second.allocation.task_id() ||
-            request.lease_generation() != it->second.allocation.lease().generation()) {
+        const auto it = FindLocked(request);
+        if (it == sessions_.end()) {
             throw std::runtime_error("inactive compute session");
         }
         if (request.has_refresh() || refresh_deadline) {
@@ -422,6 +487,7 @@ void Service::Execute(const v1::ComputeRequest &request, v1::ComputeResponse &re
         if (const auto ranking = ops.Execute(operation, reply)) {
             // Host-only selection can overlap another session's work. This
             // snapshot has no references to the session or device buffers.
+            turn.EndLocked();
             lock.unlock();
             ranking->WriteTo(reply);
             return;
@@ -448,6 +514,7 @@ void Service::Execute(const v1::ComputeRequest &request, v1::ComputeResponse &re
         } else if (operation.has_release()) {
             const agent::TaskStateReport report{request.task_id(), request.lease_generation(),
                                                 api::TASK_STATE_SUCCEEDED, "compute session released"};
+            turn.EndLocked();
             RemoveLocked(it);
             lock.unlock();
             const auto status = report_(report);

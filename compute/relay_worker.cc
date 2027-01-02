@@ -33,6 +33,9 @@ void Service::Step(brpc::Channel &channel, const v1::PollRequest &identity) {
             deadline = started + std::chrono::milliseconds(work.remaining_lease_ms());
         }
         Execute(work.request(), *completion.mutable_result(), deadline);
+        if (completion.result().output().size() > kMaxRelayedBytes) {
+            throw std::runtime_error("operator output exceeds 1 MiB, the limit of data relayed by the Controller");
+        }
     } catch (const std::exception &error) {
         completion.clear_result();
         completion.set_error(error.what());

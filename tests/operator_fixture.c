@@ -42,12 +42,18 @@ static int32_t create(void *context, const DrexPrimitivesV1 *primitives, const v
 
 static void destroy(void *instance) { (void)instance; }
 
-/* Input byte: number of 20 ms steps before the answer. 255 fails at once. */
+/* Input byte: number of 20 ms steps before the answer. 255 fails at once
+ * and 254 answers with everything it may. */
 static int32_t slow(void *instance, DrexOperatorCallV1 *call) {
     (void)instance;
     const unsigned char steps = call->input_bytes == 0 ? 0 : *(const unsigned char *)call->input;
     if (steps == 255) {
         return -3;
+    }
+    if (steps == 254) {
+        memset(call->output, 'x', call->output_capacity);
+        call->output_bytes = call->output_capacity;
+        return DREX_OPERATOR_DONE;
     }
     if (call->step < steps) {
         const struct timespec pause = {0, 20000000};
@@ -102,7 +108,7 @@ static const DrexOperatorV1 *describe(void *context, uint32_t index) {
         .version = 3,
         .native = mode == NEEDS_PRIMITIVES ? 0 : 1,
         .max_input_bytes = mode == OVERSIZED_LIMIT ? 1ULL << 30 : 16,
-        .max_output_bytes = 16,
+        .max_output_bytes = 2ULL << 20,
         .create = create,
         .destroy = destroy,
         .step = mode == ENDLESS ? endless : (mode == BAD_OUTPUT_SIZE ? oversized : slow),

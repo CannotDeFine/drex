@@ -124,9 +124,10 @@ pool.
 
 - Libraries are trusted code with the Agent's privileges. Only the operator of
   the Agent chooses them. Clients can name an operator, never a file.
-- Configuration, input and output are at most 1 MiB each, and device memory
-  from primitives is at most 4 MiB per session. Data still passes through the
-  Controller. Larger models need a direct data path, which is not implemented.
+- Configuration, input and output are at most 8 MiB each on a
+  [direct data path](compute.md#send-data-directly-to-an-agent), and 1 MiB
+  each through the Controller. Device memory from primitives is at most 4 MiB
+  per session, so larger models need a library with its own device memory.
 - A session runs one operator, one call at a time. A step cannot be
   interrupted, and an Agent offers at most 16 operators.
 - Service time of an operator is host time for its steps, including transfers.

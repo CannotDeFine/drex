@@ -180,8 +180,10 @@ For CPU, use `--device=cpu` and a different node ID. Each compute Agent
 advertises one exclusive slot by default. GPU registration uses the CUDA device UUID in
 the same format as the NVML process Agent. A second healthy node advertising
 that UUID is rejected. Reserve the device for this Agent. The Agent status
-port defaults to loopback and can be changed with `--listen_address`. Tasks
-and data are pulled from the Controller, so clients need no Agent address.
+port defaults to loopback and can be changed with `--listen_address`. By
+default the Agent pulls both tasks and data from the Controller, so clients
+need no route to it. See [direct data](#send-data-directly-to-an-agent)
+for the faster alternative.
 
 At startup each compute Agent reads its Linux CPU affinity and advertises
 one allowed host CPU ID per session slot, in ascending order. Set
@@ -240,6 +242,46 @@ until a session is acquired. The submission callback and `--print_task_id`
 report only an assigned task. A transport or execution failure ends the
 operation. Exit 6 means no compatible immediate placement was available.
 Use a current CLI and Controller.
+
+### Send data directly to an Agent
+
+The Controller decides who may use a device and for how long. It does not
+need to see the data. Start an Agent with the address where clients can
+reach it, and they exchange data without the Controller in between:
+
+```bash
+compute/drex-compute-agent --node_id=gpu-1 --device=gpu \
+  --listen_address=0.0.0.0:8064 --direct_address=192.0.2.21:8064 \
+  --controller_address=192.0.2.10:8070
+```
+
+`--direct_address` is what clients connect to. It can differ from
+`--listen_address`, for example behind a port mapping. It must name a
+host, not a wildcard. Without it, the Agent makes outbound connections
+only and every byte is relayed. `drex pool` uses direct data. Add
+`--relay` to compare.
+
+| | Direct | Relayed |
+| --- | --- | --- |
+| Admission, lease, renewal, cancellation | Controller | Controller |
+| Input and output | client to Agent | through the Controller |
+| Largest operator configuration, input or output | 8 MiB | 1 MiB |
+| Needs a route from the client to the Agent | yes | no |
+
+A client chooses once, after admission and before it sends any data. It
+names its session to the advertised address and waits up to one second. If
+no Agent there holds that session, it uses the relay. `--timings` prints
+`data=direct` or `data=relay`. Use `--data_path=direct` to fail instead of
+falling back, or `--data_path=relay` to skip the attempt. In C++ set
+`Target::data_path` and read `Device::DataPathName()`. A session never
+changes path, and an operation that fails is not repeated on the other
+one, because the Agent may already have run it.
+
+The Agent checks the same session capability as the relay. It reports each
+completed operation to the Controller, so `drex sessions` and `drex
+capacity` show the same counters for both paths. Direct data is neither
+encrypted nor authenticated beyond that capability. Open the port only
+inside a trusted network.
 
 ### Select one compute Agent
 
@@ -712,7 +754,23 @@ Earlier clients keep their fixed lease and do not need these fields.
 [Compute v1](../proto/drex/compute/v1/compute.proto) is an additional
 bRPC service at the Controller. Clients call Invoke with the capability,
 task ID, allocation ID and lease generation. Agents Poll and Complete
-operations. The relay strips the capability, limits requests to approximately
+operations.
+
+An Agent that advertises `drex.compute.direct=HOST:PORT` serves `Attach`
+and `Invoke` of the same service there. `Attach` carries no capability. It
+confirms that this Agent holds the session and returns its payload limit,
+so a wrong address never receives the secret or any data. The Agent
+compares the capability with the digest from its launch command, refuses
+`Refresh`, which only the Controller can grant, and allows one operation
+per session at a time. It sends `ReportProgress` to the Controller after
+the operation and does not wait for the reply unless the client asked for
+a yield hint. Operations that finish during a report share the next one.
+All of them are delivered before the session is released. Reports are sent
+at most once: if the Controller is unreachable, counters stay low but work
+continues until the lease expires. Upgrade the Controller before enabling
+direct data. Older clients ignore the label and use the relay.
+
+The relay strips the capability, limits requests to approximately
 1 MiB, allows one pending call per allocation and 64 in total, and limits
 handoff and ordinary operations to four seconds. This permits six
 eight-session Agents to have a request in

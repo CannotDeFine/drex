@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <tuple>
@@ -196,6 +197,14 @@ struct Device::Session {
 
     void Open(Target target, const std::string &address, std::uint32_t weight, const OnSubmitted &on_submitted);
     bool Admit(const Target &target, const std::string &address, std::uint32_t weight, const OnSubmitted &on_submitted);
+    void ChooseDataPath(DataPath path, const std::string &direct_address);
+    [[nodiscard]] std::string Attach(const std::string &address);
+    void CheckPayload(std::size_t bytes, const std::string &what) const {
+        if (bytes > max_payload) {
+            throw std::invalid_argument(what + " exceeds " + std::to_string(max_payload) + " bytes, the limit of the " +
+                                        (direct ? "direct" : "relayed") + " data path");
+        }
+    }
     void Check(const std::string &owner) const {
         if (owner != id) {
             throw std::invalid_argument("handle belongs to another compute session");
@@ -228,7 +237,8 @@ struct Device::Session {
         request.set_capability(capability);
         request.set_allocation_id(allocation.allocation_id());
         request.set_lease_generation(allocation.lease().generation());
-        data::ComputeService_Stub stub(&channel);
+        // A refresh asks the Controller for more time and is never direct.
+        data::ComputeService_Stub stub(direct && !request.has_refresh() ? &*direct : &relay);
         brpc::Controller rpc;
         if ((request.has_iterate() && request.iterate().steps() > 1) || request.has_run_operator()) {
             constexpr auto timeout = kIterationTimeout + std::chrono::seconds(1);
@@ -246,7 +256,9 @@ struct Device::Session {
     }
 
     client::BrpcControllerClient controller;
-    brpc::Channel channel;
+    brpc::Channel relay;
+    std::optional<brpc::Channel> direct;
+    std::size_t max_payload{kMaxRelayedBytes};
     std::string id{NewId()};
     std::string capability{RandomBytes()};
     api::Allocation allocation;
@@ -423,6 +435,7 @@ bool Device::Session::Admit(const Target &target, const std::string &address, st
         throw std::runtime_error("allocated node does not match requested compute Agent");
     }
     const auto node = Resolve(controller, allocation.node_id());
+    std::string direct_address;
     for (const auto &resource : node.compute_resources()) {
         if (allocation.compute_resources_size() == 1 &&
             resource.resource_id() == allocation.compute_resources(0).resource_id() &&
@@ -443,6 +456,8 @@ bool Device::Session::Admit(const Target &target, const std::string &address, st
             supports_apply = apply != resource.labels().end() && apply->second == kApplyMode;
             const auto iterate = resource.labels().find(kIterateLabel);
             supports_iteration = iterate != resource.labels().end() && iterate->second == kIterateMode;
+            const auto endpoint = resource.labels().find(kDirectLabel);
+            direct_address = endpoint == resource.labels().end() ? "" : endpoint->second;
             model = resource.model();
         }
     }
@@ -454,11 +469,54 @@ bool Device::Session::Admit(const Target &target, const std::string &address, st
     brpc::ChannelOptions options;
     options.max_retry = 0;
     options.timeout_ms = 5'000;
-    if (channel.Init(address.c_str(), &options) != 0) {
+    if (relay.Init(address.c_str(), &options) != 0) {
         throw std::runtime_error("cannot connect to Controller compute service");
     }
+    ChooseDataPath(target.data_path, direct_address);
     device_name = name;
     return true;
+}
+
+// Decides once for the whole session, before any data is sent. An
+// operation that fails later is reported and never repeated on the other
+// path: the Agent may already have run it.
+void Device::Session::ChooseDataPath(DataPath path, const std::string &direct_address) {
+    if (path == DataPath::kRelay) {
+        return;
+    }
+    const auto error = direct_address.empty() ? "the Agent offers no direct address" : Attach(direct_address);
+    if (!error.empty() && path == DataPath::kDirect) {
+        throw std::runtime_error("no direct data path to " + allocation.node_id() + ": " + error);
+    }
+}
+
+// Returns why the direct path cannot be used, or nothing on success.
+std::string Device::Session::Attach(const std::string &address) {
+    brpc::ChannelOptions options;
+    options.max_retry = 0;
+    options.timeout_ms = 5'000;
+    options.connect_timeout_ms = 500;
+    auto &channel = direct.emplace();
+    std::string error = "invalid address " + address;
+    if (channel.Init(address.c_str(), &options) == 0) {
+        // Name the session but keep its capability back until an Agent that
+        // holds the session has answered. An address can lead elsewhere.
+        data::AttachRequest request;
+        request.set_task_id(id);
+        request.set_allocation_id(allocation.allocation_id());
+        request.set_lease_generation(allocation.lease().generation());
+        data::AttachResponse reply;
+        brpc::Controller rpc;
+        rpc.set_timeout_ms(1'000);
+        data::ComputeService_Stub(&channel).Attach(&rpc, &request, &reply, nullptr);
+        if (!rpc.Failed() && reply.node_id() == allocation.node_id()) {
+            max_payload = std::min<std::uint64_t>(reply.max_payload_bytes(), kMaxDirectBytes);
+            return {};
+        }
+        error = rpc.Failed() ? rpc.ErrorText() : address + " belongs to another Agent";
+    }
+    direct.reset();
+    return error;
 }
 
 Device::Device(Kind kind, const std::string &controller, std::uint32_t weight)
@@ -477,6 +535,7 @@ const std::string &Device::TaskId() const { return session_->id; }
 const std::string &Device::NodeId() const { return session_->allocation.node_id(); }
 const std::string &Device::DeviceName() const { return session_->device_name; }
 const std::string &Device::Model() const { return session_->model; }
+std::string_view Device::DataPathName() const { return session_->direct ? "direct" : "relay"; }
 
 Device::Buffer Device::Allocate(std::uint32_t elements) {
     data::ComputeRequest request;
@@ -537,9 +596,7 @@ void Device::OpenOperator(const std::string &config) {
     if (!needs) {
         throw std::logic_error("this session was not admitted for an operator");
     }
-    if (config.size() > kMaxOperatorBytes) {
-        throw std::invalid_argument("operator configuration exceeds 1 MiB");
-    }
+    session_->CheckPayload(config.size(), "operator configuration");
     data::ComputeRequest request;
     auto &open = *request.mutable_open_operator();
     open.set_name(needs->name);
@@ -549,9 +606,7 @@ void Device::OpenOperator(const std::string &config) {
 }
 
 Device::OperatorResult Device::RunOperator(const std::string &input) {
-    if (input.size() > kMaxOperatorBytes) {
-        throw std::invalid_argument("operator input exceeds 1 MiB");
-    }
+    session_->CheckPayload(input.size(), "operator input");
     data::ComputeRequest request;
     request.mutable_run_operator()->set_input(input);
     auto reply = session_->Call(request);

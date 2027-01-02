@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -26,6 +27,25 @@ inline Tier ParseTier(std::string_view value) {
         return Tier::kHigh;
     }
     throw std::invalid_argument("compute tier must be low, medium or high");
+}
+
+// How a session's data reaches its Agent. Control always goes through the
+// Controller. Auto uses the direct path when the Agent offers one that works.
+enum class DataPath : std::uint8_t { kAuto,
+                                     kDirect,
+                                     kRelay };
+
+inline DataPath ParseDataPath(std::string_view value) {
+    if (value == "auto") {
+        return DataPath::kAuto;
+    }
+    if (value == "direct") {
+        return DataPath::kDirect;
+    }
+    if (value == "relay") {
+        return DataPath::kRelay;
+    }
+    throw std::invalid_argument("data path must be auto, direct or relay");
 }
 
 // A simulated target is a separate protocol profile, not a fallback policy.
@@ -61,6 +81,7 @@ struct Target {
         std::uint32_t version;
     };
     std::optional<Operator> needs{};
+    DataPath data_path{DataPath::kAuto};
 
     static Target AnyNative() {
         Target target{Kind::kCpu}; // kind is resolved before each admission

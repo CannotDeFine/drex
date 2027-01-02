@@ -23,8 +23,14 @@ class ComputeRelay final : public compute::v1::ComputeService {
               compute::v1::Work *reply, google::protobuf::Closure *done) override;
     void Complete(google::protobuf::RpcController *rpc, const compute::v1::Completion *request,
                   compute::v1::CompletionAck *reply, google::protobuf::Closure *done) override;
+    // Accounting for operations that clients sent directly to an Agent.
+    void ReportProgress(google::protobuf::RpcController *rpc, const compute::v1::ProgressReport *request,
+                        compute::v1::ProgressAck *reply, google::protobuf::Closure *done) override;
 
   private:
+    // Empty if the session is no longer active or the metrics are invalid.
+    std::optional<compute::v1::YieldHint> Record(const Allocation &allocation, const compute::v1::Progress &progress);
+
     struct Pending {
         std::string node;
         std::string instance;

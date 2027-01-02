@@ -31,6 +31,7 @@ class VectorIndex {
     [[nodiscard]] Result Search(std::vector<float> query, std::uint32_t count);
     const std::string &TaskId() const { return device_->TaskId(); }
     const std::string &NodeId() const { return device_->NodeId(); }
+    [[nodiscard]] std::string_view DataPathName() const { return device_->DataPathName(); }
     const std::string &DeviceName() const { return device_->DeviceName(); }
     [[nodiscard]] std::size_t CallsPerQuery() const {
         return device_->SupportsSearch() ? 1 : queries_.size() + 2 * tiles_.size() + 1;
